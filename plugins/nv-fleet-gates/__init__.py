@@ -1054,7 +1054,8 @@ def register(ctx) -> None:
                     # A well-formed critique HAVING RUN (not its verdict) is what the
                     # gate requires, porting NanoClaw's edits_since_critique==0 invariant.
                     try:
-                        stores.record_critique(session_id, stage)
+                        stores.record_critique(session_id, stage, verdict,
+                                               [a["content"] for a in artifacts])
                     except Exception as exc:
                         logger.warning("codex_critique could not record the critique row", exc_info=True)
                         return _critique_error("critique_record_failed", str(exc), stage, session_id)
