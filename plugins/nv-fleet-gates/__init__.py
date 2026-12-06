@@ -158,6 +158,15 @@ def _lookup_cron_job(ref: str):
     return resolve_job_ref(ref) if ref else None
 
 
+def _slack_home_env() -> str:
+    """``SLACK_HOME_CHANNEL`` as the scheduler's own lookup reads it (``cron.scheduler_delivery._home_env_lookup``):
+    through the active profile's secret scope, so a routed profile with no home of its own gets "" and never the
+    launch profile's home from the process environment."""
+    from agent.secret_scope import get_secret_str
+
+    return get_secret_str("SLACK_HOME_CHANNEL", "")
+
+
 def _slack_home_chat() -> str:
     """The Slack home channel the cron scheduler resolves ``all``/``slack``/no-origin to.
 
@@ -170,10 +179,10 @@ def _slack_home_chat() -> str:
         try:
             from cron.scheduler import _get_home_target_chat_id
         except ImportError:
-            return os.getenv("SLACK_HOME_CHANNEL", "")
+            return _slack_home_env()
     # v0.23.6 resolves the env var name through the platform registry: before the Slack adapter registers
     # (a cron tool call outside a running gateway), core answers "" though the operator set the home DM.
-    return str(_get_home_target_chat_id("slack") or os.getenv("SLACK_HOME_CHANNEL", "") or "")
+    return str(_get_home_target_chat_id("slack") or _slack_home_env() or "")
 
 
 def _cron_session_facts() -> dict[str, Any]:

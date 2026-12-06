@@ -206,3 +206,29 @@ def test_cron_delivery_refuses_a_broadcast_to_slack(cron):
     assert "broadcast" in _create(cron, "slack:C0ALLOWED", prompt="status for <!here>")
     assert _create(cron, "local", prompt="status for @channel") is None
     assert cron.has_mass_mention("ops@here.example") is False
+
+
+@pytest.mark.parametrize("scope, expected", [
+    (None, "D0LAUNCH"),                                   # single profile, no scope: its own environment
+    ({}, ""),                                             # a routed profile with no home set
+    ({"SLACK_HOME_CHANNEL": "D0ROUTED"}, "D0ROUTED"),     # a routed profile's own home
+])
+def test_slack_home_reads_the_routed_profile_s_own_home(tmp_path, monkeypatch, scope, expected):
+    """The cron gate's Slack home is the scheduler's (env var, then config ``home_channel``). When core answers
+    nothing (the Slack adapter is not registered in this process) the fallback reads the env var through the
+    active profile's secret scope, the way the scheduler's own lookup does: a routed profile with no home of
+    its own never borrows the launch profile's home DM from the process environment."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
+
+    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    monkeypatch.setenv("SLACK_HOME_CHANNEL", "D0LAUNCH")
+    monkeypatch.setattr("cron.scheduler_delivery._get_home_target_chat_id", lambda platform: "")
+    if scope is None:
+        assert module._slack_home_chat() == expected
+        return
+    token = set_secret_scope(scope, profile_home=str(tmp_path / "routed-profile"))
+    try:
+        assert module._slack_home_chat() == expected
+    finally:
+        reset_secret_scope(token)
