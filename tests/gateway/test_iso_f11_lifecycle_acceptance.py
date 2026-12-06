@@ -431,7 +431,7 @@ async def _bot_delivery(bot, key, errors, admissions):
     """One Bot Chat delivery whose finite executions fail with ``errors`` in turn, settled once the
     session holds ``admissions`` terminal rows and nothing can admit another: (receipt, its rows)."""
     from gateway.session_bot import _result, deliver
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     bot.errors[:] = errors
     await deliver(bot.connection, dict(id=key, profile='default', message='hello'))

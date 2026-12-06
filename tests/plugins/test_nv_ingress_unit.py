@@ -624,7 +624,9 @@ def _admit_to_bot_chat(home: Path, message: str) -> None:
 
     db = SessionDB(db_path=home / "state.db")
     try:
-        row = db.get_session_by_title("Bot Chat")
+        # v0.23.6: the compatibility SessionDB has no get_session_by_title; same exact-title read.
+        record = db._store.sessions.get_by_title("Bot Chat")
+        row = record.as_session_row() if record is not None else None
         session_id = row["id"] if row else "BC"
         if row is None:
             db.create_session(session_id, "cli")
@@ -638,7 +640,7 @@ def _record_turns(fleet, monkeypatch, rc: int = 0, side_effect=None, receipt: st
     """Owner turns through ``run_cli``; Bot Chat rows through the door's RPC, whose authority
     admits the message into the Bot Chat (or, ``rc`` non-zero, loses its answer after
     ``side_effect``; ``receipt``, answers that status without a turn)."""
-    import tools.bot_live_delivery as live
+    import bots.live_delivery as live
 
     def _run_cli(argv, prompt_path, **_kw):
         fleet.turns.append({"profile": argv[argv.index("-p") + 1], "transport": "cli", "argv": list(argv),
@@ -732,6 +734,33 @@ def test_a_burst_for_one_pr_and_session_is_one_turn_with_every_marker(tmp_path, 
     assert _resumed(fleet.turns[0]) == "S"
     assert _markers(fleet.turns[0]) == [_mark(d) for d in ids], "every row's marker, alone on its line, in id order"
     assert {_state(fleet, d) for d in ids} == {"done"}
+
+
+def test_session_reads_use_the_storage_interface_on_v0236(tmp_path, monkeypatch):
+    """Regression (v0.23.6): the compatibility ``SessionDB`` dropped ``get_compression_tip`` and
+    ``get_session_by_title``; ``sessions.tip``/``bot_chat``/``marker_present`` still answer from the
+    store (a compressed root resolves to its live tip, the exact "Bot Chat" title is found, a marker on
+    the root's compacted rows is seen from the tip) instead of raising AttributeError."""
+    from hermes_state import SessionDB
+
+    fleet = _fleet(tmp_path, monkeypatch)
+    sessions = sys.modules[f"{fleet.module.__name__}.sessions"]
+    _seed(fleet.root, "R", markers=[_mark("d-old")], compacted=True)
+    _seed(fleet.root, "T", parent="R")
+    assert sessions.tip(E13_OWNER, "R") == "T"
+    assert sessions.tip(E13_OWNER, "T") == "T"
+    assert sessions.marker_present(E13_OWNER, "R", _mark("d-old")) is True
+    assert sessions.marker_present(E13_OWNER, "R", _mark("d-new")) is False
+    assert sessions.bot_chat(E13_ORCH) is None
+    db = SessionDB(db_path=fleet.root / "profiles" / E13_ORCH / "state.db")
+    try:
+        db.create_session("BC-1", "cli")
+        db.set_session_title("BC-1", "Bot Chat")
+        db.create_session("BC-2", "cli")
+        db.set_session_title("BC-2", "Bot Chat #2")
+    finally:
+        db.close()
+    assert sessions.bot_chat(E13_ORCH) == "BC-1"
 
 
 def test_group_caps_split_by_rows_and_by_prompt_bytes(tmp_path, monkeypatch):
@@ -1008,7 +1037,7 @@ _GATEWAY_SIDE_SKILL_DIR = ("<skill dir>", "<ci-gate skill dir>", "${HERMES_SKILL
 
 
 def test_rendered_ci_gate_steps_name_the_path_the_ssh_skill_sync_writes(tmp_path, monkeypatch):
-    from tools.credential_files import iter_skills_files
+    from terminal_backends.credential_files import iter_skills_files
 
     out = tmp_path / "out"
     proc = _hermes(tmp_path, "coworker", "compose", str(ING_SPEC), "--out", str(out), "--provision-dry-run")

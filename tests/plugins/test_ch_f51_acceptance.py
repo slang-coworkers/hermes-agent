@@ -14,6 +14,7 @@ import pytest
 import hermes_yaml as yaml
 
 from hermes_cli.plugins import PluginManager
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse closer)
 
 PLUGIN_KEY = "nv-fleet-gates"
 _REPO = Path(__file__).resolve().parents[2]
@@ -68,9 +69,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # importing tools.registry alone does NOT register the built-in tools; the
     # plugin's load-time restricted-set assertion reads the running registry.
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="worker-a", edges_db=None):
@@ -243,10 +243,32 @@ async def test_ac_ch_f51_3(_isolate):
 def _fresh_db(tmp_path, monkeypatch):
     from gateway import delivery_ledger as dl
 
+    from persistence_assembly import profile_scope
+
     home = tmp_path / ".hermes"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    # v0.23.6: the ledger opens its store through ``_scope()`` (no ``_db_path`` any more).
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     return home
+
+
+def _ledger_state(dl, oid):
+    """The obligation's state, read from the ledger's own store."""
+    from tests.fixtures.storage_holder import raw_holder
+
+    with raw_holder(storage_handle(dl._scope().profile_dir))._read_ctx() as conn:
+        return conn.execute(
+            "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)
+        ).fetchone()[0]
+
+
+def _ledger_execute(dl, sql, params=()):
+    """A hand-forced write on the ledger's own store."""
+    from tests.fixtures.storage_holder import raw_holder
+
+    raw_holder(storage_handle(dl._scope().profile_dir))._execute_write(
+        lambda conn: conn.execute(sql, params)
+    )
 
 
 def _record(
@@ -300,14 +322,7 @@ async def test_ac_ch_f51_4(_fresh_db):
     assert n == 1
     assert adapter.send.await_count == 1
     assert adapter.send.call_args.kwargs["content"].startswith(dl.RECONNECTED_MARKER)
-    with dl._connect() as conn:
-        assert (
-            conn.execute(
-                "SELECT state FROM delivery_obligations WHERE obligation_id=?",
-                ("ob-1",),
-            ).fetchone()[0]
-            == "delivered"
-        )
+    assert _ledger_state(dl, "ob-1") == "delivered"
 
     _record(dl, oid="ob-2")
     dl.mark_failed("ob-2", "forbidden")
@@ -315,35 +330,20 @@ async def test_ac_ch_f51_4(_fresh_db):
     runner2 = _runner(adapter2)
     assert await runner2._redeliver_failed_obligations_for_platform(Platform.SLACK) == 0
     assert adapter2.send.await_count == 0
-    with dl._connect() as conn:
-        assert (
-            conn.execute(
-                "SELECT state FROM delivery_obligations WHERE obligation_id=?",
-                ("ob-2",),
-            ).fetchone()[0]
-            == "failed"
-        )
+    assert _ledger_state(dl, "ob-2") == "failed"
 
     _record(dl, oid="ob-3")
     dl.mark_failed("ob-3", "send_path_degraded")
-    with dl._connect() as conn:
-        conn.execute(
-            "UPDATE delivery_obligations SET attempts=? WHERE obligation_id=?",
-            (dl.MAX_ATTEMPTS, "ob-3"),
-        )
-        conn.commit()
+    _ledger_execute(
+        dl,
+        "UPDATE delivery_obligations SET attempts=? WHERE obligation_id=?",
+        (dl.MAX_ATTEMPTS, "ob-3"),
+    )
     adapter3 = _ok_adapter()
     runner3 = _runner(adapter3)
     await runner3._redeliver_failed_obligations_for_platform(Platform.SLACK)
     assert adapter3.send.await_count == 0
-    with dl._connect() as conn:
-        assert (
-            conn.execute(
-                "SELECT state FROM delivery_obligations WHERE obligation_id=?",
-                ("ob-3",),
-            ).fetchone()[0]
-            == "abandoned"
-        )
+    assert _ledger_state(dl, "ob-3") == "abandoned"
 
 
 # --------------------------------------------------------------------------- #

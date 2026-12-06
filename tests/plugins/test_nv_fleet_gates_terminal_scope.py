@@ -54,9 +54,8 @@ def gate(tmp_path, monkeypatch):
 
     managed_scope.invalidate_managed_cache()
     # The gate-time backstop blocks every call while restricted core is unregistered.
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     import tools.terminal_tool as tt
 
     ready = {"n": 0}
@@ -76,7 +75,7 @@ def gate(tmp_path, monkeypatch):
 
 def _block(mgr, scope=None):
     """The block message for a terminal call, under a bound terminal scope when *scope* is given."""
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
     token = set_terminal_scope(scope) if scope is not None else None
     try:
@@ -122,7 +121,7 @@ def test_the_scope_wins_over_the_process_env(gate, monkeypatch):
 
 
 def test_a_refusal_scope_is_refused(gate):
-    from tools.terminal_scope import TerminalPolicyRefusal
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal
 
     mgr, ready = gate
     msg = _block(mgr, TerminalPolicyRefusal("config.yaml unparseable"))

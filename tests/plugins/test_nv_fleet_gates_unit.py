@@ -46,8 +46,8 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # The gate-time backstop blocks every call while restricted core is unregistered, which
     # would make the block assertions below pass for the wrong reason.
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     mgr = PluginManager()
     mgr.discover_and_load()
     loaded = mgr._plugins[PLUGIN_KEY]

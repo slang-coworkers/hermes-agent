@@ -100,8 +100,7 @@ def installer(tmp_path, monkeypatch):
 def _gates(tmp_path, monkeypatch, home: Path, settings: dict):
     """nv-fleet-gates loaded through discovery with ``HERMES_HOME=home`` (a root or ``<root>/profiles/<p>``)."""
     from hermes_cli.plugins import PluginManager
-    import model_tools
-
+    from tools.registry import discover_builtin_tools
     (home / "plugins").mkdir(parents=True, exist_ok=True)
     if not (home / "plugins" / GATES_KEY).exists():
         shutil.copytree(REPO_ROOT / "plugins" / GATES_KEY, home / "plugins" / GATES_KEY)
@@ -113,7 +112,7 @@ def _gates(tmp_path, monkeypatch, home: Path, settings: dict):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "0")
-    model_tools.discover_builtin_tools()
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[GATES_KEY]
@@ -143,12 +142,11 @@ def _wire(manager, *argv):
 def _wire_in_home(a: str, b: str):
     """`hermes wire add a b` in the CURRENT HERMES_HOME, through nv-fleet-gates as that home's config enables it."""
     from hermes_cli.plugins import PluginManager
-    import model_tools
-
+    from tools.registry import discover_builtin_tools
     cfg = _load_yaml(Path(os.environ["HERMES_HOME"]) / "config.yaml")
     store = (((cfg.get("plugins") or {}).get("entries") or {}).get(GATES_KEY) or {}).get("settings", {}).get("edges_db_path")
     assert not str(store).startswith("/tmp"), f"harness guard: `wire add` would write the real /tmp store {store}"
-    model_tools.discover_builtin_tools()
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[GATES_KEY]
@@ -327,14 +325,14 @@ class _Broker:
         try:
             with _swapped_environ(env):
                 # Hermes caches the resolved git binary per process; each install must resolve it from ITS env.
-                plugins_cmd._resolve_git_executable.cache_clear()
+                getattr(plugins_cmd._resolve_git_executable, "cache_clear", lambda: None)()  # uncached since v0.23.6
                 exe = plugins_cmd._resolve_git_executable()
                 head = _clone_plugin_repo(dest, FORK_URL, ref, subdir)
         except Exception as exc:  # any clone failure is the install's failure
             self.installs.append({"cmd": cmd, "head": None, "git": exe})
             return self._done(cmd, kwargs, rc=1, err=f"plugin clone failed: {exc}\n")
         finally:
-            plugins_cmd._resolve_git_executable.cache_clear()
+            getattr(plugins_cmd._resolve_git_executable, "cache_clear", lambda: None)()  # uncached since v0.23.6
         self.installs.append({"cmd": cmd, "head": head, "git": exe})
         if head != ref:
             return self._done(cmd, kwargs, rc=1, err=f"installed HEAD {head} != --ref {ref}\n")

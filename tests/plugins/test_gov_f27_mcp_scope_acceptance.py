@@ -6,7 +6,7 @@ One ``test_ac_gov_f27_<n>`` per ``pytest:`` acceptance criterion in the ADR
 
 Render ACs read the RAW rendered ``config.yaml`` (never ``load_config()``, which
 deep-merges DEFAULT_CONFIG). Veto ACs mirror the merged nv-fleet-gates
-acceptance harness: they prime the core registry (``model_tools.discover_builtin_tools``,
+acceptance harness: they prime the core registry (``tools.registry.discover_builtin_tools``,
 required by the gate's load-time restricted-set assertion), supply the full gate
 settings block, and load ``nv-fleet-gates`` from a HERMES_HOME whose directory is
 the profile name (``_current_profile()`` is ``Path(get_hermes_home()).name``).
@@ -280,9 +280,8 @@ def _load_gate(tmp_path, monkeypatch, profile: str, settings: dict):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
-    import model_tools
-
-    model_tools.discover_builtin_tools()  # the gate's load-time restricted-set assertion reads the registry
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()  # the gate's load-time restricted-set assertion reads the registry
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[GATES_KEY]
@@ -681,10 +680,10 @@ def test_ac_gov_f27_7(tmp_path, monkeypatch):
     rendered = _render(module, spec, tmp_path / "out")
     stanza = _servers(rendered, "reviewer")["docs-ro"]
 
-    import tools.mcp_tool as mcp_core  # _server_trust_levels lives on the core module in both trees
+    import tools.mcp.client as mcp_core  # _server_trust_levels lives on the core module in both trees
 
-    from tools.mcp_tool_registration import _register_server_tools
-    import tools.mcp_tool_registration as reg_mod
+    from tools.mcp.registration import _register_server_tools  # v0.23.6: was tools.mcp_tool_registration
+    import tools.mcp.registration as reg_mod
     from tools.registry import ToolRegistry
 
     def _tool(name):

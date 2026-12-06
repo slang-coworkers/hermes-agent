@@ -328,9 +328,8 @@ def _load_profile_plugins(profile_home: Path, monkeypatch, bundled: Path, manage
         pass
     # register the core tools so nv-fleet-gates' restricted-set backstop finds a complete set and defers to
     # the specific fleet-admin/wired-only/sandbox predicates (an absent restricted set fails closed on every call)
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     return manager

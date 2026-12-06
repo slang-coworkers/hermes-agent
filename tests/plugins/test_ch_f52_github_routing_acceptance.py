@@ -165,7 +165,8 @@ def _multiplex_app(monkeypatch, tmp_path, routes: dict):
     from gateway import run
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
-    from gateway.run_runtime import initialize_gateway_runtime, start_gateway_runtime_api
+    from gateway.run_runtime import initialize_gateway_runtime
+    from gateway.run_runtime_listener import start_gateway_runtime_api
     from gateway.runtime_ownership import process_ownership
     from gateway.session_authorities import all_authorities
     from hermes_constants import get_hermes_home
@@ -180,8 +181,9 @@ def _multiplex_app(monkeypatch, tmp_path, routes: dict):
     async def _api(_runner):
         return SimpleNamespace(api_origin="http://127.0.0.1:1")
 
-    import hermes_state
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
+    # v0.23.6: hermes_state.DEFAULT_DB_PATH is no longer a pinned module constant (conftest no longer
+    # freezes it); each profile's store resolves at call time from its own scope, which is what the
+    # old un-pin to _IMPORT_DEFAULT_DB_PATH restored.
     monkeypatch.setattr(run, "_load_gateway_config", lambda *a: {"platform_toolsets": {"cli": []}})
     monkeypatch.setattr("gateway.run_api.start_gateway_api", _api)
     served = {}
@@ -214,7 +216,7 @@ def _multiplex_app(monkeypatch, tmp_path, routes: dict):
             with suppress(asyncio.CancelledError):
                 await task
         for authority in all_authorities(served["runner"]):
-            authority.db.close()
+            authority.persistence.close()  # v0.23.6: the authority's store handle (was .db)
         for _, home in homes:
             process_ownership.release(home)
 
@@ -406,8 +408,10 @@ async def test_ac_ch_f52_6_gated(tmp_path, monkeypatch, name, event, action, con
 # ─────────────────────────── AC-CH-F52-7 ───────────────────────────
 @pytest.mark.asyncio
 async def test_ac_ch_f52_7(tmp_path, monkeypatch, caplog):
-    """The ingress fails closed: an invalid signature returns 401, an absent signature returns 401,
-    and a route with no effective secret returns 403; none dispatches, each rejection is logged."""
+    """The ingress fails closed: an invalid signature and an absent signature are each refused with the
+    release's uniform unknown-route 404 (upstream 90ad8bbc80: a bad signature must not let a caller
+    enumerate configured routes, so the answer is byte-identical to a route that does not exist), and a
+    route with no effective secret returns 403; none dispatches, each rejection is logged."""
     _, routes = _rendered_default_routes(tmp_path, monkeypatch)
     name = "gh-issues"
     route = routes[name]
@@ -422,7 +426,8 @@ async def test_ac_ch_f52_7(tmp_path, monkeypatch, caplog):
                 headers={"Content-Type": "application/json", "X-GitHub-Event": "issues",
                          "X-GitHub-Delivery": "d-bad", "X-Hub-Signature-256": "sha256=deadbeef"},
             )
-            assert resp.status == 401
+            assert resp.status == 404
+            assert await resp.json() == {"error": f"Unknown route: {name}"}
             await asyncio.sleep(0.05)  # health: allow HX013 -- the assert below is that nothing was dispatched, which no event signals; the window lets a wrongly scheduled dispatch land first
     assert captured == []
     assert any("Invalid signature for route" in r.getMessage() for r in caplog.records)
@@ -432,7 +437,8 @@ async def test_ac_ch_f52_7(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         async with TestClient(TestServer(app_b)) as cli:
             resp = await _post(cli, f"/p/orchestrator/webhooks/{name}", body, "issues", delivery="d-ns", signed=False)
-            assert resp.status == 401
+            assert resp.status == 404
+            assert await resp.json() == {"error": f"Unknown route: {name}"}
             await asyncio.sleep(0.05)  # health: allow HX013 -- the assert below is that nothing was dispatched, which no event signals; the window lets a wrongly scheduled dispatch land first
     assert captured_b == []
     assert any("Invalid signature for route" in r.getMessage() for r in caplog.records)

@@ -43,7 +43,7 @@ def _warm_compression_lazy_paths():
     discovery). Under CPU contention that cold setup alone can outlast F1's 1s
     ceiling or F6's 5s host join, so it must not land inside the timed window.
     """
-    from tools.thread_context import propagate_context_to_thread
+    from tools.context import propagate_context_to_thread
 
     propagate_context_to_thread(lambda: None)
     cc.resolve_compression_fallback_route()

@@ -155,7 +155,7 @@ _ONESHOT_SENDER = textwrap.dedent('''\
     sys.path.insert(0, {testdir!r})
     from pathlib import Path
     from hermes_cli import plugins as plugins_mod
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
     from tests.plugins.fleet_f62_h_rig import install_authority
     install_authority({state_dir!r})
     bot_mode_dm._dm_dir = lambda: Path({dm_dir!r})
@@ -287,7 +287,7 @@ _H8_FINAL_UNKNOWN = ("Delivery {did} to @" + TARGET + " outcome unknown [reason:
                                   "runner_killed_after_admission", *_H8_LEGACY_TICKET])
 def test_ac_fleet_f62_h_8(fleet, case, monkeypatch):
     """A live-owner delivery whose core runner ended, never started, or was killed while its receipt was still `queued` or `claimed` is followed by the plugin past the runner. Its final outcome is reported to the sender and the orchestrator. The plugin NEVER re-sends, re-admits, or cancels an admitted receipt: no target turn, no new admission, no target row from the plugin. Cases: (a) The owner settles later: `settled` only once the target's Bot Chat holds the full `role='user'` row newer than the ticket's baseline and claimed by this ticket (D5a); otherwise `ambiguous`/`unknown`. The reply reaches the sender. (b) It fails later: `failed` with the receipt's typed reason. (c) It is claimed and the owner goes away: never re-sent, `ambiguous`/`unknown` at the bound. (d) An ack with `notification_error` and no runner is tracked from its receipt. (e) Core's runner cancels an unadmitted legacy record whose owner is provably gone (`runtime_offline`): reported `cancelled` with that reason, never re-sent. (f) An admitted receipt still `queued` at the bound is not cancelled. It ends `unknown` (`ambiguous`/`unknown`) with the D-3 FINAL text, and at most one late notice follows. An unadmitted legacy record still `queued` at the bound is cancelled by the plugin and reported `failed`/`queued_expired`, with no row. (g) Core's pending completion ("Delivery remains pending …") reached the sender, the gateway restarts, then the receipt settles: exactly one plugin sender notice with the reply. (h) The runner is killed after core's admission and before it reports an outcome: the drainer follows the receipt and never re-admits it. (i) A pending `path='cli'` ticket persisted by the v0.22.2 plugin is followed from its receipt, or ends `ambiguous`/`unknown` when it has none. A closed one with `late_open=1` follows DN-E4-11: it gets one `LATE` `settled` only for a row in a bounded stored window that it alone claims; otherwise its FINAL stands. A closed, `settled` one whose notice was undecided at the upgrade gets exactly one sender decision, as at H. Nothing is spawned."""
-    from tools.bot_failure_reasons import RUNTIME_OFFLINE
+    from bots.failure_reasons import RUNTIME_OFFLINE
     from tools.process_registry_notifications import format_process_notification
     import tools.terminal_tool as terminal_module
 
@@ -367,7 +367,7 @@ def _h8_failed(fleet, case, did, ack, pending, monkeypatch, fmt):
 
 
 def _h8_legacy_cancelled(fleet, case, did, ack, pending, monkeypatch, fmt):
-    from tools.bot_failure_reasons import RUNTIME_OFFLINE
+    from bots.failure_reasons import RUNTIME_OFFLINE
 
     assert fleet.until(lambda: fleet.ticket(did)["state"] == "cancelled"), fleet.ticket(did)
     assert fleet.ticket(did)["reason"] == RUNTIME_OFFLINE, fleet.ticket(did)
@@ -573,7 +573,7 @@ def test_ac_fleet_f62_h_12(fleet, case, monkeypatch):
     import re
     import threading
 
-    from tools import process_registry as pr_mod
+    from terminal_backends import process_registry as pr_mod
 
     real_redact = pr_mod._redact_process_result
     if case == "transform_missed":
@@ -1042,7 +1042,7 @@ class _GatewayWatcherRig:
         a context with no bound call id (gateway/run_turn.py:1666-1671)."""
         import asyncio
 
-        from tools.process_registry import process_registry as registry
+        from terminal_backends.process_registry import process_registry as registry
 
         mine = [w for w in registry.pending_watchers if w.get("session_id") == process_id]
         assert len(mine) == 1, registry.pending_watchers
@@ -1060,7 +1060,7 @@ def _live_same_runner_collision(fleet, monkeypatch, *, prune=False):
     import sys
     import threading
 
-    from tools import process_registry as pr_mod
+    from terminal_backends import process_registry as pr_mod
 
     store = fleet.loaded.module.store
     real_commit, gate = store.commit_ticket, threading.Event()
@@ -1124,8 +1124,8 @@ def _hold_idless_transform(fleet, monkeypatch, release, *, name="holder", tool_c
     import contextvars
     import threading
 
-    from tools.approval_context import set_current_observability_context
-    from tools.process_registry import transform_process_output
+    from approval.context import set_current_observability_context
+    from terminal_backends.process_registry import transform_process_output
 
     dm = str(fleet.dm_dir / f"{name}.dm")
     cmd = fleet.bot_mode_dm._delivery_command(["hermes", "-p", TARGET], dm, stdin_file=False)
@@ -1390,7 +1390,7 @@ def _overlap(fleet, monkeypatch, *, retarget, sibling_target="sibling-target", b
     import threading
 
     from agent.redact import redact_terminal_output
-    from tools.process_registry import _completion_output as core_tail
+    from terminal_backends.process_registry import _completion_output as core_tail
 
     if retarget:
         _install_retarget_gate(fleet)
@@ -1404,7 +1404,7 @@ def _overlap(fleet, monkeypatch, *, retarget, sibling_target="sibling-target", b
                         lambda *a, **k: core_acks.append(real_start(*a, **k)) or core_acks[-1])
     in_transform = threading.Event()
     if bind_during_poll:
-        import tools.process_registry as registry_mod
+        import terminal_backends.process_registry as registry_mod
 
         real_transform = registry_mod.transform_process_output
 
@@ -1608,7 +1608,7 @@ _F69_7_NEGATIVES = ("modified_target", "unconfirmed_recipient")
 def _f69_7_no_notice(fleet, case, raw):
     """E4″.2's negatives: core answered, but nothing confirms the recipient was the target's own profile, so the
     plugin records no ticket and writes no notice."""
-    from tools.bot_failure_reasons import HELD_NOT_SENT
+    from bots.failure_reasons import HELD_NOT_SENT
 
     if case == "modified_target":                        # the modify sends it to the orchestrator, which refuses
         _install_retarget_gate(fleet)
@@ -1639,7 +1639,7 @@ def _f69_7_no_notice(fleet, case, raw):
 @pytest.mark.parametrize("case", [*_F69_7_MODES, *_F69_7_NEGATIVES])
 def test_ac_upg_f69_7(fleet, case, monkeypatch):
     """(DN-E4-12, msg 1288) While tracking is live, a local `message_agent` DM that core answers without the plugin tracking it gives the orchestrator profile exactly one notice per `delivery_id`: a typed FINAL for a recipient-confirmed held no-send or a receipt already `failed`/`cancelled`, and an `unknown` notice for a recipient-confirmed uncertain admission refusal. A `runtime_unavailable` no-send, or any answer whose recipient cannot be confirmed, gets no notice. The sender's tool result is byte-for-byte core's, and the plugin writes no sender notice."""
-    from tools.bot_failure_reasons import HELD_NOT_SENT
+    from bots.failure_reasons import HELD_NOT_SENT
 
     raw = []
     real_start = fleet.bot_mode_dm._start_delivery

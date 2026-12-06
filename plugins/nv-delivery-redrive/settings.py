@@ -49,8 +49,8 @@ def get(key: str) -> Any:
 
 def orchestrator(root: Path) -> Optional[tuple[str, Path]]:
     """``(profile, home)`` of a configured orchestrator that exists in the roster, else None (tracking off)."""
-    from tools.bot_mode_dm import _resolve_local_name
-    from tools.bot_mode_probe import _roster
+    from bots.dm_delivery import _resolve_local_name
+    from bots.roster_probe import _roster
 
     name = get("orchestrator_profile")
     if not name:

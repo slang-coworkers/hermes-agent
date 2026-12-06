@@ -386,9 +386,8 @@ def _load(home: Path, bundled: Path, monkeypatch):
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     for name in ("HERMES_ENABLE_PROJECT_PLUGINS", "HERMES_KANBAN_TASK", "HERMES_MANAGED_DIR"):
         monkeypatch.delenv(name, raising=False)
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     from hermes_cli.plugins import PluginManager
 
     manager = PluginManager()

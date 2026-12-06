@@ -289,7 +289,7 @@ def _run_door(unit: _Unit, settings: dict[str, Any]) -> None:
     a row is done only once its marker sits in the Bot Chat lineage, on this pass or a later one.
     Any outcome but a terminal ``failed``/``cancelled`` keeps the same door id, so a delivery the
     authority may have admitted is inspected, never admitted a second time."""
-    from tools.bot_live_delivery import PreDialError
+    from bots.live_delivery import PreDialError
 
     did = deliver.door_id([r[1] for r in unit.rows], _door_epoch(unit.rows[0][0]))
     status = None

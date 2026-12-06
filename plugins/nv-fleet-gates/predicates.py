@@ -282,7 +282,7 @@ def is_dangerous_command(command: str) -> bool:
     # BaseException and fail closed, not be swallowed into "not dangerous".
     if not command:
         return False
-    from tools.approval import detect_dangerous_command
+    from approval.gate import detect_dangerous_command
 
     res = detect_dangerous_command(command)
     return bool(res[0]) if isinstance(res, tuple) else bool(res)

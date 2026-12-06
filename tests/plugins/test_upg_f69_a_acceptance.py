@@ -60,7 +60,7 @@ def _watcher(notify_on_complete):
 
 async def _drive(monkeypatch, home, notify_on_complete, watcher_fn, publish_on=None):
     import gateway.run as gateway_run
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     (home / "config.yaml").write_text("display:\n  background_process_notifications: concise\n", encoding="utf-8")
     monkeypatch.setattr(gateway_run, "_hermes_home", home)

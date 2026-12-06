@@ -65,8 +65,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # Importing tools.registry alone does NOT register the built-in tools; the
     # plugin's load-time restricted-set assertion reads get_all_tool_names().
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="worker-a", **settings_overrides):
@@ -129,8 +129,8 @@ def test_ac_gov_f22_1(tmp_path, monkeypatch):
     registry.get_all_tool_names() at load: a missing restricted core name OR an unclassified
     shell-capable registry tool fails the load (loaded.error set, enabled False) as a loud drift
     signal (this load failure does not itself stop Hermes); a stock full-registry load succeeds."""
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     real = registry.get_all_tool_names
 
     # control: an unpatched full registry loads clean, so (a)/(b) below refuse for the RIGHT reason
@@ -198,8 +198,8 @@ def test_ac_gov_f22_4(tmp_path, monkeypatch):
     restored. Exercises both the boundary of "more than one" (missing=2) and the extreme, so a
     one-line bump of _MAX_ABSENT_WHEN_COMPLETE (1->2) — which would fail-LOAD the missing=2 shape
     (disable the veto = fail-open) — turns this node red."""
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     real = registry.get_all_tool_names  # captured before patching (returns the true full registry)
 
     # boundary: EXACTLY two restricted-core groups absent (drop terminal + execute_code, keep the

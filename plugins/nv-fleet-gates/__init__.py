@@ -171,7 +171,9 @@ def _slack_home_chat() -> str:
             from cron.scheduler import _get_home_target_chat_id
         except ImportError:
             return os.getenv("SLACK_HOME_CHANNEL", "")
-    return str(_get_home_target_chat_id("slack") or "")
+    # v0.23.6 resolves the env var name through the platform registry: before the Slack adapter registers
+    # (a cron tool call outside a running gateway), core answers "" though the operator set the home DM.
+    return str(_get_home_target_chat_id("slack") or os.getenv("SLACK_HOME_CHANNEL", "") or "")
 
 
 def _cron_session_facts() -> dict[str, Any]:
@@ -586,7 +588,7 @@ def register(ctx) -> None:
         # Read TERMINAL_* through the scope in both branches: a kanban worker runs AS its profile
         # (active == launch) with TERMINAL_* stripped from its env, so its policy exists only in the
         # per-turn scope. With no scope bound terminal_env is the plain process-env read.
-        from tools.terminal_scope import (TerminalPolicyRefusal, TerminalPolicyUnavailable, get_terminal_scope,
+        from terminal_backends.terminal_scope import (TerminalPolicyRefusal, TerminalPolicyUnavailable, get_terminal_scope,
                                           terminal_env)
 
         if hermes_home_key(active) != hermes_home_key(launch):

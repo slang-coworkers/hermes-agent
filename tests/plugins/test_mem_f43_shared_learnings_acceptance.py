@@ -352,7 +352,7 @@ def test_ac_mem_f43_8(tmp_path, monkeypatch):
             "llm-wiki not loadable in the orchestrator home"
         )
 
-        import tools.env_passthrough as ep
+        import terminal_backends.env_passthrough as ep
         ep._config_passthrough.clear()  # drop the cached per-home config allowlists so this home is read
         from agent.secret_scope import set_secret_scope, build_profile_secret_scope
         set_secret_scope(build_profile_secret_scope(homes[orchestrator]))

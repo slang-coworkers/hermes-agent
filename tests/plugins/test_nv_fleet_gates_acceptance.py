@@ -74,8 +74,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # importing tools.registry alone does NOT register the built-in tools; the
     # plugin's load-time restricted-set assertion reads get_all_tool_names().
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="worker-a", role=None, edges_db=None,
@@ -325,8 +325,8 @@ def test_ac_loop_f37_7(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 def test_ac_gov_f22_1(tmp_path, monkeypatch):
     """A missing restricted core name OR an unclassified shell-capable registry tool fails the plugin load."""
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     real = registry.get_all_tool_names
 
     monkeypatch.setattr(registry, "get_all_tool_names",
@@ -473,7 +473,7 @@ def test_ac_a2a_f19_2(tmp_path, monkeypatch):
     assert _act(_gate(manager, "message_agent", {"target": "orch", "message": "hi"})) == "approve"
 
     import hermes_cli.plugins as plugins_mod
-    from tools import approval
+    from approval import gate as approval
     monkeypatch.setattr(plugins_mod, "_plugin_manager", manager, raising=False)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")   # establish the single-query context
     monkeypatch.setattr(approval, "_get_single_query_approval_mode", lambda: "deny", raising=False)

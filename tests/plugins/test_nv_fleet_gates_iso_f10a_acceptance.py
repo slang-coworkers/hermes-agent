@@ -49,8 +49,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # importing tools.registry alone does NOT register the built-in tools; the
     # plugin's load-time restricted-set assertion reads get_all_tool_names().
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="orch", **settings_overrides):
@@ -110,13 +110,13 @@ def _gate_multiplexed(manager, tool_name, args, active_home):
     Installs the per-turn HERMES_HOME override on this thread — the same
     ``set_hermes_home_override`` call ``gateway/run.py`` ``_profile_runtime_scope``
     makes — then runs the ``pre_tool_call`` hook on a worker thread via
-    ``tools.thread_context.propagate_context_to_thread`` (``contextvars.copy_context``
+    ``tools.context.propagate_context_to_thread`` (``contextvars.copy_context``
     under the hood), exactly the seam the gateway uses to reach the tool executor.
     ``get_process_hermes_home`` stays the launch env, so the predicate observes
     active-vs-launch across the real thread hop, not a same-thread shortcut.
     """
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools.thread_context import propagate_context_to_thread
+    from tools.context import propagate_context_to_thread
 
     token = set_hermes_home_override(str(active_home))
     try:

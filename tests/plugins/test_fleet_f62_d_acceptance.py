@@ -327,7 +327,7 @@ def _assert_stock_delivery(out):
     absolute path the image's system git include names. The profiles are switched in ONE process the way the
     multiplexed gateway does (home override, no cache reset), so a process-wide list cannot leak or drop the file."""
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools.environments.file_sync import iter_sync_files
+    from terminal_backends.file_sync import iter_sync_files
     target = f"{REMOTE_HERMES}/{GITCONFIG_REL}"
     for role in ("fixer", "approver", "triager"):
         profile_home = out.parent / f"installed-{role}"
@@ -763,8 +763,8 @@ def _load_gates(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     from hermes_cli.plugins import PluginManager
     manager = PluginManager()
     manager.discover_and_load()

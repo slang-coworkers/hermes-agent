@@ -289,18 +289,18 @@ def test_ac_rt_f01_3(loaded, tmp_path, monkeypatch):
     _reject(lambda c: c.setdefault("platforms", {}).__setitem__(
         "feishu", {"enabled": True, "extra": {"connection_mode": "webhook"}}), "feishu_webhook")
 
-    ok = _clean_spec()
-    ok["types"]["worker"]["config"]["platforms"]["feishu"] = {
-        "enabled": True, "extra": {"connection_mode": "websocket"},
-    }
-    _render(module, tmp_path, ok, "feishu_ws")
+    # v0.23.6: feishu left core for the catalog. A platform core cannot resolve may be a later-installed
+    # plugin that binds a port, so the render refuses it in any mode (stricter than before, by design).
+    _reject(lambda c: c.setdefault("platforms", {}).__setitem__(
+        "feishu", {"enabled": True, "extra": {"connection_mode": "websocket"}}), "feishu_ws_unknown")
+    _reject(lambda c: c.setdefault("platforms", {}).__setitem__("no_such_platform", {"enabled": True}),
+            "unknown_platform")
 
     assert platform_binds_port("webhook", None) is True
-    assert platform_binds_port("feishu", {"connection_mode": "websocket"}) is False
 
     # prove the render routes through core's predicate (not a literal set):
     # forcing platform_binds_port true makes an otherwise-accepted platform refuse.
-    monkeypatch.setattr("gateway.config.platform_binds_port", lambda p, e=None: True)
+    monkeypatch.setattr("gateway.config.platform_binds_port", lambda p, e=None, **_kw: True)
     spec = _clean_spec()  # telegram is not port-binding and is normally accepted
     with pytest.raises(module.CompositionError):
         _render(module, tmp_path, spec, "forced")

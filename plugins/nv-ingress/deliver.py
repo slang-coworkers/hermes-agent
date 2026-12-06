@@ -24,7 +24,7 @@ DELIVERY_TIMEOUT_SECONDS = 1800
 
 
 def _hermes_cli() -> str:
-    from tools.bot_relay import _hermes_cli as release_cli
+    from bots.relay import _hermes_cli as release_cli
 
     return release_cli()
 
@@ -41,7 +41,7 @@ def deliver_door(profile: str, message: str, delivery_id: str) -> dict[str, Any]
     return the receipt (created on first use, as ``message_agent``). An admission is not a
     completed turn: the caller reads the Bot Chat for the marker."""
     from hermes_cli.profiles import get_profile_dir
-    from tools.bot_live_delivery import PreDialError, deliver_to_live_owner, find_canonical_live_owner
+    from bots.live_delivery import PreDialError, deliver_to_live_owner, find_canonical_live_owner
 
     home = get_profile_dir(profile)
     owner = find_canonical_live_owner(home)
@@ -59,7 +59,7 @@ def resume_argv(profile: str, session_id: str, query_file: str) -> list[str]:
 def run_cli(argv: list[str], prompt_path: str) -> int:
     """Run one delivery turn; returns the CLI exit code (non-zero = not delivered)."""
     from hermes_cli.profiles import get_profile_dir
-    from tools.bot_relay import TurnBusyError, acquire_turn_lock
+    from bots.relay import TurnBusyError, acquire_turn_lock
 
     profile = argv[argv.index("-p") + 1]
     root = get_profile_dir("default")

@@ -26,7 +26,7 @@ _epochs: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
 
 def _registry():
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     return process_registry
 
@@ -245,7 +245,7 @@ def _finish(ticket: dict[str, Any], state: str, reason: Optional[str], *, reply:
 
 
 def _live_receipt(ticket: dict[str, Any]) -> Any:
-    from tools import bot_live_delivery
+    from bots import live_delivery as bot_live_delivery
 
     try:
         return bot_live_delivery.read_delivery_result(ticket["target_home"], ticket["delivery_id"])
@@ -281,8 +281,8 @@ def _settle_live(ticket: dict[str, Any], receipt: dict[str, Any], now: float) ->
 def _follow_live(ticket: dict[str, Any], now: float) -> None:
     """Ruling B1 / E4′ item 4: an admitted delivery is followed and reported, never re-sent, re-admitted or
     cancelled; at the bound only an unadmitted legacy record (no ``admission_id``) is cancelled."""
-    from tools import bot_live_delivery
-    from tools.bot_failure_reasons import QUEUED_EXPIRED
+    from bots import live_delivery as bot_live_delivery
+    from bots.failure_reasons import QUEUED_EXPIRED
 
     receipt = _live_receipt(ticket)
     if isinstance(receipt, dict) and receipt.get("status") == "settled":

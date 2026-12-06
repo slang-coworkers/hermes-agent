@@ -172,7 +172,7 @@ def test_ac_ch_f50_5():
 
 def test_ac_ch_f50_6():
     """Hermes dispatches an emoji reaction to a messaging adapter's add_reaction via the send_message transport engine (not an agent-callable tool)."""
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
     from gateway.config import Platform
 
     class _FakeReactAdapter:
@@ -198,7 +198,7 @@ def test_ac_ch_f50_6():
 @pytest.mark.asyncio
 async def test_ac_ch_f50_7(tmp_path):
     """A file on an adapter with native document support is delivered via the adapter's send_document."""
-    from tools.send_message_tool import _send_live_adapter_media
+    from gateway.outbound.send import _send_live_adapter_media
 
     media = tmp_path / "report.pdf"
     media.write_text("x", encoding="utf-8")
@@ -225,7 +225,7 @@ async def test_ac_ch_f50_7(tmp_path):
 @pytest.mark.asyncio
 async def test_ac_ch_f50_8(tmp_path):
     """A file on an adapter that only inherits send_document returns a sanitized no-host-path error."""
-    from tools.send_message_tool import _send_live_adapter_media
+    from gateway.outbound.send import _send_live_adapter_media
 
     media = tmp_path / "secret.bin"
     media.write_text("x", encoding="utf-8")

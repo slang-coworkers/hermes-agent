@@ -43,9 +43,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # The plugin's load-time restricted-set assertion reads the running registry;
     # importing tools.registry alone does not register the built-in tools.
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile):

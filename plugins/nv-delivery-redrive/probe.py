@@ -12,6 +12,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
+from .session_compat import compression_tip, session_by_title
+
 logger = logging.getLogger(__name__)
 
 COLD = "cold"
@@ -23,7 +25,10 @@ def _db(home: str | os.PathLike) -> Path:
 
 
 def _ro(path: Path) -> sqlite3.Connection:
-    from hermes_state_holders import read_only_db_uri
+    try:  # v0.23.x moved it to the public sqlite_support module
+        from sqlite_support import read_only_db_uri
+    except ImportError:
+        from hermes_state_holders import read_only_db_uri
 
     return sqlite3.connect(read_only_db_uri(path), uri=True, timeout=5.0)
 
@@ -57,10 +62,10 @@ def matching_origins(home: str | os.PathLike, content: str, *, db_seen: bool) ->
 
         db = SessionDB(db_path=path, read_only=True)
         try:
-            row = db.get_session_by_title("Bot Chat")
+            row = session_by_title(db, "Bot Chat")
             if row is None:
                 return []
-            tip = db.get_compression_tip(row["id"]) or row["id"]
+            tip = compression_tip(db, row["id"])
             messages = db.get_messages(tip, include_inactive=True, include_ancestors=True)
         finally:
             db.close()

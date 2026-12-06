@@ -55,8 +55,8 @@ def _load(tmp_path, monkeypatch, **overrides):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]

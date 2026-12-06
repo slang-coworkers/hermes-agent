@@ -558,7 +558,7 @@ def _resolve_internal_only_policy(data: dict[str, Any]) -> Optional[dict[str, li
             f"internal_only: unknown key(s) {unknown}; allowed: {sorted(_INTERNAL_ONLY_SPEC_KEYS)}")
     policy: dict[str, list[str]] = {}
     if "disabled_toolsets" in raw:
-        from toolsets import TOOLSETS
+        from tools.toolsets import TOOLSETS
 
         names = _internal_only_names(raw["disabled_toolsets"], "disabled_toolsets")
         for name in names:
@@ -4313,7 +4313,17 @@ def _forbid_coworker_port_binding(config: dict[str, Any], tname: str) -> None:
         if not isinstance(block, dict) or not block.get("enabled"):
             continue
         extra = block.get("extra")
-        if platform_binds_port(pname, extra if isinstance(extra, dict) else None):
+        # A platform core cannot resolve (not built in, not bundled, not registered) may be a catalog plugin
+        # installed later that binds a port (feishu's webhook mode left core in v0.23.6): fail closed.
+        try:
+            from gateway.config import Platform
+            Platform(pname)
+        except (ValueError, TypeError):
+            raise CompositionError(
+                f"coworker {tname!r} enables platform {pname!r}, which core does not know here — "
+                f"it may bind a port; only the DEFAULT multiplexer profile owns the shared listener") from None
+        # discover=True: a plugin platform is known to the registry only after discovery.
+        if platform_binds_port(pname, extra if isinstance(extra, dict) else None, discover=True):
             raise CompositionError(
                 f"coworker {tname!r} may not enable port-binding platform {pname!r} — "
                 f"only the DEFAULT multiplexer profile owns the shared listener"

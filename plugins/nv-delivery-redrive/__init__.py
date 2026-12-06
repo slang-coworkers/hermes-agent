@@ -21,12 +21,12 @@ __all__ = ["drain", "notify", "probe", "register", "send", "settings", "store"]
 
 # Core-private names this plugin calls instead of copying (ADR A6); a rename disables the plugin loudly.
 _CORE_NAMES = {
-    "tools.bot_mode_dm": ("_runner_argv", "_dm_delivery_id", "_dm_dir", "_live_intent_file", "_resolve_local_name",
+    "bots.dm_delivery": ("_runner_argv", "_dm_delivery_id", "_dm_dir", "_live_intent_file", "_resolve_local_name",
                           "_LOCAL_TARGET_RE", "_held_disposition"),
-    "tools.bot_live_delivery": ("read_delivery_result", "cancel_queued_delivery"),
-    "tools.bot_mode_probe": ("_hermes_root", "_profile_name", "_roster", "_display_name", "_handle"),
-    "tools.bot_failure_reasons": ("QUEUED_EXPIRED", "HELD_NOT_SENT"),
-    "tools.process_registry": ("process_registry", "ProcessRegistry"),
+    "bots.live_delivery": ("read_delivery_result", "cancel_queued_delivery"),
+    "bots.roster_probe": ("_hermes_root", "_profile_name", "_roster", "_display_name", "_handle"),
+    "bots.failure_reasons": ("QUEUED_EXPIRED", "HELD_NOT_SENT"),
+    "terminal_backends.process_registry": ("process_registry", "ProcessRegistry"),
 }
 _SESSION_FIELDS = ("_completion_event", "_reader_thread", "output_buffer", "detached", "exit_code", "owner_task_id",
                    "command")
@@ -47,7 +47,7 @@ def _missing_core_names() -> list[str]:
             continue
         missing.extend(f"{module_name}.{name}" for name in names if not hasattr(module, name))
     try:
-        from tools.process_registry import ProcessRegistry, ProcessSession
+        from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
         missing.extend(f"ProcessRegistry.{name}" for name in _REGISTRY_METHODS if not hasattr(ProcessRegistry, name))
 
@@ -55,7 +55,7 @@ def _missing_core_names() -> list[str]:
         missing.extend(f"ProcessSession.{name}" for name in _SESSION_FIELDS if name not in fields)
     except Exception:
         logger.debug("nv-delivery-redrive: process registry shape unreadable", exc_info=True)
-        missing.append("tools.process_registry.ProcessSession")
+        missing.append("terminal_backends.process_registry.ProcessSession")
     return missing
 
 

@@ -1,7 +1,7 @@
 """Acceptance tests for the UPG-F69.c ingress, inference, and fleet-gates port.
 
 Fakes, and nothing else:
-  -1..-6, -11: the v0.22.5 door's RPC (``tools.bot_live_delivery.authority_delivery``) and endpoint discovery;
+  -1..-6, -11: the v0.22.5 door's RPC (``bots.live_delivery.authority_delivery``) and endpoint discovery;
                -6 also ``subprocess.run`` (the owner CLI turn). nv-ingress's bridge, ledger and the door client are real.
   -14, -15: none beyond the carried FLEET-F62 harness (a ready task env), whose helpers they import.
   -10, -12, -13: ``hermes`` / ``openshell`` executables on PATH (the fake_openshell.py pattern) and the detached
@@ -130,7 +130,7 @@ def ing(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "0")
 
     import hermes_cli.gateway_runtime as runtime
-    import tools.bot_live_delivery as live
+    import bots.live_delivery as live
 
     ready = SimpleNamespace(state="ready", endpoint=SimpleNamespace(instance_id="lease-1"))
     monkeypatch.setattr(runtime, "discover_gateway_endpoint", lambda home, timeout=5, **_kw: ready)
@@ -206,7 +206,7 @@ def _unowned_ci_failure(ing, spawned, delivery: str = "d-ci-1") -> None:
 
 
 def test_ac_upg_f69_c_1(ing, spawned):
-    """An unowned PR event staged through the real route script is delivered to the orchestrator's Bot Chat as exactly one `bot_relay.deliver` request made by the real `tools.bot_live_delivery` client, its message carrying the event's `ingress-delivery:` marker, with no CLI subprocess spawned for it."""
+    """An unowned PR event staged through the real route script is delivered to the orchestrator's Bot Chat as exactly one `bot_relay.deliver` request made by the real `bots.live_delivery` client, its message carrying the event's `ingress-delivery:` marker, with no CLI subprocess spawned for it."""
     ing.door.script = ["settled"]
     _unowned_ci_failure(ing, spawned)
     to_orch = _door_to(ing, ORCH)
@@ -303,7 +303,7 @@ def test_ac_upg_f69_c_6(ing, spawned, monkeypatch):
 
 
 def test_ac_upg_f69_c_7(tmp_path, monkeypatch):
-    """(derived, D2) With `tools.bot_live_delivery.deliver_to_live_owner` absent, `PluginManager().discover_and_load()` records nv-ingress with a load error naming `deliver_to_live_owner` and leaves it disabled."""
+    """(derived, D2) With `bots.live_delivery.deliver_to_live_owner` absent, `PluginManager().discover_and_load()` records nv-ingress with a load error naming `deliver_to_live_owner` and leaves it disabled."""
     root = tmp_path / "root"
     (root / "plugins").mkdir(parents=True)
     shutil.copytree(INGRESS_SRC, root / "plugins" / INGRESS_KEY, ignore=shutil.ignore_patterns("__pycache__"))
@@ -316,7 +316,7 @@ def test_ac_upg_f69_c_7(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "0")
     _load((INGRESS_KEY,)).unload()  # precondition: the unmodified base loads it
 
-    import tools.bot_live_delivery as live
+    import bots.live_delivery as live
 
     monkeypatch.delattr(live, "deliver_to_live_owner")
     manager = PluginManager()
@@ -538,7 +538,7 @@ def _served_turn(tmp_path, monkeypatch):
 
 def _served_block(f62, manager, role_home: Path, scope):
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
     home_token = set_hermes_home_override(str(role_home))
     scope_token = set_terminal_scope(scope)
@@ -559,7 +559,7 @@ def test_ac_upg_f69_c_14(tmp_path, monkeypatch):
 
 def test_ac_upg_f69_c_15(tmp_path, monkeypatch):
     """(derived, D10) On the same served-profile turn, nv-fleet-gates refuses the terminal call when the bound scope names another backend or is a refusal scope; with no scope bound the carried cross-profile refusal still applies."""
-    from tools.terminal_scope import TerminalPolicyRefusal
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal
 
     f62, manager, role_home, backend = _served_turn(tmp_path, monkeypatch)
     monkeypatch.setenv("TERMINAL_ENV", backend)  # ambient matches: only the scope can make it refuse
@@ -630,7 +630,7 @@ def _kanban_worker(tmp_path, monkeypatch):
 
 
 def _scoped_block(f63, manager, scope):
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
     token = set_terminal_scope(scope)
     try:

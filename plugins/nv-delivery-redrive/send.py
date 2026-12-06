@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from tools.approval_context import (
+from approval.context import (
     _approval_session_id,
     _approval_turn_id,
     reset_current_observability_context,
@@ -34,14 +34,14 @@ COMMIT_WAIT_SECONDS = 10.0
 
 
 def _sender(home: str) -> tuple[Path, str, dict[str, Path]]:
-    from tools.bot_mode_probe import _hermes_root, _profile_name, _roster
+    from bots.roster_probe import _hermes_root, _profile_name, _roster
 
     root = _hermes_root(Path(home))
     return root, _profile_name(Path(home)), dict(_roster(root))
 
 
 def _resolve_target(target: Any, me: str, roster: dict[str, Path], root: Path) -> Optional[str]:
-    from tools.bot_mode_dm import _LOCAL_TARGET_RE, _resolve_local_name
+    from bots.dm_delivery import _LOCAL_TARGET_RE, _resolve_local_name
 
     raw = str(target or "").strip().lstrip("@")
     if not raw or "/" in raw or "@" in raw:
@@ -54,13 +54,13 @@ def _resolve_target(target: Any, me: str, roster: dict[str, Path], root: Path) -
 
 def build_content(me: str, sender_home: Path, message: Any) -> str:
     """The attributed text exactly as core builds it (``tools/bot_mode_dm.py`` ``message_agent_tool``)."""
-    from tools.bot_mode_probe import _display_name, _handle
+    from bots.roster_probe import _display_name, _handle
 
     return f"Message from 🤖 {_display_name(me, sender_home)} (@{_handle(me)}): " + str(message or "").strip()
 
 
 def _runner_dm_path(command: str) -> Optional[str]:
-    from tools.bot_mode_dm import _runner_argv
+    from bots.dm_delivery import _runner_argv
 
     try:
         parts = shlex.split(command)
@@ -81,8 +81,8 @@ def _read_text(path: Path) -> Optional[str]:
 
 def _capture(ack: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[int], Optional[float]]:
     """``(dm_path, content, runner pid, runner create_time)`` from what core actually wrote."""
-    from tools import bot_mode_dm
-    from tools.process_registry import process_registry
+    from bots import dm_delivery as bot_mode_dm
+    from terminal_backends.process_registry import process_registry
 
     dm_path = content = pid = create_time = None
     session = process_registry.get(str(ack.get("process_id") or "")) if ack.get("process_id") else None
@@ -116,7 +116,7 @@ def runner_create_time(pid: Optional[int]) -> Optional[float]:
 
 def _live_dm_path(delivery_id: str) -> Optional[str]:
     """The DM path of a live admission whose runner never started: its intent file names the same id."""
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
 
     try:
         for intent in bot_mode_dm._dm_dir().glob("*.live.json"):
@@ -221,9 +221,9 @@ def _send(args: dict, next_call: Any, task_id: str, session_id: str) -> Any:
 def _dispatched(out: Any, target: str, target_home: Path) -> tuple[Optional[str], Optional[str], bool]:
     """``(process_id, dm_path, retargeted)`` of what core dispatched. ``retargeted`` is True when a ``pre_tool_call``
     ``modify`` changed ``target``, or the dispatched recipient cannot be confirmed (D3.3, E9)."""
-    from tools import bot_live_delivery
-    from tools.bot_mode_probe import _handle
-    from tools.process_registry import process_registry
+    from bots import live_delivery as bot_live_delivery
+    from bots.roster_probe import _handle
+    from terminal_backends.process_registry import process_registry
 
     try:
         ack = json.loads(out) if isinstance(out, str) else None
@@ -244,7 +244,7 @@ def _dispatched(out: Any, target: str, target_home: Path) -> tuple[Optional[str]
 
 def _intent_names(evidence_file: Any, target_home: Path) -> bool:
     """Whether the live intent pinned beside ``evidence_file`` names ``target_home``'s own Bot Chat owner."""
-    from tools.bot_mode_dm import _live_intent_file
+    from bots.dm_delivery import _live_intent_file
 
     if not isinstance(evidence_file, str) or not evidence_file:
         return False
@@ -260,9 +260,9 @@ def _intent_names(evidence_file: Any, target_home: Path) -> bool:
 def _core_answer(out: Any, retargeted: bool, target_home: Path) -> Optional[tuple[str, str, str]]:
     """E4″.1: ``(state, reason, error)`` of a DM core answered without tracking, once its answered recipient is
     confirmed to be ``target_home``'s own profile (a ``pre_tool_call`` modify may have sent it elsewhere)."""
-    from tools import bot_live_delivery
-    from tools.bot_failure_reasons import HELD_NOT_SENT
-    from tools.bot_mode_dm import _held_disposition
+    from bots import live_delivery as bot_live_delivery
+    from bots.failure_reasons import HELD_NOT_SENT
+    from bots.dm_delivery import _held_disposition
 
     try:
         ack = json.loads(out) if isinstance(out, str) else None
@@ -307,7 +307,7 @@ def _bind(inflight: Optional[int], fallback: Optional[dict[str, Any]], process_i
     if inflight is not None:
         store.bind_inflight(inflight, process_id=process_id, dm_path=dm_path, untracked=untracked)
     if fallback is not None:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         session = process_registry.get(process_id) if process_id else None
         with _fallback_lock:
@@ -343,7 +343,8 @@ def _drop_fallback(dm_path: str) -> None:
 def _track(out: Any, args: dict[str, Any], *, me: str, root: Path, sender_home: Path, target: str,
            target_home: Path, baseline_state: str, baseline: Optional[int], session_id: str,
            inflight: Optional[int] = None) -> Any:
-    from tools import bot_live_delivery, bot_mode_dm
+    from bots import live_delivery as bot_live_delivery
+    from bots import dm_delivery as bot_mode_dm
 
     if not isinstance(out, str):
         return out
@@ -416,7 +417,7 @@ def clean_refusal(output: str) -> bool:
 
 def _runner_target(command: str) -> Optional[str]:
     """The target profile of a ``--run-delivery`` command (its ``hermes -p <profile> …`` argv)."""
-    from tools.bot_mode_dm import _runner_argv
+    from bots.dm_delivery import _runner_argv
 
     try:
         parts = shlex.split(command)
@@ -431,7 +432,7 @@ def _runner_session(task_ids: set[str], command: str) -> Any:
     """``(task_id, session)`` of the registry runner running ``command`` for one of ``task_ids``, else None. Finished
     sessions count whether or not a poll already observed them: core moves a session to finished before it
     publishes, so this transform can run after a poll saw the exit."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     for task_id in task_ids:
         for entry in process_registry.list_sessions(task_id=task_id):
@@ -528,7 +529,7 @@ def _gate(command: str, dm_path: str, output: str, returncode: Any) -> Optional[
             store.set_published(ticket["delivery_id"], "settled")
         return None
     if ticket is probe.UNKNOWN:
-        from tools.bot_mode_dm import _dm_delivery_id
+        from bots.dm_delivery import _dm_delivery_id
 
         did, target = _dm_delivery_id(dm_path), _runner_target(command) or ""
         if record:

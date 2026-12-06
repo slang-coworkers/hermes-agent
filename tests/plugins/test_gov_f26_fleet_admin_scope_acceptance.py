@@ -5,7 +5,7 @@ Ships as ``tests/plugins/test_gov_f26_fleet_admin_scope_acceptance.py``. Mirrors
 ``tests/hermes_cli/test_plugin_api_compat.py``: loads ``nv-fleet-gates`` from an
 isolated ``HERMES_HOME`` with an EMPTY bundled-plugin dir through the real
 ``PluginManager().discover_and_load()`` path, primes the registry with
-``model_tools.discover_builtin_tools()`` so the gate's restricted-set backstop is
+``discover_builtin_tools()`` so the gate's restricted-set backstop is
 satisfied (and cannot mask the fleet-admin outcome), then drives the one
 ``pre_tool_call`` gate and asserts the OUTCOME per acceptance criterion.
 
@@ -55,9 +55,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # importing tools.registry alone does NOT register the built-ins; the gate's
     # restricted-set backstop reads registry.get_all_tool_names(), so prime it.
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="worker-a", edges_db=None, **settings_overrides):

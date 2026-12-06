@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from gateway.channel_directory import load_directory, resolve_channel_name
 from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
-from tools.send_message_tool import resolve_send_target
+from gateway.outbound.send import resolve_send_target
 
 
 def test_ac_rt_f07_1():
@@ -155,7 +155,7 @@ def test_ac_rt_f07_4():
     gw = GatewayConfig(platforms={Platform.SLACK: pc})
     assert gw.get_home_channel(Platform.SLACK) is pc.home_channel
 
-    from tools.send_message_tool import send_message_tool
+    from gateway.outbound.send import send_message_tool
 
     # Positive: a bare "slack" target (no explicit chat) falls back to the home
     # channel, and the home chat_id routes to the send. _send_to_platform is
@@ -166,13 +166,13 @@ def test_ac_rt_f07_4():
     with patch.object(
         gw, "get_home_channel", wraps=gw.get_home_channel
     ) as gh_spy, patch(
-        "tools.send_message_tool.prepare_send_message_platforms"
+        "gateway.outbound.send.prepare_send_message_platforms"
     ), patch(
-        "tools.interrupt.is_interrupted", return_value=False
+        "tools.context.is_interrupted", return_value=False
     ), patch(
         "gateway.config.load_gateway_config", return_value=gw
     ), patch(
-        "tools.send_message_tool._send_to_platform", send_mock
+        "gateway.outbound.send._send_to_platform", send_mock
     ), patch(
         "gateway.mirror.mirror_to_session", MagicMock(return_value=False)
     ):
@@ -187,8 +187,8 @@ def test_ac_rt_f07_4():
     gw_no_home = GatewayConfig(
         platforms={Platform.SLACK: PlatformConfig(enabled=True, token="xoxb-fake")}
     )
-    with patch("tools.send_message_tool.prepare_send_message_platforms"), patch(
-        "tools.interrupt.is_interrupted", return_value=False
+    with patch("gateway.outbound.send.prepare_send_message_platforms"), patch(
+        "tools.context.is_interrupted", return_value=False
     ), patch("gateway.config.load_gateway_config", return_value=gw_no_home):
         out = send_message_tool({"action": "send", "target": "slack", "message": "hello"})
     assert "No home channel set for slack" in out
@@ -243,7 +243,7 @@ def test_ac_rt_f07_5():
 
 def test_ac_rt_f07_6():
     """The send_message tool re-resolves a Slack user target via _resolve_slack_user_target on every call (Slack conversations.open per call), sharing no cache with the adapter."""
-    from tools.send_message_tool import _resolve_slack_user_target, send_message_tool
+    from gateway.outbound.send import _resolve_slack_user_target, send_message_tool
 
     # Stub aiohttp so the REAL _resolve_slack_user_target runs offline: it does
     # `async with aiohttp.ClientSession(...) as session:` then
@@ -266,13 +266,13 @@ def test_ac_rt_f07_6():
     send_mock = AsyncMock(return_value={"success": True})
     gw = GatewayConfig(platforms={Platform.SLACK: PlatformConfig(enabled=True, token="xoxb-fake")})
     with patch("aiohttp.ClientSession", return_value=session), patch(
-        "tools.send_message_tool.prepare_send_message_platforms"
-    ), patch("tools.interrupt.is_interrupted", return_value=False), patch(
+        "gateway.outbound.send.prepare_send_message_platforms"
+    ), patch("tools.context.is_interrupted", return_value=False), patch(
         "gateway.config.load_gateway_config", return_value=gw
     ), patch(
-        "tools.send_message_tool._resolve_slack_user_target", resolve_spy
+        "gateway.outbound.send._resolve_slack_user_target", resolve_spy
     ), patch(
-        "tools.send_message_tool._send_to_platform", send_mock
+        "gateway.outbound.send._send_to_platform", send_mock
     ), patch("gateway.mirror.mirror_to_session", MagicMock(return_value=False)):
         send_message_tool({"action": "send", "target": "slack:U01234567", "message": "hi"})
         send_message_tool({"action": "send", "target": "slack:U01234567", "message": "hi again"})

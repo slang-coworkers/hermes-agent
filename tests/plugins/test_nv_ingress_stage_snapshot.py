@@ -78,7 +78,7 @@ def _pr_event(home, delivery: str, sender: str) -> dict:
 def _run_stage(home, payload: dict) -> tuple[dict, set[str]]:
     """Run the rendered script as the adapter does (same interpreter, stdin, cwd and env factory),
     with ``-X importtime`` so the child's own imports are observable."""
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
 
     script = home.root / "scripts" / "ingress_stage.py"
     proc = subprocess.run([sys.executable, "-X", "importtime", str(script)], input=json.dumps(payload),

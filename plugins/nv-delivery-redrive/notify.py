@@ -13,6 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from .session_compat import compression_tip, session_by_title
+
 from . import store
 
 logger = logging.getLogger(__name__)
@@ -71,9 +73,9 @@ def _open_db(home: Path):
 
 
 def _bot_chat_tip(db, *, create: bool) -> Optional[str]:
-    row = db.get_session_by_title("Bot Chat")
+    row = session_by_title(db, "Bot Chat")
     if row is not None:
-        return db.get_compression_tip(row["id"]) or row["id"]
+        return compression_tip(db, row["id"])
     if not create:
         return None
     sid = db.create_session(uuid.uuid4().hex, source="cli")
@@ -104,7 +106,7 @@ def append(notice: dict[str, Any], ticket: dict[str, Any], orchestrator: Optiona
     db = _open_db(home)
     try:
         if session:
-            tip = db.get_compression_tip(session) or session
+            tip = compression_tip(db, session)
         else:
             tip = _bot_chat_tip(db, create=notice["recipient"] == ORCHESTRATOR)
         if not tip:
@@ -192,7 +194,7 @@ def transcript_carried(ticket: dict[str, Any]) -> bool:
     try:
         db = _open_db(Path(ticket["sender_home"]))
         session = ticket.get("sender_session_id")
-        tip = (db.get_compression_tip(session) or session) if session else _bot_chat_tip(db, create=False)
+        tip = compression_tip(db, session) if session else _bot_chat_tip(db, create=False)
         if not tip:
             return False
         for message in db.get_messages(tip, include_inactive=True, include_ancestors=True):

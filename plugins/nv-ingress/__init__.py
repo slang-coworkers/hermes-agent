@@ -403,8 +403,8 @@ def _setup_cli(parser) -> None:
 # Core names the delivery path resolves only when it runs; a re-pin that drops one must fail
 # the load, not the first delivery.
 _CORE_SYMBOLS = {
-    "tools.bot_live_delivery": ("find_canonical_live_owner", "deliver_to_live_owner", "PreDialError"),
-    "tools.bot_relay": ("acquire_turn_lock", "TurnBusyError", "_hermes_cli"),
+    "bots.live_delivery": ("find_canonical_live_owner", "deliver_to_live_owner", "PreDialError"),
+    "bots.relay": ("acquire_turn_lock", "TurnBusyError", "_hermes_cli"),
     "gateway.platforms.webhook": ("_WebhookDeliveryIdentity",),
 }
 

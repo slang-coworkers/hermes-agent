@@ -95,7 +95,7 @@ def _prebind_settle(fleet, monkeypatch, body):
 def test_observed_prebind_runner_still_fails_closed(fleet, monkeypatch):
     """A pre-bind runner whose exit a poll observed before its completion reached the transform is still found, so
     its unverified settled fails closed instead of passing raw."""
-    import tools.process_registry as registry_mod
+    import terminal_backends.process_registry as registry_mod
 
     real_transform = registry_mod.transform_process_output
 

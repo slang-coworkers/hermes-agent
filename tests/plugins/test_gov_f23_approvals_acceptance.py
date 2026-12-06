@@ -153,11 +153,12 @@ FLOOR_ALLOW_PROBES = [
 # command segment (tools/approval_detection.py:1354-1394), so it is refused by the floor
 # (`user_deny`) ahead of the detector.
 WRAPPED_DETECTED_DENY_PROBE = "cd repo && git push --force"
-# AC-7: the deny-EVADING AND detector-EVADING class: neither the anchored floor nor the
-# pattern detector refuses these, so with Tirith allowing/disabled they are PERMITTED PAST the
-# native guard (fall through to approval.py:4997 approved:True). This is the UNMET invariant,
-# owned by the GOV-ENF core row — recorded honestly, never hidden; GOV-F23 claims NO safety
-# credit for it.
+# AC-7: the deny-EVADING class: the anchored floor cannot match these (an f at cluster
+# position 4+). Up to v0.22.x the pattern detector missed them too, so they were PERMITTED
+# PAST the native guard — the UNMET invariant owned by the GOV-ENF core row. Upstream v0.23.6's
+# detector reads git's combined short-flag cluster (approval/detection: "git force push short
+# flag"), so the guard now REFUSES them; AC-7 flipped as its docstring prescribes. GOV-F23 still
+# claims NO credit: the refusal comes from the core detector, not from the rendered floor.
 FAILOPEN_PROBES = [
     # DIRECT (unwrapped) force-push whose combined cluster puts the force `f` at
     # position 4+, past the floor's positions-1-3 short-cluster globs AND the core
@@ -435,8 +436,8 @@ def test_ac_gov_f23_4(tmp_path, monkeypatch):
     rather than unions, :372-376): the builder's own entry governs under its
     override, and after the switch to the reviewer the builder's entry is neither
     matched nor approved while the reviewer's own entry is matched."""
-    import tools.approval as ta
-    import tools.approval_context as tac
+    import approval.gate as ta
+    import approval.context as tac
     from hermes_cli import managed_scope
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -611,11 +612,11 @@ def test_ac_gov_f23_7(tmp_path, monkeypatch):
     the operator's credential ACL before any real-credential unattended run (NOT a merge
     pre-condition; ADR §Ship gate B), with GOV-ENF the lifter. This test asserts only the
     authorization DECISION on a hermetic fixture, never an actual outbound (§Ship gate C).
-    When GOV-ENF lands these assertions FLIP (the class becomes refused) — that flip is the
-    signal GOV-ENF closed the gap, and this test is updated then. A PASS here means the gap
-    is present and documented as expected, NOT that the invariant is met."""
-    import tools.approval as ta
-    import tools.approval_context as tac
+    When the core closes the gap these assertions FLIP (the class becomes refused) and this
+    test is updated then. FLIPPED on v0.23.6: upstream's detector now flags the combined-cluster
+    force push, so the floor still misses it (asserted) but the guard REFUSES it (asserted)."""
+    import approval.gate as ta
+    import approval.context as tac
     from hermes_cli import managed_scope
 
     home = _write_home(tmp_path, monkeypatch)
@@ -659,13 +660,15 @@ def test_ac_gov_f23_7(tmp_path, monkeypatch):
             )
         except ImportError:
             pass  # Tirith not installed; guard honors tirith_fail_open (default True -> allow)
-        # Both layers GOV-F23 configures fail to recognize the probe (deny-floor miss AND
-        # pattern-detector miss), so with Tirith neutralized the guard approves it — the
-        # UNMET invariant GOV-ENF owns, recorded here rather than hidden.
+        # The deny floor GOV-F23 renders still misses the probe; with Tirith neutralized the
+        # refusal below is the core pattern detector's alone.
         for probe in FAILOPEN_PROBES:
             assert ta._match_user_deny_rule(probe) is None, probe
-            assert ta.detect_dangerous_command(probe)[0] is False, probe
-            assert ta.check_all_command_guards(probe, "local")["approved"] is True, probe
+            # v0.23.6: the core detector now reads git's combined short-flag cluster, so
+            # the force push is flagged and the unattended guard REFUSES it (the flip).
+            assert ta.detect_dangerous_command(probe)[0] is True, probe
+            verdict = ta.check_all_command_guards(probe, "local")
+            assert verdict["approved"] is False, (probe, verdict)
     finally:
         monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
         with ta._lock:

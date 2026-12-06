@@ -273,7 +273,7 @@ def _fake_door_authority(monkeypatch, calls: list) -> None:
     """The v0.22.5 door's RPC and endpoint discovery, and nothing else: the authority admits the
     message into the profile's Bot Chat (created on first use) and settles it."""
     import hermes_cli.gateway_runtime as runtime
-    import tools.bot_live_delivery as live
+    import bots.live_delivery as live
     from hermes_state import SessionDB
 
     ready = SimpleNamespace(state="ready", endpoint=SimpleNamespace(instance_id="lease-1"))
@@ -284,7 +284,9 @@ def _fake_door_authority(monkeypatch, calls: list) -> None:
                       "prompt": params["message"]})
         db = SessionDB(db_path=Path(home) / "state.db")
         try:
-            row = db.get_session_by_title("Bot Chat")
+            # v0.23.6: the compatibility SessionDB has no get_session_by_title; same exact-title read.
+            record = db._store.sessions.get_by_title("Bot Chat")
+            row = record.as_session_row() if record is not None else None
             session_id = row["id"] if row else f"bot-chat-{params['id'][:12]}"
             if row is None:
                 db.create_session(session_id, "cli")
@@ -835,7 +837,7 @@ def test_ac_ing_f66_9(ingress, monkeypatch, event, action, conclusion):
 def test_ac_ing_f66_10(ingress, monkeypatch, capsys):
     """Remapping an owner (CLI verb and model tool) is orchestrator-only AND passes the human-approval gate before any mutation; denial, timeout or no-human context refuses with no ledger change (floor f)."""
     import hermes_cli.plugins as hp
-    from tools import approval
+    from approval import gate as approval
 
     for prof, sid in ((OWNER, "S-fix"), (OTHER, "S-rev")):
         _seed_session(ingress.root / "profiles" / prof, sid)
@@ -1216,8 +1218,10 @@ def test_ac_ing_f66_13(ingress, tmp_path, monkeypatch, capsys):
                 _post_raw(port, "push-hook", raw, {**base, "X-GitHub-Delivery": f"{label}-none"}))
         finally:
             _stop_adapter(adapter, loop)
+    # A bad or absent signature: the release's uniform unknown-route 404 (upstream 90ad8bbc80, so a bad
+    # signature cannot enumerate routes); the guard must answer exactly as the built-in does.
     assert results["guard"] == results["builtin"] and results["builtin"][0] == 202 \
-        and results["builtin"][1] == results["builtin"][2] == 401
+        and results["builtin"][1] == results["builtin"][2] == 404
     _legacy_route_parity(tmp_path, monkeypatch)
 
     from gateway.platform_registry import platform_registry
@@ -1237,7 +1241,7 @@ def test_ac_ing_f66_13(ingress, tmp_path, monkeypatch, capsys):
 
 def test_ac_ing_f66_14(ingress, tmp_path, monkeypatch):
     """No model-driven tool in the gateway sandbox can reach the loopback route: the rendered fleet keeps sandbox enforcement on with the ssh backend for every profile, no profile config or env template enables any of the three private-URL switches, and the release URL guard refuses the ingress loopback URL under the rendered config; the running gateway process's own env override is checked live by AC-20 step 1 (trust point 3, derived)."""
-    from tools import url_safety
+    from utils import url_safety as url_safety
 
     out = tmp_path / "out"
     _render(tmp_path, out)

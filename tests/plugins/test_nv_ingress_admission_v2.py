@@ -73,7 +73,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "0")
 
     import hermes_cli.gateway_runtime as runtime
-    import tools.bot_live_delivery as live
+    import bots.live_delivery as live
 
     door: list[dict] = []
     ready = SimpleNamespace(state="ready", endpoint=SimpleNamespace(instance_id="lease-1"))
@@ -127,7 +127,11 @@ async def test_ac_ing_f66_2_real_admission(home):
             assert resp.status == 202, await resp.text()
             assert len(seen) == 1 and seen[0][0].startswith("webhook:v2:"), seen
             assert isinstance(seen[0][1], dict) and seen[0][1].get("action") == "skip", seen
-            assert not authority.db._read_all("SELECT 1 FROM session_admissions WHERE request_id = ?", (DELIVERY,))
+            # v0.23.6: the authority's store is ``authority.persistence`` (no ``.db``); read its admissions raw.
+            from tests.fixtures.storage_holder import raw_holder
+            with raw_holder(authority.persistence)._read_ctx() as conn:
+                admitted = conn.execute("SELECT 1 FROM session_admissions WHERE request_id = ?", (DELIVERY,)).fetchall()
+            assert not admitted
         ledger = _submodules(loaded)["ledger"]
         conn = ledger.connect()
         try:

@@ -109,7 +109,7 @@ _conns: dict[str, sqlite3.Connection] = {}
 
 def root() -> Path:
     from hermes_constants import get_hermes_home
-    from tools.bot_mode_probe import _hermes_root
+    from bots.roster_probe import _hermes_root
 
     return _hermes_root(get_hermes_home())
 

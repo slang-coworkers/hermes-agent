@@ -109,7 +109,7 @@ def test_exhausted_notice_warning_says_the_stop_was_lifted(env, caplog):
     import json
     import logging
 
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     env.monkeypatch.setattr(smt, "send_message_tool", lambda args, **k: json.dumps(
         {"error": "down"} if NOTICE_TAIL in args.get("message", "") else {"success": True}))

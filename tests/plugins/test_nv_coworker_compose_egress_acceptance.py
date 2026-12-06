@@ -358,7 +358,7 @@ def test_ac_iso_f14_4(tmp_path, monkeypatch):
 
     egress_keys = list(PROXY_VARS) + list(NO_PROXY_VARS) + list(CA_BUNDLE_VARS) + list(PROVIDER_ENV)
 
-    from tools.environments import docker as docker_mod
+    from terminal_backends import docker as docker_mod
     DockerEnvironment = docker_mod.DockerEnvironment
 
     # --- persist:false spawn (persist:false is the render's pinned egress posture) -------------

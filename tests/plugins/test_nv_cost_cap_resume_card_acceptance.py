@@ -7,7 +7,7 @@ Loaded through the REAL discovery path (shape: tests/hermes_cli/test_plugin_api_
 isolated HOME whose fleet root is <HOME>/.hermes and whose plugin-serving profile is
 <HOME>/.hermes/profiles/<name>, so the profile-local sentinel and the fleet-root sentinel are DISTINCT
 paths. Core `agent.estop` is real; `disengage` is spied with a wrapper that calls the real function.
-The plugin's delivery goes through core's send engine `tools.send_message_tool.send_message_tool` (the
+The plugin's delivery goes through core's send engine `gateway.outbound.send.send_message_tool` (the
 `hermes send` path), replaced by a recorder (no network). Every test except test_ac_cost_f30_b_10 (the explicit non-regression) fails on d0402936
 because `resume.py` and the resume tables do not exist there.
 
@@ -101,7 +101,7 @@ def env(tmp_path, monkeypatch):
 
     from agent import estop
 
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     sent = []
 
@@ -348,7 +348,7 @@ def test_ac_cost_f30_b_2(env):
     mod = env.mod
 
     # (a) send_message returns an error: recorded, not retried, stop kept, card still pending.
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     env.monkeypatch.setattr(smt, "send_message_tool",
                             lambda args, **k: env.sent.append({"tool": "send_message", "args": args})
@@ -940,7 +940,7 @@ def test_ac_cost_f30_b_12(env):
                       (builtins, "open"), (io, "open"), (os, "open"), (sqlite3, "connect"),
                       (logging.Logger, "_log")):
         mp.setattr(obj, attr, _io(f"{getattr(obj, '__name__', obj)}.{attr}", getattr(obj, attr)))
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     mp.setattr(smt, "send_message_tool", _io("send_message_tool", smt.send_message_tool))
     mp.setattr(env.estop, "disengage", _dis)
@@ -1124,7 +1124,7 @@ def test_ac_cost_f30_b_14(env):
 
 def test_erratum_e1_notice_bounded_retry(env):
     """Erratum E1 (AC-COST-F30.b-14 evidence): a post-resume notice whose send fails transiently is retried by the drain, at most 3 attempts in total (AC-2 still covers failed cards, which are never retried)."""
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     notice_failures_left = {"n": 1}
 

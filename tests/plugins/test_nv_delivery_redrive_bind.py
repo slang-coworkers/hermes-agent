@@ -18,7 +18,7 @@ _MINTED = re.compile(r"nv-redrive:[0-9a-f]{32}")
 def _seen_ids(fleet, monkeypatch, *calls, raise_in_next=False):
     """Run each ``(tool_name, tool_call_id)`` through the plugin's middleware with a recording ``next_call``.
     Returns, per call, the observability ids bound while ``next_call`` ran and the ids bound after it returned."""
-    from tools import approval_context as ctx
+    from approval import context as ctx
 
     middleware = fleet.loaded.module.send.middleware
     seen = []

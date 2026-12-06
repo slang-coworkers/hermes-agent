@@ -21,7 +21,8 @@ import hermes_yaml as yaml
 
 import hermes_cli.plugins as plugins_mod
 from hermes_cli.plugins import PluginManager
-from tools import approval, approval_context
+from approval import gate as approval
+from approval import context as approval_context
 
 PLUGIN_KEY = "nv-fleet-gates"
 _REPO = Path(__file__).resolve().parents[2]
@@ -65,8 +66,8 @@ def _prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # The plugin's load-time restricted-set assertion reads get_all_tool_names().
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _load(tmp_path, monkeypatch, *, profile="worker-a", role=None, edges_db=None):

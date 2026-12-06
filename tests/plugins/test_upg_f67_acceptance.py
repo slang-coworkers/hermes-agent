@@ -635,7 +635,7 @@ def _bot_chat_target(home, monkeypatch):
 
     Any child process the delivery tries to start is recorded and refused."""
     import cron.scheduler_delivery as delivery
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     seen, spawned = [], []
 

@@ -63,6 +63,11 @@ def _load(tmp_path, monkeypatch, profile="builder", **learnings):
     cfg = {"plugins": {"enabled": [PLUGIN_KEY],
                        "entries": {PLUGIN_KEY: {"settings": _settings(tmp_path, **learnings)}}}}
     (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    # v0.23.6 refuses a named profile home that was never created: the store's orchestrator home must exist.
+    orch = root / "profiles" / "orchestrator"
+    orch.mkdir(parents=True, exist_ok=True)
+    if not (orch / "config.yaml").exists():
+        (orch / "config.yaml").write_text("{}\n", encoding="utf-8")
     bundled = tmp_path / "empty-bundled"
     bundled.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
@@ -72,8 +77,8 @@ def _load(tmp_path, monkeypatch, profile="builder", **learnings):
     for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD", "HERMES_CRON_SESSION", "HERMES_SESSION_PLATFORM",
                 "HERMES_SESSION_ID"):
         monkeypatch.delenv(var, raising=False)
-    import model_tools
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]

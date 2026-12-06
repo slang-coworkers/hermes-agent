@@ -151,9 +151,8 @@ def _fleet_prime_registry(monkeypatch, hermes_home, bundled):
     monkeypatch.delenv("HERMES_ENABLE_PROJECT_PLUGINS", raising=False)
     # importing tools.registry alone does NOT register the built-ins; the gate's
     # restricted-set backstop reads registry.get_all_tool_names(), so prime it.
-    import model_tools
-
-    model_tools.discover_builtin_tools()
+    from tools.registry import discover_builtin_tools
+    discover_builtin_tools()
 
 
 def _fleet_load(tmp_path, monkeypatch, *, profile="worker-a", edges_db=None, **settings_overrides):
@@ -270,7 +269,7 @@ def test_ac_self_f54_5(tmp_path):
     import json
 
     from tools.memory_tool import memory_tool, MemoryStore
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     applied_text = "default-off memory edit applied to the store"
     staged_text = "enabled memory edit held for approval"

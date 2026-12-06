@@ -3,7 +3,7 @@
 Every owned ESTOP publish (``store.engage_owned``) raises ONE card bound to that exact stop: the
 published bytes, the ownership receipt, the reason, ``engaged_at`` and core's candidate sentinel
 paths at publish time. The card is queued in ``resume_outbox`` and delivered to
-``settings.resume_card_target`` through core's send engine (``tools.send_message_tool``, the
+``settings.resume_card_target`` through core's send engine (``gateway.outbound.send``, the
 ``hermes send`` path), at most once per card.
 
 The ONLY release is ``approve_resume``: an authorized operator of the OWNING profile, a card that is
@@ -213,7 +213,7 @@ def raise_card(session_id, *, origin, sentinel, published_body, receipt, reason,
 # --- delivery ---------------------------------------------------------------
 
 def _send(target, text):
-    from tools.send_message_tool import send_message_tool
+    from gateway.outbound.send import send_message_tool
 
     return send_message_tool({"action": "send", "target": target, "message": text})
 

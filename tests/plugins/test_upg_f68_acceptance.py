@@ -554,7 +554,7 @@ def _bot_chat_target(home, monkeypatch):
     import cron.scheduler_delivery as delivery
     from agent.secret_scope import set_multiplex_active
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     seen, spawned = [], []
 
@@ -730,9 +730,9 @@ def bot_world(tmp_path, monkeypatch):
     launcher is this checkout's real CLI. The DM dir lives under the test's temp root; teardown stops every runner."""
     import tempfile
 
-    from tools import bot_relay
-    from tools import bot_mode_probe
-    from tools.process_registry import process_registry
+    from bots import relay as bot_relay
+    from bots import roster_probe as bot_mode_probe
+    from terminal_backends.process_registry import process_registry
 
     root = tmp_path / ".hermes"
     target = root / "profiles" / _BOT
@@ -779,7 +779,7 @@ def _authority_owner(world, monkeypatch, reply, *, persist_row=True):
     clear it claims nothing, so the receipt stays `queued`."""
     import time
 
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     assert _f62h is not None, "the FLEET-F62.h carry (tests/plugins/fleet_f62_h_rig.py) is not at this head"
     state_dir = world.root.parent / "authority-state"
@@ -901,7 +901,7 @@ try:
     import hermes_bootstrap  # noqa: F401  (the runner's own boot step)
 except Exception:
     pass
-from tools import bot_mode_dm
+from bots import dm_delivery as bot_mode_dm
 admit = bot_mode_dm._admit_live_dm
 def admitted(*args, **kwargs):
     record = admit(*args, **kwargs)
@@ -932,8 +932,8 @@ def _admissions_for(world, needle):
 
 
 def _ac21_real_turn(world):
-    from tools.bot_live_delivery import read_delivery_result
-    from tools.process_registry import process_registry
+    from bots.live_delivery import read_delivery_result
+    from terminal_backends.process_registry import process_registry
 
     reply = "REPLY_R8_21_real_turn"
     authority = _real_authority(world, reply)
@@ -997,7 +997,7 @@ def _delivered():
 
 
 def _send(agent, task_id):
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
 
     return json.loads(bot_mode_dm.message_agent_tool(target=f"@{_BOT}", message=_DM_BODY, task_id=task_id,
                                                      agent=agent))
@@ -1060,7 +1060,7 @@ def _kill_runner(process_registry, proc_id):
     import psutil
 
     # A refused signal and a slow reap return the same dict; only the kill's log lines tell them apart.
-    kill_log = logging.getLogger("tools.process_registry")
+    kill_log = logging.getLogger("terminal_backends.process_registry")
     seen: list[logging.LogRecord] = []
     tap = logging.Handler(logging.INFO)
     tap.emit = seen.append
@@ -1103,13 +1103,13 @@ def _kill_runner(process_registry, proc_id):
 
 
 def _receipt(world, did):
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     return read_delivery_result(world.target, did) or {}
 
 
 def _ac19_sender_turn_end(request):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     db = _target_db(world)
@@ -1136,9 +1136,9 @@ def _ac19_sender_turn_end(request):
 
 def _ac19_no_authority(request):
     from hermes_state import SessionDB
-    from tools import bot_live_delivery as mailbox
-    from tools import bot_mode_dm
-    from tools.process_registry import process_registry
+    from bots import live_delivery as mailbox
+    from bots import dm_delivery as bot_mode_dm
+    from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     assert _f62h is not None, "the FLEET-F62.h carry (tests/plugins/fleet_f62_h_rig.py) is not at this head"
@@ -1164,7 +1164,7 @@ def _ac19_no_authority(request):
 
 def _ac19_restart_before_accept(request):
     """The target authority admits and answers, then dies before it schedules the turn."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     reply = "REPLY_R8_19_recovered"
@@ -1194,7 +1194,7 @@ def _ac19_restart_before_accept(request):
 
 def _ac19_restart_mid_turn(request):
     """The target authority dies inside the delivery's turn: never re-executed, and its `ambiguous` stays last."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     authority = _real_authority(world, "REPLY_R8_19_never")
@@ -1225,7 +1225,7 @@ def _ac19_restart_mid_turn(request):
 def _ac19_transient_retry(request):
     """The delivery's turn fails transiently (429), and core's one derived retry (`bot:<id>:retry`) answers it."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     reply = "REPLY_R8_19_retry"
@@ -1424,7 +1424,7 @@ def test_ac_upg_f68_21(bot_world, shape, path):
     never lands (both turn-start and turn-end persists log and continue, `agent/turn_context.py:509-525`); this node's
     world loads nv-delivery-redrive with tracking live and sends through the real tool executor, a push sender, so the
     plugin's gate is what keeps core's `settled` from reaching the sender."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     if path == "real_turn":
         _ac21_real_turn(bot_world)
@@ -1445,7 +1445,7 @@ def test_ac_upg_f68_21(bot_world, shape, path):
     assert out.get("status") == "queued" and out.get("delivery_id"), out
     proc_id = out["process_id"]
     if path == "live_owner_unpersisted":
-        from tools.bot_live_delivery import read_delivery_result
+        from bots.live_delivery import read_delivery_result
 
         assert out.get("redrive", {}).get("tracked") is True, out
         owner.gate.set()
@@ -1477,8 +1477,8 @@ def test_ac_upg_f68_21(bot_world, shape, path):
 
 def test_ac_upg_f68_22(bot_world):
     """(R4 re-spec of AC-FLEET-F62.g-15) The DM-cache sweep covers every delivery-state file kind: aged `*.signal` and `*.signal.tmp` sidecars and aged DM files are removed, and so is any delivery-state file kind the item-4 port adds. A fresh file of each kind is kept, and the durable state of a delivery that is still pending is never removed (F62.g-15's cases, `test_fleet_f62_g_acceptance.py:660-671` @0615c1e7, kept)."""
-    from tools import bot_live_delivery as live
-    from tools import bot_mode_dm
+    from bots import live_delivery as live
+    from bots import dm_delivery as bot_mode_dm
 
     dm_dir = bot_mode_dm._dm_dir()
     now = 2_000_000_000.0

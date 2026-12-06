@@ -124,8 +124,8 @@ def _stub_deliver(state_dir, home, params):
     record with no ``admission_id``), ``held`` (the session-writer refusal), ``refuse:<reason>`` (an owner-state
     refusal), ``terminal:<status>:<reason>`` (a receipt already ended)."""
     from hermes_cli.gateway_client import GatewayRPCError
-    from tools import bot_live_delivery as mailbox
-    from tools.bot_failure_reasons import HELD_NOT_SENT
+    from bots import live_delivery as mailbox
+    from bots.failure_reasons import HELD_NOT_SENT
 
     _log_call(state_dir, "deliver", home, params)
     mode = _authority_cfg(state_dir).get("modes", {}).get(_profile_of(home), "admit")
@@ -156,8 +156,8 @@ def _stub_deliver(state_dir, home, params):
 def _stub_settle(state_dir, home, params):
     """``bot_relay.settle``: the never-admitted id's terminal not-sent receipt (``gateway/session_bot.py``
     ``_not_sent_record``), or the existing one."""
-    from tools import bot_live_delivery as mailbox
-    from tools.bot_failure_reasons import HELD_NOT_SENT
+    from bots import live_delivery as mailbox
+    from bots.failure_reasons import HELD_NOT_SENT
 
     _log_call(state_dir, "settle", home, params)
     with mailbox._locked(home) as root:
@@ -176,7 +176,7 @@ def install_authority(state_dir, setattr_=setattr):
     """Every profile named in ``authority.json`` ``ready`` (default: the target and the orchestrator) has a ready
     authority; every other home keeps core's real discovery."""
     import hermes_cli.gateway_runtime as runtime
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     real = runtime.discover_gateway_endpoint
 
@@ -193,7 +193,7 @@ def install_authority(state_dir, setattr_=setattr):
 def _make_sender_agent():
     """A real AIAgent (tests/agent/test_run_agent.py fixture shape) acting as the default profile's Bot Chat."""
     from run_agent import AIAgent
-    from tools.bot_mode_dm import message_agent_tool_schema
+    from tools.message_agent_tool import message_agent_tool_schema
 
     with (
         patch("model_tools.get_tool_definitions", return_value=[]),
@@ -232,7 +232,7 @@ _RUNNER_SHIM = textwrap.dedent('''\
         time.sleep(0.05)
     from tests.plugins.fleet_f62_h_rig import install_authority
     install_authority({state_dir!r})
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
     overrides = Path({state_dir!r}) / "runner.json"
     if overrides.exists():
         for key, value in json.loads(overrides.read_text(encoding="utf-8-sig")).items():
@@ -265,9 +265,10 @@ def fleet_fixture(tmp_path, monkeypatch):
     """A Bot-Mode-managed root: sender = default ('hermes'), target 'researcher', orchestrator; plugin enabled; the
     target's and the orchestrator's authorities are the stub."""
     from hermes_cli import plugins as plugins_mod
-    from tools import bot_live_delivery as mailbox
-    from tools import bot_mode_dm, bot_mode_probe
-    from tools.process_registry import process_registry
+    from bots import live_delivery as mailbox
+    from bots import dm_delivery as bot_mode_dm
+    from bots import roster_probe as bot_mode_probe
+    from terminal_backends.process_registry import process_registry
 
     assert PLUGIN_SRC.is_dir(), "plugin source missing"
     bot_mode_probe._reset_cache_for_tests()
@@ -497,7 +498,7 @@ def _kill(runner, *, tree=True):
 
 def _busy(fleet, profile=TARGET):
     """Hold ``profile``'s real cross-process turn lock (core's flock), as a long turn of that profile does."""
-    from tools.bot_relay import acquire_turn_lock
+    from bots.relay import acquire_turn_lock
 
     return acquire_turn_lock(fleet.root, profile, timeout_seconds=0)
 
@@ -529,7 +530,7 @@ def _restart_gateway(fleet, monkeypatch, *, crash=False):
     """A gateway restart: a FRESH process registry recovered from the checkpoint (a new gateway process starts with
     an empty one) plus a freshly loaded plugin manager. ``crash`` models an abrupt death, in which the old process never
     collects an exit it had not collected yet. Returns how many runners the new registry recovered as detached."""
-    from tools import process_registry as pr_mod
+    from terminal_backends import process_registry as pr_mod
 
     if crash:
         monkeypatch.setattr(fleet.registry, "_finish_exited", lambda *a, **k: None)
@@ -549,7 +550,7 @@ def _notices(fleet, home_name, delivery_id):
 
 def _admissions(home, needle):
     """Every mailbox receipt in ``home`` whose message contains ``needle``: one per admission core ever made."""
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     root = mailbox._root(home)
     found = []

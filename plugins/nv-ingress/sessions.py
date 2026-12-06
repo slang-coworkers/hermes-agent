@@ -15,6 +15,27 @@ BOT_CHAT_TITLE = "Bot Chat"
 _MAX_HOPS = 100
 
 
+def _compression_tip(db: Any, session_id: str) -> str:
+    """The live end of ``session_id``'s compression chain, or the id itself.
+
+    v0.23.x's compatibility ``SessionDB`` dropped ``get_compression_tip``; its storage interface
+    (``db._store.lineage``) answers the same question. Older releases answer on ``SessionDB``.
+    """
+    legacy = getattr(db, "get_compression_tip", None)
+    if callable(legacy):
+        return legacy(session_id) or session_id
+    return db._store.lineage.tip(session_id) or session_id
+
+
+def _session_by_title(db: Any, title: str) -> dict[str, Any] | None:
+    """The session row titled exactly ``title`` (v0.23.x: ``db._store.sessions.get_by_title``)."""
+    legacy = getattr(db, "get_session_by_title", None)
+    if callable(legacy):
+        return legacy(title)
+    record = db._store.sessions.get_by_title(title)
+    return record.as_session_row() if record is not None else None
+
+
 @contextmanager
 def _db(profile: str) -> Iterator[Any | None]:
     from hermes_cli.profiles import get_profile_dir
@@ -41,12 +62,12 @@ def tip(profile: str, session_id: str) -> str:
     with _db(profile) as db:
         if db is None:
             return session_id
-        return db.get_compression_tip(session_id) or session_id
+        return _compression_tip(db, session_id)
 
 
 def bot_chat(profile: str) -> str | None:
     with _db(profile) as db:
-        row = db.get_session_by_title(BOT_CHAT_TITLE) if db is not None else None
+        row = _session_by_title(db, BOT_CHAT_TITLE) if db is not None else None
         return row.get("id") if row else None
 
 
@@ -111,7 +132,7 @@ def marker_present(profile: str, session_id: str, marker: str) -> bool:
     with _db(profile) as db:
         if db is None or not session_id:
             return False
-        current: str | None = db.get_compression_tip(session_id) or session_id
+        current: str | None = _compression_tip(db, session_id)
         seen = set()
         while current and current not in seen and len(seen) < _MAX_HOPS:
             seen.add(current)
