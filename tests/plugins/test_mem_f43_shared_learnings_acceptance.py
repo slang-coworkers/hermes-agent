@@ -435,3 +435,113 @@ def test_mem_f43_wiki_skill_seed_keeps_operator_copy(tmp_path, monkeypatch):
     copies = sorted(p.parent for p in (home / "skills").rglob("SKILL.md") if p.parent.name == "llm-wiki")
     assert copies == [edited], copies
     assert "operator copy" in (edited / "SKILL.md").read_text(encoding="utf-8")
+
+
+def _llm_wiki_copies(home):
+    return sorted(p.parent for p in (home / "skills").rglob("SKILL.md")
+                  if p.parent.name == "llm-wiki" and ".restore-backups" not in p.parts)
+
+
+def test_mem_f43_wiki_skill_seed_waits_for_a_publication_in_flight(tmp_path, monkeypatch):
+    """The seed takes core's skill publication lock: while a writer holds it, the seed waits, and
+    the copy that writer publishes is the one kept (no official copy beside it, nothing moved)."""
+    import threading
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools.skill_manager_tool import _skill_mutation_lock
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    edited = home / "skills" / "custom" / "llm-wiki"
+    token = set_hermes_home_override(str(home))
+    try:
+        errors: list = []
+
+        def seed():
+            inner = set_hermes_home_override(str(home))
+            try:
+                loaded.module._ensure_wiki_skill()
+            except Exception as exc:  # surfaced by the assertion below
+                errors.append(exc)
+            finally:
+                reset_hermes_home_override(inner)
+
+        with _skill_mutation_lock("llm-wiki"):
+            worker = threading.Thread(target=seed)
+            worker.start()
+            worker.join(0.5)
+            assert worker.is_alive(), "the seed did not wait for the skill publication lock"
+            assert _llm_wiki_copies(home) == [], "the seed installed while a publication held the lock"
+            edited.mkdir(parents=True)
+            (edited / "SKILL.md").write_text("---\nname: llm-wiki\ndescription: operator copy\n---\nlocal\n",
+                                             encoding="utf-8")
+        worker.join(30)
+        assert not worker.is_alive() and errors == [], errors
+    finally:
+        reset_hermes_home_override(token)
+    assert _llm_wiki_copies(home) == [edited]
+    assert "operator copy" in (edited / "SKILL.md").read_text(encoding="utf-8")
+    assert not (home / "skills" / ".restore-backups").exists()
+
+
+def test_mem_f43_wiki_skill_seed_never_replaces_a_copy_published_at_its_path(tmp_path, monkeypatch):
+    """A copy that appears at the official path while the seed stages its own is kept: the publish
+    never replaces it, counts as done, and leaves no staging dir behind."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    canonical = home / "skills" / "research" / "llm-wiki"
+    real_copytree = shutil.copytree
+
+    def racing_copytree(src, dst, *args, **kwargs):
+        if Path(src).name == "llm-wiki" and not canonical.exists():
+            canonical.mkdir(parents=True)
+            (canonical / "SKILL.md").write_text("---\nname: llm-wiki\ndescription: operator copy\n---\nraced\n",
+                                                encoding="utf-8")
+        return real_copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", racing_copytree)
+    token = set_hermes_home_override(str(home))
+    try:
+        loaded.module._ensure_wiki_skill()
+    finally:
+        reset_hermes_home_override(token)
+    assert _llm_wiki_copies(home) == [canonical]
+    assert "raced" in (canonical / "SKILL.md").read_text(encoding="utf-8")
+    assert not (home / "skills" / ".restore-backups").exists()
+    assert [p.name for p in (home / "skills").iterdir() if p.name.startswith(".llm-wiki")] == []
+
+
+def test_mem_f43_wiki_skill_seed_installs_the_official_copy_with_provenance(tmp_path, monkeypatch):
+    """With no active copy, activation installs the official optional copy byte for byte, and the
+    follow-up sync records its official provenance in the hub lock."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from tools.skills_sync import dir_hash
+
+    home = tmp_path / "orch"
+    home.mkdir()
+    loaded.module.activate_shared_learnings({"orch": str(home)}, "orch", CLONE)
+    canonical = home / "skills" / "research" / "llm-wiki"
+    assert _llm_wiki_copies(home) == [canonical]
+    official = Path(__file__).resolve().parents[2] / "optional-skills" / "research" / "llm-wiki"
+    assert dir_hash(canonical) == dir_hash(official)
+    lock = json.loads((home / "skills" / ".hub" / "lock.json").read_text(encoding="utf-8"))
+    assert lock["installed"]["llm-wiki"]["install_path"] == "research/llm-wiki"
+
+
+def test_mem_f43_wiki_skill_seed_lock_is_core_s_publication_lock(tmp_path, monkeypatch):
+    """The seed's lock file is the one core's skill writes lock (pinned, so a core rename is caught)."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools.skill_manager_tool import _skill_lock_path
+
+    home = tmp_path / "orch"
+    token = set_hermes_home_override(str(home))
+    try:
+        with loaded.module._skill_publication_lock(home / "skills", "llm-wiki"):
+            pass
+        assert [p for p in (home / "skills" / ".locks").iterdir()] == [_skill_lock_path("llm-wiki")]
+    finally:
+        reset_hermes_home_override(token)

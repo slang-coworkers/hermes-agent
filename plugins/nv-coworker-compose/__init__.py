@@ -21,7 +21,9 @@ spent twice.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import hashlib
 import itertools
 import json
 import logging
@@ -651,25 +653,105 @@ _WIKI_FOLD_PROMPT = (
 )
 
 
-def _ensure_wiki_skill() -> None:
-    """Seed ``llm-wiki`` into the active Hermes home when ``sync_skills`` did not.
+_WIKI_SKILL = "llm-wiki"
+# Scanner skips: dot dirs (.hub, .archive, .locks, a seed's own staging dir, ...) and dependency trees.
+_SKILL_SCAN_SKIP = frozenset(("node_modules", "venv", "site-packages", "__pycache__"))
+_SEED_COPY_IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+
+
+def _skill_md_files(root: Path):
+    """Every SKILL.md under ``root`` outside dot dirs and dependency trees."""
+    for md in sorted(root.rglob("SKILL.md")) if root.is_dir() else ():
+        parts = md.relative_to(root).parts[:-1]
+        if not any(part.startswith(".") or part in _SKILL_SCAN_SKIP for part in parts):
+            yield md
+
+
+def _is_wiki_skill(md: Path) -> bool:
+    from tools.skill_usage import read_skill_name
+    return md.parent.name == _WIKI_SKILL or read_skill_name(md, md.parent.name) == _WIKI_SKILL
+
+
+def _official_wiki_source() -> Optional[tuple[Path, str]]:
+    """The official optional ``llm-wiki`` copy and its install path (relative to optional-skills/)."""
+    import hermes_constants
+    here = Path(hermes_constants.__file__).resolve().parent
+    default = next((d / "optional-skills" for d in (here, here.parent) if (d / "optional-skills").is_dir()), None)
+    optional = hermes_constants.get_optional_skills_dir(default)
+    for md in _skill_md_files(optional):
+        if _is_wiki_skill(md):
+            return md.parent, md.parent.relative_to(optional).as_posix()
+    return None
+
+
+@contextlib.contextmanager
+def _skill_publication_lock(skills_dir: Path, name: str):
+    """The per-skill lock core's skill writes hold (``tools.skill_manager_tool._skill_mutation_lock``):
+    an exclusive lock on ``<skills>/.locks/<sha256(basename)>.lock``. Pinned to core's path by test."""
+    digest = hashlib.sha256(Path(name).name.encode("utf-8", "surrogatepass")).hexdigest()
+    lock_path = skills_dir / ".locks" / f"{digest}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:  # Windows: msvcrt byte-range lock, as core takes it
+        import msvcrt
+        if not lock_path.exists() or lock_path.stat().st_size == 0:
+            lock_path.write_text(" ", encoding="utf-8")
+        with open(lock_path, "r+", encoding="utf-8") as fd:
+            msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fd.seek(0)
+                msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    with open(lock_path, "a+", encoding="utf-8") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _ensure_wiki_skill() -> bool:
+    """Seed ``llm-wiki`` into the active Hermes home when ``sync_skills`` did not; True when it
+    installed a copy.
 
     Upstream moved ``llm-wiki`` from the bundled ``skills/`` tree to ``optional-skills/``,
     so ``sync_skills`` no longer copies it and the fold job would run without its skill.
-    Install the official optional copy only when no active skill of that name exists, so
-    an operator-edited copy is never replaced. Cores that still bundle it, or that lack the
-    optional-skill API, need nothing here."""
-    from tools import skills_sync as ss
-    for md in ss._iter_active_skill_mds(sort=True):
-        if md.parent.name == "llm-wiki" or ss.read_skill_name(md, md.parent.name) == "llm-wiki":
-            return
-    try:
-        from tools.skills_sync_optional import restore_official_optional_skill
-    except ImportError:
-        return
-    result = restore_official_optional_skill("llm-wiki", restore=True)
-    if not result.get("ok"):
-        raise RuntimeError(f"llm-wiki skill unavailable for the wiki fold: {result.get('message')}")
+    The install is create-only: under the skill publication lock it checks for an active
+    copy of that name, stages the official copy inside the skills dir, and publishes it with
+    a rename that never replaces a skill. An existing copy, found by the check or by the
+    publish, is success and stays as is, so an operator-edited copy is never moved or
+    replaced. Cores that still bundle it need nothing here."""
+    from tools.skills_tool import skill_search_dirs
+    skills_dir = skill_search_dirs()[1]
+    with _skill_publication_lock(skills_dir, _WIKI_SKILL):
+        if any(_is_wiki_skill(md) for md in _skill_md_files(skills_dir)):
+            return False
+        source = _official_wiki_source()
+        if source is None:
+            raise RuntimeError("llm-wiki skill unavailable for the wiki fold: no official optional copy found")
+        src, install_path = source
+        dest = skills_dir / Path(*install_path.split("/"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{_WIKI_SKILL}-seed-", dir=skills_dir))
+        try:
+            staged = staging / _WIKI_SKILL
+            shutil.copytree(src, staged, ignore=_SEED_COPY_IGNORE)
+            if dest.exists() or dest.is_symlink():
+                return False
+            try:
+                # No-replace publish: rename refuses a non-empty destination on POSIX and any
+                # destination on Windows, so a copy published meanwhile is kept, never replaced.
+                os.rename(staged, dest)
+            except OSError:
+                if dest.exists() or dest.is_symlink():
+                    return False
+                raise
+            return True
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def activate_shared_learnings(profile_homes: dict[str, str], orchestrator: str, clone: str) -> None:
@@ -701,7 +783,8 @@ def activate_shared_learnings(profile_homes: dict[str, str], orchestrator: str, 
     token = set_hermes_home_override(str(orch_home))
     try:
         sync_skills(quiet=True)
-        _ensure_wiki_skill()
+        if _ensure_wiki_skill():
+            sync_skills(quiet=True)  # records the seeded copy's official provenance in the hub lock
         with use_cron_store(str(orch_home)):
             if not any(job.get("name") == WIKI_JOB_NAME for job in load_jobs()):
                 create_job(
