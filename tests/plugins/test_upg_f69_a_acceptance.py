@@ -92,8 +92,29 @@ def _notice():
     return t("gateway.background.unverified_exit", session_id=SESSION_ID)
 
 
+def _current_module_names(source: str) -> str:
+    """``source`` with each import of a moved module naming its current module, by the compat MOVES table the
+    compat finder itself maps old names with (it refuses an old name under the test run). Only import
+    statements change; the code is the blob's own. Renames that left no compat entry are listed beside it,
+    each with the commit that moved the file whole."""
+    import re
+
+    from hermes_agent.compat.moves import MOVES
+
+    renamed = {
+        **MOVES,
+        # 4ae91d1a13c: git rename, file body unchanged apart from its own imports
+        "tools.process_registry_notifications": "agent.completion_notices.rendering",
+    }
+    for old in sorted(renamed, key=len, reverse=True):
+        source = re.sub(rf"^(\s*)(from|import) {re.escape(old)}(?=[\s.])", rf"\1\2 {renamed[old]}", source,
+                        flags=re.MULTILINE)
+    return source
+
+
 def _merged_watcher(monkeypatch):
-    """``_run_process_watcher`` exactly as UPG-F69 merged it, executed from the merge commit's blob."""
+    """``_run_process_watcher`` exactly as UPG-F69 merged it, executed from the merge commit's blob (its imports of
+    modules moved since then name their current modules)."""
     blob = subprocess.run(["git", "-C", str(REPO), "show", f"{F69_MERGE}:gateway/run_notifications.py"],
                           capture_output=True, text=True, encoding="utf-8", check=False)
     if blob.returncode != 0:
@@ -101,7 +122,8 @@ def _merged_watcher(monkeypatch):
                     f"(CI checks out with fetch-depth: 0): {blob.stderr.strip()}")
     module = types.ModuleType("upg_f69a_merged_run_notifications")
     monkeypatch.setitem(sys.modules, module.__name__, module)  # its dataclass resolves annotations through it
-    exec(compile(blob.stdout, f"{F69_MERGE}:gateway/run_notifications.py", "exec"), module.__dict__)
+    exec(compile(_current_module_names(blob.stdout), f"{F69_MERGE}:gateway/run_notifications.py", "exec"),
+         module.__dict__)
     return module.GatewayNotificationsMixin._run_process_watcher
 
 

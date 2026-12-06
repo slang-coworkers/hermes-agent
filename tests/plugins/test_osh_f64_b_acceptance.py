@@ -682,7 +682,7 @@ def test_osh_f64_b_inherited_model_and_custom_providers_dropped(loaded, tmp_path
         # provider nor base_url on the scrubbed block, _resolve_delegation_credentials takes the
         # parent-inherit branch and returns api_key None — the child inherits the single-authority
         # route rather than the seeded delegation.api_key.
-        from tools.delegate_tool import _resolve_delegation_credentials
+        from agent.subagents.config import _resolve_delegation_credentials
 
         class _StubParent:  # the parent-inherit branch only reads getattr(parent, "request_overrides", None)
             pass

@@ -936,7 +936,7 @@ def _agent_watcher():
 async def test_watcher_defers_an_exit_until_its_publish_is_done(monkeypatch, tmp_path):
     """An exited process whose result is not yet published gets no completion and no notice; once the owner's
     publish sets the event, exactly one normal completion follows."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     session = _unpublished()
     monkeypatch.setattr(pr_module, "process_registry", _HeldRegistry(session))
@@ -962,7 +962,7 @@ async def test_watcher_defers_an_exit_until_its_publish_is_done(monkeypatch, tmp
 async def test_watcher_sends_one_output_free_notice_when_the_publish_is_late(monkeypatch, tmp_path):
     """Held beyond 12 ticks: exactly one unverified-exit notice (no output, command or exit code); the watcher then
     ends, so a publish that lands just after the notice gets no completion from it (UPG-F69.a)."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     session = _unpublished(output="SECRET-OUTPUT\n", exit_code=3, command="make release")
     monkeypatch.setattr(pr_module, "process_registry", _HeldRegistry(session))
@@ -984,7 +984,7 @@ async def test_watcher_sends_one_output_free_notice_when_the_publish_is_late(mon
 @pytest.mark.asyncio
 async def test_watcher_deferral_never_blocks_the_loop(monkeypatch, tmp_path):
     """While the watcher defers, a concurrent coroutine keeps running on the same loop."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     session = _unpublished()
     monkeypatch.setattr(pr_module, "process_registry", _HeldRegistry(session))
@@ -1015,7 +1015,7 @@ async def test_watcher_deferral_never_blocks_the_loop(monkeypatch, tmp_path):
 async def test_notify_off_watcher_notice_follows_agent_notify(monkeypatch, tmp_path, agent_notify, expected):
     """notify_mode=off with agent_notify defers like any non-silent watcher, so a late publish gets the safety notice;
     off without agent_notify is silent and never sends anything."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     session = _unpublished()
     monkeypatch.setattr(pr_module, "process_registry", _HeldRegistry(session))
@@ -1035,7 +1035,7 @@ async def test_notify_off_watcher_notice_follows_agent_notify(monkeypatch, tmp_p
 @pytest.mark.asyncio
 async def test_named_profile_unverified_notice(monkeypatch, tmp_path):
     """A named profile's deferred notice is rendered from that profile's catalog (its display.language)."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
     from agent.i18n import reset_language_cache, t
     from hermes_cli.profiles import get_profile_dir
 
@@ -1106,8 +1106,8 @@ def _settled_session(registry, monkeypatch):
     import shlex
     import sys
 
-    from tools import process_registry as pr_module
-    from tools.approval_context import set_current_observability_context
+    from terminal_backends import process_registry as pr_module
+    from approval.context import set_current_observability_context
 
     monkeypatch.setattr(pr_module, "process_registry", registry)
     spawn_ctx = contextvars.Context()
@@ -1125,7 +1125,7 @@ async def test_watcher_builds_from_the_published_transform_not_its_own_racing_ca
     exited: the watcher must wait for the publish, so the agent is fed the transformed text, never raw settled."""
     import os
 
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     home = __import__("pathlib").Path(os.environ["HERMES_HOME"])
     release, entered = threading.Event(), threading.Event()
@@ -1168,8 +1168,8 @@ async def test_prune_during_publish(monkeypatch, tmp_path):
     import shlex
     import sys
 
-    from tools import process_registry as pr_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends import process_registry as pr_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     registry = ProcessRegistry()
     monkeypatch.setattr(pr_module, "process_registry", registry)

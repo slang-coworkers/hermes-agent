@@ -131,13 +131,12 @@ def _is_block(manager, tool_name: str, args: dict) -> bool:
 
 
 def _load_veto(home: Path):
-    """Load the fleet veto from a rendered coworker home (import model_tools
-    to trigger plugin discovery, then a fresh PluginManager)."""
-    import model_tools
-
+    """Load the fleet veto from a rendered coworker home (discover the built-in
+    tools, then a fresh PluginManager)."""
     from hermes_cli.plugins import PluginManager
+    from tools.registry import discover_builtin_tools
 
-    model_tools.discover_builtin_tools()
+    discover_builtin_tools()
     manager = PluginManager()
     manager.discover_and_load()
     return manager

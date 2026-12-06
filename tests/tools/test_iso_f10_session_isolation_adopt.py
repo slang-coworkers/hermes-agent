@@ -18,8 +18,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import terminal_tool, terminal_tool_backends, terminal_tool_lifecycle
-from tools.environments import docker as docker_mod
+from terminal_backends import backends as terminal_tool_backends
+from terminal_backends import lifecycle as terminal_tool_lifecycle
+from tools import terminal_tool
+from terminal_backends import docker as docker_mod
 
 
 @pytest.fixture(autouse=True)
@@ -163,5 +165,5 @@ def test_ac_iso_f10_6(monkeypatch, tmp_path):
     def _which(name):
         return "/usr/bin/podman" if name == "podman" else None
 
-    with patch("tools.environments.docker.shutil.which", side_effect=_which):
+    with patch("terminal_backends.docker.shutil.which", side_effect=_which):
         assert docker_mod.find_docker() == "/usr/bin/podman"

@@ -338,8 +338,8 @@ def test_ac_loop_f38_6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for p in started:
         p.start()
     try:
-        with patch("agent.auxiliary_client.call_llm", return_value=_aux(payload)), \
-                patch("agent.auxiliary_client.get_auxiliary_extra_body", return_value={}):
+        # call_llm is the decomposer's only auxiliary seam (it applies auxiliary.* extra_body itself).
+        with patch("agent.auxiliary_client.call_llm", return_value=_aux(payload)):
             outcome = decomp.decompose_task(tid, author="me")
     finally:
         for p in started:
@@ -359,7 +359,6 @@ def test_ac_loop_f38_6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         p.start()
     try:
         with patch("agent.auxiliary_client.call_llm", return_value=_aux(payload2)), \
-                patch("agent.auxiliary_client.get_auxiliary_extra_body", return_value={}), \
                 patch("hermes_cli.config.load_config_readonly",
                       return_value={"kanban": {"default_assignee": "fallback"}}):
             outcome2 = decomp.decompose_task(tid2, author="me")
