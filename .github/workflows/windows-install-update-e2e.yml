@@ -75,7 +75,12 @@ jobs:
           shards=$(python3 - <<'PY'
           import json, pathlib
           root = pathlib.Path("tests/e2e/core/windows_update")
-          print(json.dumps(sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py"))))
+          journeys = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py"))
+          # The crash journey's manifest check runs only in its own job: without the job the
+          # check is gone and the remaining journeys could pass alone.
+          if "test_crash_cells.py" not in journeys:
+              raise SystemExit("required crash journey missing: tests/e2e/core/windows_update/test_crash_cells.py")
+          print(json.dumps(journeys))
           PY
           )
           # A plan that selects nothing is a wiring bug, not a pass.
