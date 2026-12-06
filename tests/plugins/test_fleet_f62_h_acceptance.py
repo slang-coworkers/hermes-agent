@@ -288,7 +288,7 @@ _H8_FINAL_UNKNOWN = ("Delivery {did} to @" + TARGET + " outcome unknown [reason:
 def test_ac_fleet_f62_h_8(fleet, case, monkeypatch):
     """A live-owner delivery whose core runner ended, never started, or was killed while its receipt was still `queued` or `claimed` is followed by the plugin past the runner. Its final outcome is reported to the sender and the orchestrator. The plugin NEVER re-sends, re-admits, or cancels an admitted receipt: no target turn, no new admission, no target row from the plugin. Cases: (a) The owner settles later: `settled` only once the target's Bot Chat holds the full `role='user'` row newer than the ticket's baseline and claimed by this ticket (D5a); otherwise `ambiguous`/`unknown`. The reply reaches the sender. (b) It fails later: `failed` with the receipt's typed reason. (c) It is claimed and the owner goes away: never re-sent, `ambiguous`/`unknown` at the bound. (d) An ack with `notification_error` and no runner is tracked from its receipt. (e) Core's runner cancels an unadmitted legacy record whose owner is provably gone (`runtime_offline`): reported `cancelled` with that reason, never re-sent. (f) An admitted receipt still `queued` at the bound is not cancelled. It ends `unknown` (`ambiguous`/`unknown`) with the D-3 FINAL text, and at most one late notice follows. An unadmitted legacy record still `queued` at the bound is cancelled by the plugin and reported `failed`/`queued_expired`, with no row. (g) Core's pending completion ("Delivery remains pending …") reached the sender, the gateway restarts, then the receipt settles: exactly one plugin sender notice with the reply. (h) The runner is killed after core's admission and before it reports an outcome: the drainer follows the receipt and never re-admits it. (i) A pending `path='cli'` ticket persisted by the v0.22.2 plugin is followed from its receipt, or ends `ambiguous`/`unknown` when it has none. A closed one with `late_open=1` follows DN-E4-11: it gets one `LATE` `settled` only for a row in a bounded stored window that it alone claims; otherwise its FINAL stands. A closed, `settled` one whose notice was undecided at the upgrade gets exactly one sender decision, as at H. Nothing is spawned."""
     from bots.failure_reasons import RUNTIME_OFFLINE
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification  # v0.23.6 home (was tools.process_registry_notifications)
     import tools.terminal_tool as terminal_module
 
     if case in _H8_LEGACY_TICKET:
@@ -329,7 +329,8 @@ def test_ac_fleet_f62_h_8(fleet, case, monkeypatch):
             leftover.unlink()                            # the owner is provably gone: no store to own the Bot Chat
         _wait_runner_done(fleet, ack["process_id"], timeout=30.0)
         assert fleet.until(fleet.registry.get(ack["process_id"])._completion_event.is_set, ticks=False, timeout=30.0)
-        out = json.loads(_completion_output(fleet, ack["process_id"]))
+        # The runner's record is its last output line; a login shell may print a banner before it.
+        out = _last_json(_completion_output(fleet, ack["process_id"]))
         assert (out.get("status"), out.get("reason")) == ("cancelled", RUNTIME_OFFLINE), out
     else:
         if case == "claimed_owner_gone":
@@ -426,7 +427,7 @@ def _legacy_ticket(fleet, did, body, *, state, attempt, **fields):
     row = {"delivery_id": did, "kind": "message", "sender": "default", "target": TARGET,
            "target_home": str(fleet.homes[TARGET]), "sender_home": str(fleet.root), "sender_session_id": SENDER_SID,
            "author_json": json.dumps({"id": "bot:default", "name": "hermes", "is_bot": True}),
-           "content": send.build_content("default", fleet.root, body), "content_verified": 1, "path": "cli",
+           "content": send.build_content("default", fleet.root, {"message": body}), "content_verified": 1, "path": "cli",
            "state": state, "created_at": now - 60, "deadline": now + 3600, "db_seen": 1,
            "resolved_at": None if state == "pending" else now, **fields}
     store.commit_ticket(row, {"dm_path": None, "spawned_at": now - 60, **attempt})
@@ -493,7 +494,7 @@ def _h8_legacy(fleet, case):
     base = _target_max_row(fleet)
     if case == "legacy_cli_bounded_row_watch":
         # The row landed inside the v0.22.2 attempt's bounded window, unreadable when that plugin last looked.
-        content = fleet.loaded.module.send.build_content("default", fleet.root, body)
+        content = fleet.loaded.module.send.build_content("default", fleet.root, {"message": body})
         row = _append_target_row(fleet, content)
         _append_target_reply(fleet, "ACK-H8-WATCH")
         attempt = {"n": 1, "state": "over", "baseline": base, "over_row": _target_max_row(fleet) - 1}
@@ -787,7 +788,9 @@ def test_ac_fleet_f62_h_14(fleet, case, monkeypatch):
     _wait_runner_done(fleet, ack["process_id"])
     _wait_completion(fleet, ack["process_id"])
     out = _completion_output(fleet, ack["process_id"])
-    assert _last_json(out) == {"reply": "REPLY-H14", "status": "settled", "delivery_id": ack["delivery_id"]}, out
+    # v0.23.6: core's live runner leads its final record with ``outcome`` (bots/dm_delivery.py, bots/dm_outcome.py).
+    assert _last_json(out) == {"outcome": f"@{TARGET} answered.", "reply": "REPLY-H14", "status": "settled",
+                               "delivery_id": ack["delivery_id"]}, out
     fleet.tick(4, pause=0.3)
     assert fleet.ticket(ack["delivery_id"]) is None
     assert _notices(fleet, "default", ack["delivery_id"]) == [] and _notices(fleet, ORCH, ack["delivery_id"]) == []
@@ -880,11 +883,21 @@ def _non_push_unverified(fleet):
     import contextvars
 
     from gateway.session_context import declare_stateless_channel
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     fleet.agent = _make_sender_agent()
-    fleet.agent._session_db = SessionDB(db_path=fleet.root / "state.db")   # arms core's durable row (bot_mode_dm.py:739)
+    # Arms core's durable row (bots/dm_delivery.py ``_persist_reply_when_done``). v0.23.6 writes it through the agent's
+    # storage interface (``agent.persistence``), opened the way run_agent opens it.
+    persistence = open_persistence(profile_scope(home=fleet.root), eager=True)
+    fleet.agent._session_db = fleet.agent.persistence = persistence
+    try:
+        _non_push_unverified_armed(fleet, contextvars, declare_stateless_channel)
+    finally:
+        fleet.agent._session_db = fleet.agent.persistence = None
+        persistence.close()
 
+
+def _non_push_unverified_armed(fleet, contextvars, declare_stateless_channel):
     def stateless_send():
         declare_stateless_channel()
         return fleet.send("status? PAYLOAD_H17_NONPUSH")

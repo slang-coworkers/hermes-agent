@@ -157,3 +157,31 @@ def test_linger_carried_completion_counts_only_for_its_own_settled_pid(fleet, ro
     ticket = {"delivery_id": did, "state": "settled", "path": "live", "process_id": pid, "published_status": None,
               "settled_by": 1, "sender_home": str(fleet.root), "sender_session_id": SENDER_SID, "reply": "ACK"}
     assert drain._sender_decision(ticket) == decision
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("extra", [{}, {"constraints": "be brief", "expecting": "a yes/no", "expects_reply": False}])
+def test_build_content_matches_core_admission_and_send_is_tracked(fleet, extra):
+    """v0.23.6 regression: core's ``_display_name`` / ``_handle`` take the roster's folder ids, and core sends the
+    signature, the no-reply marker and the typed envelope. The plugin's ``build_content`` must reproduce exactly the
+    text core admitted (else D5a can never verify the row), and a live send must still be ticketed (a TypeError in the
+    middleware used to pass every send through untracked)."""
+    import time
+    from types import SimpleNamespace
+
+    from tests.plugins.fleet_f62_h_rig import _make_sender_agent
+
+    body = f"status? PAYLOAD_BC_{len(extra)}"
+    if fleet.agent is None:
+        fleet.agent = _make_sender_agent()
+    call = SimpleNamespace(id=f"call-{time.monotonic_ns()}", type="function", function=SimpleNamespace(
+        name="message_agent", arguments=json.dumps({"target": TARGET, "message": body, **extra})))
+    messages = []
+    fleet.agent._execute_tool_calls_sequential(SimpleNamespace(content="", tool_calls=[call]), messages,
+                                               fleet.task_id)
+    ack = json.loads([m for m in messages if m.get("role") == "tool"][-1]["content"])
+    did = ack["delivery_id"]
+    assert ack.get("redrive", {}).get("tracked") is True, ack
+    admitted = fleet.authority.receipt(did)["message"]
+    assert fleet.loaded.module.send.build_content("default", fleet.root, {"message": body, **extra}) == admitted
+    assert fleet.ticket(did)["content"] == admitted, fleet.ticket(did)

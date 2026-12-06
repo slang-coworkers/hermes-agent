@@ -56,10 +56,13 @@ def _bot_chat(home):
     try:
         db = SessionDB(db_path=Path(home) / "state.db", read_only=True)
         try:
-            row = db.get_session_by_title("Bot Chat")
-            if row is None:
+            # v0.23.6: SessionDB is a compatibility shim; the title lookup and the compression tip live on the
+            # storage interface behind it (the same reads plugins/nv-delivery-redrive/session_compat.py makes).
+            record = db._store.sessions.get_by_title("Bot Chat")
+            if record is None:
                 return None, []
-            sid = db.get_compression_tip(row["id"]) or row["id"]
+            row = record.as_session_row()
+            sid = db._store.lineage.tip(row["id"]) or row["id"]
             return sid, db.get_messages(sid, include_inactive=True, include_ancestors=True)
         finally:
             db.close()
@@ -380,6 +383,37 @@ def fleet_fixture(tmp_path, monkeypatch):
     bot_mode_probe._reset_cache_for_tests()
 
 
+_TERMINAL = frozenset({"settled", "failed", "cancelled", "ambiguous"})
+
+
+def _complete(home, did, *, status, reply="", error="", reason=""):
+    """The stubbed authority publishing a claimed admission's immutable terminal receipt. v0.23.6 has no
+    ``complete_delivery`` in ``bots/live_delivery.py``: the profile's session authority (``gateway/session_bot.py``)
+    alone writes the receipt every waiter polls (``await_delivery`` / ``read_delivery_result``). The stub IS that
+    authority, so it writes the receipt with the v0.22.5 ``complete_delivery`` contract: only a claimed record ends, an
+    identical repeat is a no-op, a different terminal outcome is refused."""
+    from bots import live_delivery as mailbox
+
+    key = mailbox._delivery_id(did)
+    if status not in _TERMINAL:
+        raise ValueError("invalid terminal delivery status")
+    outcome = dict(status=status, reply=reply, error=error, reason=reason)
+    with mailbox._locked(home) as root:
+        path = root / f"{key}.json"
+        record = mailbox._read(path)
+        if record is None:
+            raise FileNotFoundError(f"delivery not found: {key}")
+        if record["status"] in _TERMINAL:
+            if any(record.get(k) != v for k, v in outcome.items()):
+                raise ValueError("delivery already has a different terminal receipt")
+            return record
+        if record["status"] != "claimed":
+            raise ValueError("delivery must be claimed before completion")
+        record.update(outcome, completed_at=time.time_ns())
+        mailbox._write(path, record)
+        return record
+
+
 def _authority_helpers(state_dir, homes, mailbox):
     """The owner's side of a stubbed authority: what a profile's FIFO does with an admitted delivery."""
     cfg_path = Path(state_dir) / _AUTHORITY_CFG
@@ -418,12 +452,12 @@ def _authority_helpers(state_dir, homes, mailbox):
             claim(did, profile)
         if row_first:
             row(did, profile)
-        return mailbox.complete_delivery(homes[profile], did, status="settled", reply=reply)
+        return _complete(homes[profile], did, status="settled", reply=reply)
 
     def fail(did, reason, error="", *, status="failed", profile=TARGET):
         if (receipt(did, profile) or {}).get("status") == "queued":
             claim(did, profile)
-        return mailbox.complete_delivery(homes[profile], did, status=status, reason=reason, error=error)
+        return _complete(homes[profile], did, status=status, reason=reason, error=error)
 
     def calls(method="deliver", did=None):
         path = Path(state_dir) / _AUTHORITY_LOG

@@ -52,11 +52,19 @@ def _resolve_target(target: Any, me: str, roster: dict[str, Path], root: Path) -
     return resolved
 
 
-def build_content(me: str, sender_home: Path, message: Any) -> str:
-    """The attributed text exactly as core builds it (``tools/bot_mode_dm.py`` ``message_agent_tool``)."""
-    from bots.roster_probe import _display_name, _handle
+def build_content(me: str, sender_home: Path, args: dict[str, Any]) -> str:
+    """The attributed text exactly as core builds it (``tools/message_agent_tool.py`` ``message_agent_tool``): the
+    signature (display name and @handle resolved against the roster's folder ids), the no-reply marker when the call
+    wants no reply, then the envelope (message plus its typed constraints / reply-needed lines)."""
+    from bots.roster_probe import NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _roster
+    from tools.message_agent_tool import _envelope, _wants_reply
 
-    return f"Message from 🤖 {_display_name(me, sender_home)} (@{_handle(me)}): " + str(message or "").strip()
+    roster_homes = dict(_roster(_hermes_root(Path(sender_home))))
+    names = list(roster_homes)
+    signature = (f"Message from 🤖 {_display_name(me, roster_homes.get(me, Path(sender_home)), names)} "
+                 f"(@{_handle(me, names)}): ")
+    marker = "" if _wants_reply(args.get("expects_reply", True)) else f"{NO_REPLY_MARKER} "
+    return signature + marker + _envelope(args.get("message"), args.get("constraints"), args.get("expecting"))
 
 
 def _runner_dm_path(command: str) -> Optional[str]:
@@ -190,7 +198,7 @@ def _send(args: dict, next_call: Any, task_id: str, session_id: str) -> Any:
     try:
         out = next_call(args)
         tracked_out = out
-        process_id, dm_path, retargeted = _dispatched(out, target, target_home)
+        process_id, dm_path, retargeted = _dispatched(out, target, target_home, list(roster))
         _bind(inflight, fallback, process_id, dm_path, untracked=retargeted)
         bound = True
         try:
@@ -218,9 +226,11 @@ def _send(args: dict, next_call: Any, task_id: str, session_id: str) -> Any:
     return tracked_out
 
 
-def _dispatched(out: Any, target: str, target_home: Path) -> tuple[Optional[str], Optional[str], bool]:
+def _dispatched(out: Any, target: str, target_home: Path,
+                names: list[str]) -> tuple[Optional[str], Optional[str], bool]:
     """``(process_id, dm_path, retargeted)`` of what core dispatched. ``retargeted`` is True when a ``pre_tool_call``
-    ``modify`` changed ``target``, or the dispatched recipient cannot be confirmed (D3.3, E9)."""
+    ``modify`` changed ``target``, or the dispatched recipient cannot be confirmed (D3.3, E9). ``names`` are the
+    roster's folder ids: core's ``_handle`` resolves the @handle against them."""
     from bots import live_delivery as bot_live_delivery
     from bots.roster_probe import _handle
     from terminal_backends.process_registry import process_registry
@@ -238,7 +248,7 @@ def _dispatched(out: Any, target: str, target_home: Path) -> tuple[Optional[str]
         dm_path = _runner_dm_path(command or "")
         return process_id, dm_path, dm_path is None or _runner_target(command or "") != target
     receipt = bot_live_delivery.read_delivery_result(target_home, ack["delivery_id"])
-    confirmed = receipt is not None and ack.get("to") == f"@{_handle(target)}"
+    confirmed = receipt is not None and ack.get("to") == f"@{_handle(target, names)}"
     return None, _live_dm_path(ack["delivery_id"]) if confirmed else None, not confirmed
 
 
@@ -364,7 +374,7 @@ def _track(out: Any, args: dict[str, Any], *, me: str, root: Path, sender_home: 
         content = receipt.get("message")
     verified = content is not None and dm_path is not None and bot_mode_dm._dm_delivery_id(dm_path) == did
     if content is None:
-        content = build_content(me, sender_home, args.get("message"))
+        content = build_content(me, sender_home, args)
     now = time.time()
     window = settings.get("redrive_window_seconds")
     author = {"id": f"bot:{me}", "name": "hermes" if me == "default" else me, "is_bot": True}
@@ -396,7 +406,7 @@ def post_tool_call(tool_name: str = "", args: Any = None, result: Any = None, **
         ticket = store.ticket(did)
         if ticket is None or ticket["content_verified"]:
             return
-        content = build_content(ticket["sender"], Path(ticket["sender_home"]), args.get("message"))
+        content = build_content(ticket["sender"], Path(ticket["sender_home"]), args)
         store.verify_content(did, content)
     except Exception:
         logger.debug("nv-delivery-redrive: post_tool_call verification failed", exc_info=True)
