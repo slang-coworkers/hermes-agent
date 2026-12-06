@@ -238,7 +238,8 @@ async def test_ac_iso_f12_6(monkeypatch):
     runner._running_agents[session_key] = MagicMock()
 
     assert runner.request_restart(detached=False, via_service=True) is True
-    assert runner._draining is True
+    # Restart-when-idle keeps admission open while the turn runs; stop() is what drains.
+    assert runner._draining is False
 
     await asyncio.sleep(0.25)  # health: allow HX013 -- the assert below is that stop() was never awaited, which no event signals; the window lets a wrongly scheduled stop run first
     runner.stop.assert_not_awaited()

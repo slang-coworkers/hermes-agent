@@ -18,7 +18,12 @@ from agent.tool_guardrails import (
 
 
 def test_ac_a2a_f21_1():
-    """With hard_stop_enabled: true and a low hard_stop_after.exact_failure, an identical failing tool call is blocked before its next execution; with the stock default false the same sequence is only warned, never blocked."""
+    """With hard_stop_enabled: true and a low hard_stop_after.exact_failure, an identical failing tool call is refused before its next execution; with the stock default false the same sequence is warned and, past the stock exact_failure cap, refused too, but the turn is never halted.
+
+    Since v0.23.6 (upstream f398febd545) the exact-args breaker answers a ``steer``: the replay does
+    not run (``allows_execution`` is False, and ``agent/tool_executor.py`` refuses any non-allowing
+    decision) and the turn goes on with the steer in the tool result. That breaker fires on every
+    platform whatever ``hard_stop_enabled`` says, so the protection is stricter than the old block."""
     args = {"cmd": "sh -c 'echo boom; exit 1'"}
     fail = '{"error": "boom", "exit_code": 1}'
 
@@ -35,23 +40,29 @@ def test_ac_a2a_f21_1():
     configured.after_call("terminal", args, fail, failed=True)
     assert configured.before_call("terminal", args).action == "allow"
     configured.after_call("terminal", args, fail, failed=True)
-    blocked = configured.before_call("terminal", args)
-    assert blocked.action == "block", "configured hard_stop_enabled did not circuit-break the runaway"
-    assert blocked.code == "repeated_exact_failure_block"
+    refused = configured.before_call("terminal", args)
+    assert refused.allows_execution is False, "configured hard_stop_enabled did not circuit-break the runaway"
+    assert refused.action == "steer"
+    assert refused.code == "repeated_exact_failure_steer"
 
-    # Negative control: the stock default (hard_stop_enabled false) must still WARN but
-    # never block — asserting the warn defeats a regression that silently drops warnings.
+    # Negative control: the stock default (hard_stop_enabled false) must still WARN and never
+    # HALT the turn -- asserting the warn defeats a regression that silently drops warnings.
     default = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({}))
     assert default.config.hard_stop_enabled is False
     after_actions = []
-    for _ in range(5):
+    for _ in range(default.config.exact_failure_block_after):
         assert default.before_call("terminal", args).action == "allow"
         after_actions.append(default.after_call("terminal", args, fail, failed=True).action)
-    assert default.before_call("terminal", args).action == "allow"
     assert "warn" in after_actions, "warnings must still fire when hard stops are disabled"
     assert "block" not in after_actions and "halt" not in after_actions, (
-        "stock default must never circuit-break — config is what turns warn into hard-stop"
+        "stock default must never halt the turn -- config is what turns warn into a hard stop"
     )
+    # The stock default also refuses the replay past its exact_failure cap, as a steer that
+    # leaves the turn running: no halt decision is recorded.
+    replay = default.before_call("terminal", args)
+    assert replay.allows_execution is False
+    assert replay.action == "steer" and replay.code == "repeated_exact_failure_steer"
+    assert replay.should_halt is False and default.halt_decision is None
 
 
 def test_ac_a2a_f21_2():

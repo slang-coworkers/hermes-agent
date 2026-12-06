@@ -117,6 +117,9 @@ def test_ac_ops_f58_a_3(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys)
                  home / "profiles" / "orchestrator" / "config.yaml"]
     for p in sentinels:
         p.write_text("sentinel", encoding="utf-8")
+    # The uninstall guard removes only a real Hermes home: a config.yaml Hermes could have written
+    # (a comment-only file is its first-run state) marks it; "sentinel" text alone would be refused.
+    (home / "config.yaml").write_text("# sentinel\n", encoding="utf-8")
 
     # A .git marks a removable source checkout; a sealed (no .git) tree is refused before the plan.
     (tmp_path / "project" / ".git").mkdir(parents=True)

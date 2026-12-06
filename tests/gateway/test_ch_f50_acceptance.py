@@ -6,10 +6,11 @@ files) already work: native buttons on a button-capable adapter, a numbered-text
 structured choices on the desktop panel (backed by the headless tui_gateway
 server that `hermes serve` runs). Questions (`clarify`) and the desktop
 `react_to_message` tool are agent-callable; approval cards are raised
-automatically by the approval gate; messaging reactions and file sends run
-through the `send_message` transport engine, which is deliberately not a model
-tool (these tests drive that engine directly, the way cron delivery, the
-`hermes send` CLI, and the MCP server do). One test function per
+automatically by the approval gate; file sends run through the `send_message`
+transport engine and messaging reactions through the capability-gated platform
+action facade, neither of which is a model tool (these tests drive them
+directly, the way cron delivery, the `hermes send` CLI, the MCP server and
+plugins do). One test function per
 acceptance-criterion id (test_ac_ch_f50_1 .. _8). Behaviour contracts only — no
 network; SessionDB and HERMES_HOME are sandboxed to tmp_path by conftest.
 """
@@ -171,9 +172,18 @@ def test_ac_ch_f50_5():
 
 
 def test_ac_ch_f50_6():
-    """Hermes dispatches an emoji reaction to a messaging adapter's add_reaction via the send_message transport engine (not an agent-callable tool)."""
+    """Hermes dispatches an emoji reaction to a messaging adapter through a native engine that is not an agent-callable tool.
+
+    v0.23.6 (upstream c4635985a0e) deleted the ``send_message`` engine's ``react`` action, which no
+    supported caller reached; that engine now refuses it and touches no adapter. The native path
+    left is the capability-gated platform action facade (``ctx.platform_actions``): with the grant
+    it dispatches the reaction to the messaging adapter, without it the adapter is never touched."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
     import gateway.outbound.send as smt
     from gateway.config import Platform
+    from hermes_cli.platform_actions import PlatformActions
 
     class _FakeReactAdapter:
         def __init__(self):
@@ -186,13 +196,30 @@ def test_ac_ch_f50_6():
     adapter = _FakeReactAdapter()
     runner = SimpleNamespace(adapters={Platform("photon"): adapter})
     with patch("gateway.run._gateway_runner_ref", lambda: runner):
-        result = json.loads(
+        refused = json.loads(
             smt.send_message_tool(
                 {"action": "react", "target": "photon:+15551234567", "emoji": "❤️"}
             )
         )
-    assert result["success"] is True
-    assert adapter.calls == [("add", "+15551234567", "❤️", None)]
+    assert "react" in refused["error"] and adapter.calls == []
+
+    telegram = MagicMock()
+    telegram.platform = Platform.TELEGRAM
+    telegram.is_connected = True
+    telegram._set_reaction = AsyncMock(return_value=True)
+    runner = SimpleNamespace(adapters={Platform.TELEGRAM: telegram})
+    actions = PlatformActions("ch-f50")
+    with patch("gateway.run._gateway_runner_ref", lambda: runner):
+        with patch("hermes_cli.plugin_capabilities.plugin_capability_granted", return_value=True):
+            result = asyncio.run(actions.add_reaction("telegram", "123", "456", "❤️"))
+        assert result == {"ok": True, "action": "add_reaction"}
+        telegram._set_reaction.assert_awaited_once_with("123", "456", "❤️")
+        # Differential: without the capability grant the adapter is never touched.
+        telegram._set_reaction.reset_mock()
+        with patch("hermes_cli.plugin_capabilities.plugin_capability_granted", return_value=False):
+            denied = asyncio.run(actions.add_reaction("telegram", "123", "456", "❤️"))
+        assert denied["ok"] is False and denied["error"] == "capability_not_granted"
+        telegram._set_reaction.assert_not_awaited()
 
 
 @pytest.mark.asyncio

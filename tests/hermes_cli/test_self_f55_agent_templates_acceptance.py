@@ -21,8 +21,9 @@ import hermes_yaml as yaml
 
 from hermes_cli.plugins import PluginManager
 from hermes_cli.plugins_cmd import cmd_install
+from hermes_cli.plugins_manifest import _portable_slug
 from hermes_cli.profile_distribution import install_distribution, update_distribution
-from tools.mcp_tool_config import _load_mcp_config
+from tools.mcp.config import _load_mcp_config
 from cron.jobs import is_job_runnable
 
 # The six paths the requirement fixes as distribution-owned (asserted as the contract, not
@@ -128,9 +129,28 @@ def _install_dist(tmp_path, monkeypatch, name: str) -> tuple[Path, Path, Path]:
 # ----------------------------------------------------------------- Lane A: Agent Plugins v1
 
 
+def _publish_without_environment(*_args, plugins=None, **_kwargs):
+    """``pm.client.sync_venv`` for a plugin with no Python requirements: publish the staged tree
+    without building a dependency environment (no PM runtime, no network), as core's own plugin
+    install tests do. The fixture plugin ships only plugin.json, mcp.json and skills."""
+    from hermes_cli.runtime_state import finish_publication
+    from pm import paths
+    from pm.plugin_inputs import Selection, StagedUpdate
+    from pm.publication import PluginSelection, StagedPlugin
+
+    if isinstance(plugins, StagedUpdate):
+        change = StagedPlugin(dict(plugins.data))
+    else:
+        assert isinstance(plugins, Selection)
+        change = PluginSelection(dict(plugins.data))
+    change.publish(paths.repo_root())
+    finish_publication(paths.repo_root())
+
+
 @pytest.fixture()
 def installed_disabled(tmp_path, monkeypatch):
     home = _hermes_home(tmp_path, monkeypatch)
+    monkeypatch.setattr("pm.client.sync_venv", _publish_without_environment)
     repo_uri = _local_git_repo(PLUGIN_FIXTURE, tmp_path / "plugin-repo")
     name = _plugin_manifest_name(PLUGIN_FIXTURE)
     # No force= override: a caution/dangerous scan verdict must fail the install, not be bypassed.
@@ -156,7 +176,12 @@ def test_ac_self_f55_1(installed_disabled):
 
 
 def test_ac_self_f55_2(installed_disabled):
-    """Once enabled per profile, the package loads and its skill registers under agent-plugin-<slug>-<hash>."""
+    """Once enabled per profile, the package loads and its skill registers under the plugin's own name.
+
+    Since upstream 7ae117eb4c6 the hashed ``agent-plugin-<slug>-<sha8>`` name only names the
+    plugin-data directory (``manifest.data_namespace``); portable skills register as
+    ``<plugin-slug>:<skill>``, the form every native plugin skill uses.
+    """
     home, name = installed_disabled
     _write_config_enabled(home, [name])
 
@@ -165,11 +190,13 @@ def test_ac_self_f55_2(installed_disabled):
     entry = _find_entry(manager, name)
     assert entry is not None and entry.enabled is True and entry.error is None
 
-    namespace = entry.manifest.skill_namespace
+    namespace = entry.manifest.data_namespace
     expected_digest = hashlib.sha256(entry.manifest.key.encode("utf-8")).hexdigest()[:8]
     assert NAMESPACE_RE.fullmatch(namespace), f"namespace {namespace!r} must be agent-plugin-<slug>-<8hex>"
     assert namespace.endswith(f"-{expected_digest}"), "namespace hash must be sha256(key)[:8] (deterministic)"
-    assert manager.list_plugin_skills(namespace), "the portable skill must be registered under the namespace"
+    skill_prefix = _portable_slug(entry.manifest.name)
+    assert manager.list_plugin_skills(skill_prefix), "the portable skill must be registered under the plugin name"
+    assert not manager.list_plugin_skills(namespace), "the hashed data namespace must not name skills"
 
 
 def test_ac_self_f55_3(installed_disabled):
@@ -180,7 +207,7 @@ def test_ac_self_f55_3(installed_disabled):
     manager = PluginManager()
     manager.discover_and_load()
     entry = _find_entry(manager, name)
-    namespace = entry.manifest.skill_namespace
+    namespace = entry.manifest.data_namespace
     pkg_root = Path(entry.manifest.path).resolve()
     server_name = _first_mcp_server_name(PLUGIN_FIXTURE)
     expected_key = server_name
