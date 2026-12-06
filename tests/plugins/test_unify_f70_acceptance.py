@@ -722,7 +722,8 @@ def _carried(tmp_path: Path, *, head: dict[str, str], cand: dict[str, str], rows
 
 def test_unify_f70_dn21_files_carried_by_a_later_bump(tmp_path):
     """(owner ruling, UPG-F71) A DN-21 drift file the previous fork release already added may be carried by the next
-    bump, still pinned to the exact candidate blob. Only the three DN-21 paths qualify; a changed blob, a 4th path, any
+    bump, still pinned to the exact candidate blob and byte-identical to the previous release's. Only the three DN-21
+    paths qualify; a changed blob, a carried blob that differs from the previous release's, a 4th path, any
     other carried fork-only file outside the plugin surface, and a DN-21 path that upstream (onto) ships are refused."""
     carried = {p: NEW[p] for p in (NEW_OUT_OF_SURFACE[0], NEW_OUT_OF_SURFACE[2])}
     good_rows = [(p, _sha(t)) for p, t in carried.items()]
@@ -747,3 +748,9 @@ def test_unify_f70_dn21_files_carried_by_a_later_bump(tmp_path):
     upstream = _carried(tmp_path / "upstream", head=carried, cand=carried, rows=good_rows,
                         onto={NEW_OUT_OF_SURFACE[0]: "plugins/\n"})
     assert _fails(upstream, "DATA_STALE", NEW_OUT_OF_SURFACE[0]), upstream.stdout
+
+    # A carry is the previous release's file byte for byte: a head blob that differs from the candidate's is
+    # refused even though the row pins the candidate blob.
+    edited_since = dict(carried, **{NEW_OUT_OF_SURFACE[0]: carried[NEW_OUT_OF_SURFACE[0]] + "agent/\n"})
+    rewritten = _carried(tmp_path / "rewritten", head=edited_since, cand=carried, rows=good_rows)
+    assert _fails(rewritten, "NEW_FILE_MISMATCH", NEW_OUT_OF_SURFACE[0]), rewritten.stdout

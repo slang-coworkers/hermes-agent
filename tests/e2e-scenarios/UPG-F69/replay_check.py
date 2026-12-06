@@ -525,7 +525,8 @@ class Checker:
     def ruled_new_files(self) -> None:
         """A DN21_NEW_FILES path absent at from and onto whose ruled_new_files.tsv row carries the sha256 of its
         candidate blob skips rules 1-4 and 8; it must still parse, and rules 5, 6 and the inventory still apply. It
-        may be present at head: a later bump carries the fork's own DN-21 files forward (owner ruling, UPG-F71)."""
+        may be present at head: a later bump carries the fork's own DN-21 files forward (owner ruling, UPG-F71),
+        byte-identical to head's blob."""
         self.authority_rows("ruled_new_files.tsv")
         seen: set[str] = set()
         for row in self.t["ruled_new_files.tsv"]:
@@ -543,6 +544,11 @@ class Checker:
                 continue
             if hashlib.sha256(blob).hexdigest() != row["sha256"]:
                 self.rep.fail("NEW_FILE_MISMATCH", path, f"candidate blob sha256 is {hashlib.sha256(blob).hexdigest()}")
+                continue
+            head_blob = self.git.blob(self.H, path)
+            if head_blob is not None and head_blob != blob:
+                self.rep.fail("NEW_FILE_MISMATCH", path, "carried from head but the candidate blob differs from head's "
+                              f"(head sha256 {hashlib.sha256(head_blob).hexdigest()})")
                 continue
             self.new_files.add(path)
             text = blob.decode("utf-8", "surrogateescape")
