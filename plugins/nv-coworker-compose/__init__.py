@@ -651,6 +651,27 @@ _WIKI_FOLD_PROMPT = (
 )
 
 
+def _ensure_wiki_skill() -> None:
+    """Seed ``llm-wiki`` into the active Hermes home when ``sync_skills`` did not.
+
+    Upstream moved ``llm-wiki`` from the bundled ``skills/`` tree to ``optional-skills/``,
+    so ``sync_skills`` no longer copies it and the fold job would run without its skill.
+    Install the official optional copy only when no active skill of that name exists, so
+    an operator-edited copy is never replaced. Cores that still bundle it, or that lack the
+    optional-skill API, need nothing here."""
+    from tools import skills_sync as ss
+    for md in ss._iter_active_skill_mds(sort=True):
+        if md.parent.name == "llm-wiki" or ss.read_skill_name(md, md.parent.name) == "llm-wiki":
+            return
+    try:
+        from tools.skills_sync_optional import restore_official_optional_skill
+    except ImportError:
+        return
+    result = restore_official_optional_skill("llm-wiki", restore=True)
+    if not result.get("ok"):
+        raise RuntimeError(f"llm-wiki skill unavailable for the wiki fold: {result.get('message')}")
+
+
 def activate_shared_learnings(profile_homes: dict[str, str], orchestrator: str, clone: str) -> None:
     """Activate (not stage) the orchestrator-only wiki fold over the shared-learnings
     clone (MEM-F43). Touches ONLY the orchestrator profile home: upserts
@@ -679,6 +700,7 @@ def activate_shared_learnings(profile_homes: dict[str, str], orchestrator: str, 
     token = set_hermes_home_override(str(orch_home))
     try:
         sync_skills(quiet=True)
+        _ensure_wiki_skill()
         with use_cron_store(str(orch_home)):
             if not any(job.get("name") == WIKI_JOB_NAME for job in load_jobs()):
                 create_job(

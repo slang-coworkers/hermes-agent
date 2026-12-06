@@ -412,3 +412,26 @@ def test_ac_mem_f43_8(tmp_path, monkeypatch):
     activate_idx = order.index("activate")
     assert "install" in order[:activate_idx], "activation ran before any install"
     assert "install" not in order[activate_idx + 1:], "an install ran after activation"
+
+
+def test_mem_f43_wiki_skill_seed_keeps_operator_copy(tmp_path, monkeypatch):
+    """The optional llm-wiki seed (upstream moved it out of the bundled skills) installs the
+    official copy only when no active llm-wiki exists: an operator-edited copy stays as is,
+    and a second activation does not install a duplicate."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    edited = home / "skills" / "custom" / "llm-wiki"
+    edited.mkdir(parents=True)
+    (edited / "SKILL.md").write_text("---\nname: llm-wiki\ndescription: operator copy\n---\nlocal\n",
+                                     encoding="utf-8")
+    token = set_hermes_home_override(str(home))
+    try:
+        loaded.module._ensure_wiki_skill()
+        loaded.module._ensure_wiki_skill()
+    finally:
+        reset_hermes_home_override(token)
+    copies = sorted(p.parent for p in (home / "skills").rglob("SKILL.md") if p.parent.name == "llm-wiki")
+    assert copies == [edited], copies
+    assert "operator copy" in (edited / "SKILL.md").read_text(encoding="utf-8")
