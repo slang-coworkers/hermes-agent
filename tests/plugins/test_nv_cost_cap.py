@@ -516,3 +516,30 @@ def test_an_oversized_tier1_floor_never_blocks_a_tier2_stop(tmp_path, monkeypatc
     assert loaded.module.tier1_cap(str(hermes_home)) == 2.0
     assert _has(_pgd(manager, "rk", "s-big"), "skip")
     assert [e["kind"] for e in loaded.module.episodes("s-big")] == ["breach"]
+
+
+def test_reconcile_counts_a_session_row_task_once(tmp_path, monkeypatch):
+    """Core accounts a prompt-cache keep-alive (task ``cache_warm``) and a voice turn (task ``voice_chat``)
+    through ``usage.queue_usage``, which adds to the sessions row AND to the task's attribution row; an
+    auxiliary call (``record_auxiliary_usage``) adds to its attribution row only. Written through the real
+    storage interface, the reconcile counts each dollar once."""
+    from persistence.conversation.usage import TokenCounts
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
+
+    hermes_home, _, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    route = {"model": "m", "billing_provider": "p", "api_call_count": 1, "input_tokens": 10}
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_session(s, "s", "cli")
+        seed_usage(s, "s", estimated_cost_usd=1.0, **route)
+        seed_usage(s, "s", estimated_cost_usd=0.25, task="cache_warm", **route)
+        seed_usage(s, "s", estimated_cost_usd=0.5, task="voice_chat", **route)
+        s.usage.record_auxiliary_usage("s", "compression", model="m", billing_provider="p",
+                                       tokens=TokenCounts(input_tokens=5), estimated_cost_usd=2.0)
+    db = loaded.module._state_db_path()
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT estimated_cost_usd FROM sessions WHERE id = 's'").fetchone()[0] == 1.75
+    finally:
+        conn.close()
+    assert abs(loaded.module.policy.reconcile_session("s", state_db_path=db) - 3.75) < 1e-12

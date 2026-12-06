@@ -20,13 +20,23 @@ def _ro_connect(db_path: str):
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
+# Tasks core accounts through ``usage.queue_usage``: the main loop (``''``), a per-turn route
+# (``voice_chat``, agent/voice_turn_route.py) and a prompt-cache keep-alive (``cache_warm``,
+# agent/prompt_cache_lifecycle/warmer.py). Such a call adds to the sessions row AND to its task's
+# attribution row. Every other task is an auxiliary call (``record_auxiliary_usage``), which adds
+# to its attribution row only.
+_SESSION_ROW_TASKS = ("", "cache_warm", "voice_chat")
+_SESSION_ROW_SQL = ", ".join("?" * len(_SESSION_ROW_TASKS))
+
+
 def _node_spend(conn, session_id: str, strict: bool = False) -> float:
-    """One session's OWN spend: max(sessions.est, SUM main task='') + SUM aux task<>''.
+    """One session's OWN spend: max(sessions.est, SUM session-row tasks) + SUM auxiliary tasks.
 
     The ``max`` reconciles the sessions-row aggregate against the summed
-    main-loop rows (the sessions row can carry an absolute residual the
-    per-model rows do not); aux is added separately because aux usage is written
-    to ``session_model_usage`` WITHOUT touching the sessions row, so it is never
+    per-model rows of the tasks that also add to it (``_SESSION_ROW_TASKS``:
+    the sessions row can carry an absolute residual the per-model rows do
+    not); aux is added separately because aux usage is written to
+    ``session_model_usage`` WITHOUT touching the sessions row, so it is never
     double-counted by the ``max``.
     """
     try:
@@ -42,13 +52,13 @@ def _node_spend(conn, session_id: str, strict: bool = False) -> float:
     try:
         main = conn.execute(
             "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM session_model_usage "
-            "WHERE session_id = ? AND task = ''",
-            (session_id,),
+            f"WHERE session_id = ? AND COALESCE(task, '') IN ({_SESSION_ROW_SQL})",
+            (session_id, *_SESSION_ROW_TASKS),
         ).fetchone()[0]
         aux = conn.execute(
             "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM session_model_usage "
-            "WHERE session_id = ? AND task <> ''",
-            (session_id,),
+            f"WHERE session_id = ? AND COALESCE(task, '') NOT IN ({_SESSION_ROW_SQL})",
+            (session_id, *_SESSION_ROW_TASKS),
         ).fetchone()[0]
     except sqlite3.OperationalError:
         if strict:
