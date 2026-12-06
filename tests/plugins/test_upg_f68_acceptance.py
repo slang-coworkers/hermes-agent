@@ -704,24 +704,25 @@ class _ModelStub:
 
 
 class _SenderTranscript:
-    """The sender's session store: a Bot Chat, recording every appended row."""
+    """The sender's session store: a Bot Chat, recording every appended row. v0.23.6 reads the sender's store through
+    the agent's storage interface (`agent.persistence`): its profile (`scope.profile_dir`, here the Bot-Mode root
+    `HERMES_HOME`), the session title `message_agent` gates on (`sessions.get_title`, tools/message_agent_tool.py
+    `_session_title`) and the row append (`messages.append`, bots/dm_delivery.py `_persist_reply_when_done`)."""
 
     def __init__(self):
         self.rows = []
+        self.scope = SimpleNamespace(profile_dir=Path(os.environ["HERMES_HOME"]))
+        self.sessions = SimpleNamespace(get_title=lambda session_id: "Bot Chat")
+        self.messages = SimpleNamespace(append=self._append)
 
-    def get_session(self, session_id):
-        return {"id": session_id, "title": "Bot Chat"}
-
-    def get_session_title(self, session_id):
-        return "Bot Chat"
-
-    def append_message(self, session_id, role, content=None, **kwargs):
-        self.rows.append({"session_id": session_id, "role": role, "content": content, **kwargs})
+    def _append(self, session_id, message, **kwargs):
+        self.rows.append({"session_id": session_id, "role": message.role, "content": message.content})
 
 
 def _bot_sender():
-    return SimpleNamespace(_session_db=_SenderTranscript(), session_id="sess-r8-sender", _session_title_hint=None,
-                           _bot_mode_protocol=True, tools=[], valid_tool_names=set())
+    transcript = _SenderTranscript()
+    return SimpleNamespace(_session_db=transcript, persistence=transcript, session_id="sess-r8-sender",
+                           _session_title_hint=None, _bot_mode_protocol=True, tools=[], valid_tool_names=set())
 
 
 @pytest.fixture
@@ -816,21 +817,22 @@ def _authority_owner(world, monkeypatch, reply, *, persist_row=True):
                 while not owner.gate.wait(0.05):
                     if world.stop.is_set():
                         return
-                mailbox.complete_delivery(world.target, record["delivery_id"], status="settled", reply=reply)
+                # v0.23.6 has no complete_delivery: the authority (here the stub) writes the terminal receipt.
+                _f62h._complete(world.target, record["delivery_id"], status="settled", reply=reply)
 
     threading.Thread(target=loop, daemon=True).start()
     return owner
 
 
 # Upstream's committed-before-schedule barrier (`tests/gateway/fixtures/local_recovery_daemon.py`), narrowed to one
-# delivery: its admission commits and is answered, and is never scheduled in this process.
+# delivery: its admission commits and is answered, and is never scheduled in this process. v0.23.6 reads the pending
+# admissions through the authority's storage interface (`self.persistence.admissions`), as that fixture does.
 _HOLD_SCHEDULE = '''import json, runpy, sys
 sys.path.insert(0, {repo!r})
-from gateway.session_authority import SessionAuthority
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import SessionAuthority, admission_row
 schedule = SessionAuthority._schedule
 def hold(self, ref):
-    pending = list_session_admissions(self.db, session_id=ref.session_id)
+    pending = [admission_row(record) for record in self.persistence.admissions.list(session_id=ref.session_id)]
     if pending and {mark!r} in json.dumps(pending[-1].get("payload")):
         return
     return schedule(self, ref)
@@ -939,7 +941,9 @@ def _ac21_real_turn(world):
     authority = _real_authority(world, reply)
     authority.start()
     db = _target_db(world)
-    assert db.get_session_by_title("Bot Chat") is None, "the target must have no Bot Chat before its first delivery"
+    # v0.23.6: the compat SessionDB has no get_session_by_title; the storage interface behind it answers (the read
+    # plugins/nv-delivery-redrive/session_compat.py makes).
+    assert db._store.sessions.get_by_title("Bot Chat") is None, "the target must have no Bot Chat before its first delivery"
     out = _send(_bot_sender(), "turn-ac21-real-turn")
     assert out.get("status") == "queued" and out.get("delivery_id"), out
     proc_id, did = out["process_id"], out["delivery_id"]
@@ -960,7 +964,7 @@ def _ac21_real_turn(world):
 def _resumed_bot_chat(db):
     """The session `chat -c 'Bot Chat'` resumes: the CLI's own resolver, projected to the compression tip."""
     sid = db.resolve_session_by_title("Bot Chat")
-    return (db.get_compression_tip(sid) or sid) if sid else None
+    return (db._store.lineage.tip(sid) or sid) if sid else None   # v0.23.6: the tip lives on the storage interface
 
 
 def _is_full(row):
@@ -997,10 +1001,9 @@ def _delivered():
 
 
 def _send(agent, task_id):
-    from bots import dm_delivery as bot_mode_dm
+    from tools.message_agent_tool import message_agent_tool  # v0.23.6 home (was bots.dm_delivery)
 
-    return json.loads(bot_mode_dm.message_agent_tool(target=f"@{_BOT}", message=_DM_BODY, task_id=task_id,
-                                                     agent=agent))
+    return json.loads(message_agent_tool(target=f"@{_BOT}", message=_DM_BODY, task_id=task_id, agent=agent))
 
 
 def _wait_for(predicate, why, timeout=90):
@@ -1135,23 +1138,28 @@ def _ac19_sender_turn_end(request):
 
 
 def _ac19_no_authority(request):
-    from hermes_state import SessionDB
     from bots import live_delivery as mailbox
     from bots import dm_delivery as bot_mode_dm
+    from persistence.conversation.messages import TranscriptRead
+    from persistence_assembly import open_persistence, profile_scope
     from terminal_backends.process_registry import process_registry
 
     world = request.getfixturevalue("bot_world")
     assert _f62h is not None, "the FLEET-F62.h carry (tests/plugins/fleet_f62_h_rig.py) is not at this head"
     _f62h._seed_bot_chat(world.root, _f62h.SENDER_SID)
     agent = _f62h._make_sender_agent()
-    agent._session_db = SessionDB(db_path=world.root / "state.db")
-    world.closers.append(agent._session_db.close)
+    # v0.23.6: the agent's turn persists through its storage interface (`agent.persistence`), opened the way run_agent
+    # opens it; a compat SessionDB lacks the batch append core's flush calls, so the tool row would never land.
+    persistence = open_persistence(profile_scope(home=world.root), eager=True)
+    world.closers.append(persistence.close)
+    agent._session_db = agent.persistence = persistence
     agent._session_db_created = True
     messages = []
     agent._execute_tool_calls_sequential(_f62h._assistant_turn(f"@{_BOT}", _DM_BODY, "call-ac19-none"), messages,
                                          "turn-ac19-none")
     agent._flush_messages_to_session_db(messages)
-    rows = [m for m in agent._session_db.get_messages(_f62h.SENDER_SID) if m.get("role") == "tool"]
+    rows = [r.as_wire_row() for r in persistence.messages.read_transcript(_f62h.SENDER_SID, TranscriptRead())]
+    rows = [m for m in rows if m.get("role") == "tool"]
     assert len(rows) == 1, rows
     result = json.loads(rows[0]["content"])
     assert result.get("reason") == "runtime_unavailable" and result.get("delivery_id"), result
@@ -1342,11 +1350,20 @@ def _ac19_unpersisted_non_push(request):
     import contextvars
 
     from gateway.session_context import declare_stateless_channel
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     world = _redrive(request)
     world.agent = _f62h._make_sender_agent()
-    world.agent._session_db = SessionDB(db_path=world.root / "state.db")   # arms core's durable row (bot_mode_dm.py:739)
+    # Arms core's durable row (bots/dm_delivery.py `_persist_reply_when_done`). v0.23.6 writes it through the agent's
+    # storage interface (`agent.persistence`), opened the way run_agent opens it (as FLEET-F62.h-17's rig does).
+    persistence = open_persistence(profile_scope(home=world.root), eager=True)
+    world.agent._session_db = world.agent.persistence = persistence
+
+    def release():
+        world.agent._session_db = world.agent.persistence = None
+        persistence.close()
+
+    request.addfinalizer(release)
 
     def stateless_send():
         declare_stateless_channel()
