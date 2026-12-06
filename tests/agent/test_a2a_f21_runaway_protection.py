@@ -7,7 +7,10 @@ tests/e2e-scenarios/A2A-F21/AC-A2A-F21-5.md). No network; nothing written under 
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
 
 from agent.tool_guardrails import (
     STALL_GUARD_IDENTICAL_CALL_THRESHOLD,
@@ -17,8 +20,9 @@ from agent.tool_guardrails import (
 )
 
 
-def test_ac_a2a_f21_1():
-    """With hard_stop_enabled: true and a low hard_stop_after.exact_failure, an identical failing tool call is refused before its next execution; with the stock default false the same sequence is warned and, past the stock exact_failure cap, refused too, but the turn is never halted.
+@pytest.mark.parametrize("hard_stop_enabled", [True, False], ids=["hard_stop_enabled", "hard_stop_disabled"])
+def test_ac_a2a_f21_1(hard_stop_enabled):
+    """With hard_stop_enabled: true and a low hard_stop_after.exact_failure, an identical failing tool call is refused before its next execution; with the stock default false the same sequence is warned and, past the stock exact_failure cap, refused too, but the turn is never halted. The flag itself is what halts a run of distinct failures: with hard_stop_after.same_tool_failure 2, two different failing web_search calls halt the turn exactly when hard_stop_enabled is true, and through the executor the tool then runs only twice.
 
     Since v0.23.6 (upstream f398febd545) the exact-args breaker answers a ``steer``: the replay does
     not run (``allows_execution`` is False, and ``agent/tool_executor.py`` refuses any non-allowing
@@ -63,6 +67,27 @@ def test_ac_a2a_f21_1():
     assert replay.allows_execution is False
     assert replay.action == "steer" and replay.code == "repeated_exact_failure_steer"
     assert replay.should_halt is False and default.halt_decision is None
+
+    # The exact-args steer above fires whatever the flag says; the flag's own effect is the
+    # same_tool_failure halt over DIFFERENT arguments.
+    flag_config = {"hard_stop_enabled": hard_stop_enabled, "hard_stop_after": {"same_tool_failure": 2}}
+    flagged = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping(flag_config))
+    first = flagged.after_call("web_search", {"query": "q1"}, fail, failed=True)
+    assert first.should_halt is False
+    decision = flagged.after_call("web_search", {"query": "q2"}, fail, failed=True)
+    assert decision.should_halt is hard_stop_enabled
+    assert (flagged.halt_decision is not None) is hard_stop_enabled
+    if hard_stop_enabled:
+        assert decision.code == "same_tool_failure_halt"
+
+    # Through the executor: three distinct failing searches; the halt stops the turn after two.
+    from tests.agent.test_tool_call_guardrail_runtime import _make_agent, _run_scripted_calls
+
+    agent = _make_agent("web_search", config={"tool_loop_guardrails": flag_config})
+    out, executed, _ = _run_scripted_calls(
+        agent, "web_search", [{"query": f"q{i}"} for i in range(1, 4)], fail)
+    assert executed == (2 if hard_stop_enabled else 3)
+    assert (out.get("turn_exit_reason") == "guardrail_halt") is hard_stop_enabled
 
 
 def test_ac_a2a_f21_2():
