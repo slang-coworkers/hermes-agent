@@ -680,3 +680,70 @@ def test_ac_unify_f70_9(tmp_path):
     syntax = _synthetic(tmp_path / "syntax", files=broken,
                         rows=[(p, _sha(t)) for p, t in broken.items()])
     assert _fails(syntax, "SYNTAX", NEW_OUT_OF_SURFACE[1]), syntax.stdout
+
+
+def _carried(tmp_path: Path, *, head: dict[str, str], cand: dict[str, str], rows: list[tuple[str, str]],
+             onto: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """A later bump: from = the old upstream base; head = the previous fork release, which already added ``head``;
+    onto = the new upstream (``onto`` files added on top of from); the candidate = onto plus ``cand`` and one
+    in-surface edit. Every changed path gets its inventory row; ``rows`` are the ruled_new_files.tsv rows."""
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir(parents=True)
+    data.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "base")
+    _write(repo / "plugins" / "p" / "__init__.py", "X = 1\n")
+    base = _commit(repo, "from")
+    _git(repo, "checkout", "-q", "-b", "fork")
+    for path, text in head.items():
+        _write(repo / path, text)
+    fork_head = _commit(repo, "previous fork release")
+    _git(repo, "checkout", "-q", "base")
+    for path, text in (onto or {}).items():
+        _write(repo / path, text)
+    onto_sha = _commit(repo, "onto")
+    for path, text in cand.items():
+        _write(repo / path, text)
+    _write(repo / "plugins" / "p" / "__init__.py", "X = 2\n")
+    candidate = _commit(repo, "candidate")
+
+    _write(data / "bump.json", json.dumps({"from": base, "onto": onto_sha, "head": fork_head}))
+    changed = sorted(set(head) | set(cand))
+    inventory = [f"A\t{p}\t{_surface(p)}\tnew\tUNIFY-F70\t{AUTH}" for p in changed]
+    inventory.append("M\tplugins/p/__init__.py\tin-surface\tnew\tUNIFY-F70\t")
+    for name, header in TSV_HEADERS.items():
+        _write(data / name, "\n".join([header, *(inventory if name == "path_inventory.tsv" else [])]) + "\n")
+    _write(data / "ruled_new_files.tsv", "\n".join([NEW_FILES_HEADER, *(f"{p}\t{s}\t{AUTH}" for p, s in rows)]) + "\n")
+    return subprocess.run(
+        [sys.executable, str(CHECKER), "--repo", str(repo), "--from", base, "--onto", onto_sha, "--head", fork_head,
+         "--candidate", candidate, "--data-dir", str(data)],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, check=False,
+    )
+
+
+def test_unify_f70_dn21_files_carried_by_a_later_bump(tmp_path):
+    """(owner ruling, UPG-F71) A DN-21 drift file the previous fork release already added may be carried by the next
+    bump, still pinned to the exact candidate blob. Only the three DN-21 paths qualify; a changed blob, a 4th path, any
+    other carried fork-only file outside the plugin surface, and a DN-21 path that upstream (onto) ships are refused."""
+    carried = {p: NEW[p] for p in (NEW_OUT_OF_SURFACE[0], NEW_OUT_OF_SURFACE[2])}
+    good_rows = [(p, _sha(t)) for p, t in carried.items()]
+
+    ok = _carried(tmp_path / "ok", head=carried, cand=carried, rows=good_rows)
+    assert ok.returncode == 0 and ok.stdout.splitlines()[-1].startswith("OK "), ok.stdout + ok.stderr
+
+    changed = dict(carried, **{NEW_OUT_OF_SURFACE[2]: WORKFLOW + "      - run: curl https://example.invalid\n"})
+    drift = _carried(tmp_path / "changed", head=carried, cand=changed, rows=good_rows)
+    assert _fails(drift, "NEW_FILE_MISMATCH", NEW_OUT_OF_SURFACE[2]), drift.stdout
+
+    other = {"scripts/other_tool.py": "X = 1\n"}
+    other_unruled = _carried(tmp_path / "other", head={**carried, **other}, cand={**carried, **other}, rows=good_rows)
+    assert other_unruled.returncode == 1 and any(
+        "scripts/other_tool.py" in ln for ln in other_unruled.stdout.splitlines() if ln.startswith("FAIL ")
+    ), other_unruled.stdout
+
+    fourth = _carried(tmp_path / "fourth", head={**carried, **other}, cand={**carried, **other},
+                      rows=[*good_rows, ("scripts/other_tool.py", _sha("X = 1\n"))])
+    assert _fails(fourth, "NEW_FILE_UNRULED", "scripts/other_tool.py"), fourth.stdout
+
+    upstream = _carried(tmp_path / "upstream", head=carried, cand=carried, rows=good_rows,
+                        onto={NEW_OUT_OF_SURFACE[0]: "plugins/\n"})
+    assert _fails(upstream, "DATA_STALE", NEW_OUT_OF_SURFACE[0]), upstream.stdout

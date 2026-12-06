@@ -523,8 +523,9 @@ class Checker:
                     self.rep.fail("INVENTORY_EXTRA", row["_line"], f"{path} does not differ onto→candidate")
 
     def ruled_new_files(self) -> None:
-        """A DN21_NEW_FILES path absent at from, onto and head whose ruled_new_files.tsv row carries the sha256 of
-        its candidate blob skips rules 1-4 and 8; it must still parse, and rules 5, 6 and the inventory still apply."""
+        """A DN21_NEW_FILES path absent at from and onto whose ruled_new_files.tsv row carries the sha256 of its
+        candidate blob skips rules 1-4 and 8; it must still parse, and rules 5, 6 and the inventory still apply. It
+        may be present at head: a later bump carries the fork's own DN-21 files forward (owner ruling, UPG-F71)."""
         self.authority_rows("ruled_new_files.tsv")
         seen: set[str] = set()
         for row in self.t["ruled_new_files.tsv"]:
@@ -537,7 +538,7 @@ class Checker:
                 self.rep.fail("NEW_FILE_UNRULED", path, f"{row['_line']}: not one of the DN-21 drift paths")
                 continue
             blob = self.git.blob(self.C, path)
-            if blob is None or any(self.git.blob(r, path) is not None for r in (self.A, self.B, self.H)):
+            if blob is None or any(self.git.blob(r, path) is not None for r in (self.A, self.B)):
                 self.rep.fail("DATA_STALE", row["_line"], f"{path} is not a new file at the candidate")
                 continue
             if hashlib.sha256(blob).hexdigest() != row["sha256"]:

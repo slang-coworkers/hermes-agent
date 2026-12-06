@@ -1,2 +1,4 @@
-# None at this bump: the DN-21 drift paths are carried fork files (present at the v0.22.5 fork head), not new ones.
+# The DN-21 drift paths the v0.22.5 fork added, carried by this bump. Owner ruling 06 Dec (Harsh): "Allow the narrow change + codex (Recommended)" - pinned by the sha256 of the candidate blob.
 path	sha256	authority
+common/COMMON_PATHS	a41e4febdb27c639400f703309fc2eb9321881dba878211f4ff6ce54260de6a0	DN-21 msg 36 + owner ruling 06 Dec (UPG-F71): carried DN-21 file, absent at from and onto
+.github/workflows/common-drift.yml	e05f1ce64b2517b2ff40cdad504e164b2dafc28120081b05982d66e91e19850c	DN-21 msg 36 + owner ruling 06 Dec (UPG-F71): carried DN-21 file, absent at from and onto
