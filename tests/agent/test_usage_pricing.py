@@ -1233,7 +1233,7 @@ class TestRouteReportedUsageCost:
             api_call_count=1, api_duration=0.2, api_start_time=0.0, api_request_id=request_id,
             effective_task_id="task", turn_id="turn",
         )
-        assert db.flush_token_counts()
+        assert db.usage.flush_usage()
         conn = cap.module.store._conn()
         try:
             accrued = conn.execute(
@@ -1242,20 +1242,20 @@ class TestRouteReportedUsageCost:
             ).fetchone()[0]
         finally:
             conn.close()
-        return dispatched[-1]["reported_cost"], db.get_session(sid)["estimated_cost_usd"], accrued
+        return dispatched[-1]["reported_cost"], db.sessions.get(sid).estimated_cost_usd, accrued
 
     def test_core_the_hook_and_the_cap_hold_one_usd_value(self, tmp_path, monkeypatch):
         """One USD value from the quote to the cap, through the real paths: core's CostResult amount, the
         per-call delta core persists to state.db, the usage the real post_api_request dispatch hands to plugins
         and nv-cost-cap's accrual through its registered hook are the same number, for fractional quotes."""
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
         agent = self._agent(tmp_path, monkeypatch, ["litellm.example.com"])
         cap, dispatched = self._load_cap(tmp_path, monkeypatch)
         seen = self._priced(monkeypatch)
-        db = SessionDB(tmp_path / "state.db")
+        db = open_persistence(profile_scope(home=tmp_path))
         try:
-            agent._session_db = db
+            agent._session_db = agent.persistence = db
             for n, quote in enumerate((0.1, 1234.5678901234567), start=1):
                 reported, persisted, accrued = self._account(
                     agent, db, cap, dispatched, self._response(quote), f"one-value-{n}", f"req-{n}")
@@ -1290,7 +1290,7 @@ class TestRouteReportedUsageCost:
         import httpx
 
         from agent import process_bootstrap
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
         body = self._sse_body(0.0123)
         hosts = []
@@ -1304,9 +1304,9 @@ class TestRouteReportedUsageCost:
         monkeypatch.setattr(process_bootstrap, "_get_proxy_for_base_url", lambda base_url: None)
         monkeypatch.setattr(process_bootstrap, "_get_shared_transport", lambda key, build: httpx.MockTransport(answer))
         seen = self._priced(monkeypatch)
-        db = SessionDB(tmp_path / "state.db")
+        db = open_persistence(profile_scope(home=tmp_path))
         try:
-            agent._session_db = db
+            agent._session_db = agent.persistence = db
             agent._interrupt_requested = False
             response = agent._interruptible_streaming_api_call(
                 {"model": "vendor/open-model-x", "messages": [{"role": "user", "content": "hi"}]})
@@ -1333,7 +1333,7 @@ class TestRouteReportedUsageCost:
 
         from agent import process_bootstrap
         from hermes_cli.plugins import PluginContext, PluginManifest
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
         requests = []
 
@@ -1355,9 +1355,10 @@ class TestRouteReportedUsageCost:
         monkeypatch.setattr(process_bootstrap, "_get_proxy_for_base_url", lambda base_url: None)
         monkeypatch.setattr(process_bootstrap, "_get_shared_transport", lambda key, build: httpx.MockTransport(answer))
         seen = self._priced(monkeypatch)
-        db = SessionDB(tmp_path / "state.db")
+        db = open_persistence(profile_scope(home=tmp_path))
         try:
-            agent._session_db, agent._session_db_created = db, False
+            agent._session_db = agent.persistence = db
+            agent._session_db_created = False
             agent._cached_system_prompt = "You are helpful."
             agent.compression_enabled = False
             agent.stream_delta_callback = lambda _text: None
@@ -1367,9 +1368,9 @@ class TestRouteReportedUsageCost:
             # The turn's one streamed request (a best-effort side task such as a title may also call the host).
             assert len([r for r in requests if r.get("stream") is True]) == 1
             assert [r.pricing_version for r in seen] == ["route-reported-usage-cost"]
-            assert db.flush_token_counts()
+            assert db.usage.flush_usage()
             sid = agent.session_id
-            persisted = db.get_session(sid)["estimated_cost_usd"]
+            persisted = db.sessions.get(sid).estimated_cost_usd
             (request_id,) = request_ids
             conn = cap.module.store._conn()
             try:

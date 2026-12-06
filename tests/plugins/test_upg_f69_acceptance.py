@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures.storage_seed import seed_session
+
 REPO = Path(__file__).resolve().parents[2]
 SCEN = REPO / "tests" / "e2e-scenarios" / "UPG-F69"
 CHECKER = SCEN / "replay_check.py"
@@ -365,16 +367,15 @@ def authority_api(kanban_home):
     from gateway.platforms.api_server import APIServerAdapter
     from gateway.session import SessionStore
     from gateway.session_authority import SessionAuthority
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch
+    from persistence_assembly import open_persistence, profile_scope
     import uuid
 
-    db = SessionDB(kanban_home / "state.db")
+    db = open_persistence(profile_scope(home=kanban_home))
     store = SessionStore(config=GatewayConfig(), sessions_dir=kanban_home / "sessions")
     store._db = db
     runner = SimpleNamespace(_draining=False, session_store=store)
-    owner = SessionAuthority(runner, profile_id="default", instance_id="f69-ac6", db=db,
-                             epoch=begin_runtime_epoch(db, instance_id="f69-ac6"))
+    owner = SessionAuthority(runner, profile_id="default", instance_id="f69-ac6", persistence=db,
+                             epoch=db.runtime.begin_epoch(instance_id="f69-ac6"))
     runner.session_authority = owner
     api = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": uuid.uuid4().hex}))
     api.gateway_runner = runner
@@ -407,10 +408,11 @@ def _turns_store(owner, receipt):
 def _stored_receipts(owner, session_id):
     """Each terminal admission's stored `persisted_turn`, in admission order."""
     from gateway.session_results import admission_result
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
 
-    rows = list_session_admissions(owner.db, session_id=session_id, pending_only=False)
-    return [(admission_result(owner.db, row["admission_id"]) or {}).get("result", {}).get("persisted_turn") for row in rows]
+    rows = [admission_row(r) for r in owner.persistence.admissions.list(session_id=session_id, pending_only=False)]
+    return [(admission_result(owner.persistence, row["admission_id"]) or {}).get("result", {}).get("persisted_turn")
+            for row in rows]
 
 
 @pytest.mark.parametrize("case", ["saved", "not_saved", "compacted", "complete_truthy"])
@@ -425,7 +427,7 @@ def test_ac_upg_f69_6(authority_api, case, kanban_home, caplog):
     saved = case == "saved"
 
     seen = _turns_store(owner, _RECEIPTS[case])
-    owner.db.create_session("sess-served", source="api_server")
+    seed_session(owner.persistence, "sess-served", "api_server")
     served = [asyncio.run(api_server_runs.run_internal_session_turn(
         api, session_id="sess-served", text="wake", profile="reviewer", _api_server=api_server)) for _ in range(2)]
     assert served == [saved, saved]
@@ -433,7 +435,7 @@ def test_ac_upg_f69_6(authority_api, case, kanban_home, caplog):
     assert _stored_receipts(owner, "sess-served") == [_RECEIPTS[case]] * 2
 
     seen = _turns_store(owner, _RECEIPTS[case])
-    owner.db.create_session("sess-default", source="api_server")
+    seed_session(owner.persistence, "sess-default", "api_server")
 
     async def self_post():
         from gateway import wake
@@ -496,7 +498,7 @@ def _assert_durable_notifier(api, owner, path, caplog, home, *, saved):
     from hermes_cli import kanban_db_notify as kbn
 
     chat = f"sess-alert-{path}"
-    owner.db.create_session(chat, source="api_server")
+    seed_session(owner.persistence, chat, "api_server")
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, title=f"f69-ac6 {path}", assignee="reviewer")

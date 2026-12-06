@@ -21,7 +21,6 @@ from hermes_cli.profile_distribution import install_distribution, update_distrib
 from hermes_cli.profiles import get_profile_dir
 from hermes_cli import kanban_db
 from hermes_cli import kanban_db_connect
-from hermes_state import SessionDB
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "iso_f16"
 
@@ -122,21 +121,26 @@ def test_ac_iso_f16_3(tmp_path):
 
 def test_ac_iso_f16_4(tmp_path):
     """Session storage is provider-neutral across a mid-session provider switch: a session
-    created under provider A keeps its id after update_session_model and resolves provider B."""
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    created under provider A keeps its id after the store's model update and resolves provider B."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
+
+    with open_persistence(profile_scope(home=tmp_path)) as db:
         # model_config is a dict (serialized internally); billing_provider is not a kwarg.
-        db.create_session(
-            session_id="s1",
-            source="cli",
+        seed_session(
+            db,
+            "s1",
+            "cli",
             model="model-a",
             model_config={"model": "model-a", "provider": "prov-a"},
         )
-        before = db.get_session("s1")
+        before = session_row(db, "s1")
         assert before is not None
         assert json.loads(before["model_config"])["provider"] == "prov-a"
 
-        db.update_session_model("s1", "model-b", provider="prov-b")
-        row = db.get_session("s1")
+        db.sessions.update_model("s1", "model-b", provider="prov-b")
+        row = session_row(db, "s1")
         assert row is not None
         assert row["id"] == "s1"
         assert row["model"] == "model-b"

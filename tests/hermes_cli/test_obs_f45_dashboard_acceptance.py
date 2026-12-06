@@ -35,38 +35,33 @@ def mutation_owner(monkeypatch, _isolate_hermes_home):
     from gateway.session_authority import SessionAuthority
     from hermes_constants import get_hermes_home
     from hermes_cli.web_server import app
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch
+    from persistence_assembly import open_persistence, profile_scope
 
     home = get_hermes_home()
-    db = SessionDB(db_path=home / 'state.db')
+    persistence = open_persistence(profile_scope(home=home))
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home),
-        instance_id='test-owner', db=db, epoch=begin_runtime_epoch(db, instance_id='test-owner'))
+        instance_id='test-owner', epoch=persistence.runtime.begin_epoch(instance_id='test-owner'),
+        persistence=persistence)
     monkeypatch.setattr(app.state, 'session_authority', authority, raising=False)
     try:
         yield authority
     finally:
-        db.close()
+        persistence.close()
 
 
 def _seed_session(session_id, *, input_tokens=0, output_tokens=0, estimated_cost_usd=None):
-    from hermes_state import SessionDB
+    """Create the session in the current profile's store and, when given, account one API call's
+    tokens and estimated cost to it through the usage repository."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
 
-    db = SessionDB()
+    model = "anthropic/claude-sonnet-4"
+    db = open_persistence(profile_scope())
     try:
-        db.create_session(
-            session_id=session_id,
-            source="cli",
-            model="anthropic/claude-sonnet-4",
-        )
+        seed_session(db, session_id, "cli", model=model)
         if input_tokens or output_tokens or estimated_cost_usd is not None:
-            db.update_token_counts(
-                session_id,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                estimated_cost_usd=estimated_cost_usd,
-                model="anthropic/claude-sonnet-4",
-            )
+            seed_usage(db, session_id, input_tokens=input_tokens, output_tokens=output_tokens,
+                       estimated_cost_usd=estimated_cost_usd, model=model)
     finally:
         db.close()
 
@@ -75,7 +70,7 @@ def test_ac_obs_f45_1():
     """Pixel Office / Coworkers roster gate: ui_meta['hermes-bots'] marks a profile Bot-Mode-managed."""
     import hermes_yaml as yaml
     from hermes_constants import get_hermes_home
-    from tools import bot_mode_probe
+    from bots import roster_probe as bot_mode_probe
 
     home = get_hermes_home()
     meta = home / "profiles" / "alice" / "profile.yaml"
@@ -107,6 +102,7 @@ def test_ac_obs_f45_3(mutation_owner):
     from uuid import uuid4
 
     from gateway.session_authority import LiveSession
+    from tests.fixtures.storage_read import session_row
 
     sid = "obs-f45-sessions-test"
     _seed_session(sid)
@@ -117,7 +113,7 @@ def test_ac_obs_f45_3(mutation_owner):
     assert sid in resp.text
 
     mutation_owner.sessions.setdefault(sid, LiveSession(None, "route"))
-    row = mutation_owner.db.get_session(sid)
+    row = session_row(mutation_owner.persistence, sid)
     archived = client.patch(f"/api/sessions/{sid}", json={
         "archived": True, "request_id": uuid4().hex, "expected_revision": row["runtime_revision"],
         "expected_generation": row["runtime_generation"]})

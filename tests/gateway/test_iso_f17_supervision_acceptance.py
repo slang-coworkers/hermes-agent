@@ -541,62 +541,51 @@ async def test_ac_iso_f17_6(tmp_path, monkeypatch):
 def test_ac_iso_f17_7(tmp_path, monkeypatch):
     """A durable turn lease held by a dead PID is reclaimed while a live-PID lease is
     retained."""
-    import hermes_state
-    from hermes_state import SessionDB
-    from hermes_state_pidns import holder_namespace_token
+    import process_identity
+    from persistence_assembly import open_persistence, profile_scope
+    from process_identity import holder_namespace_token
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("shared", source="test")
-    # Same-namespace stamp, as real holders carry: an unstamped pid= is never probed (TTL only).
-    dead_holder = f"pid=424242{holder_namespace_token()}:turn=dead:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("shared", dead_holder, ttl_seconds=300)
-        is True
-    )
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        leases = db.coordination
 
-    probed: list[int] = []
+        def acquire(session_id: str, holder: str) -> bool:
+            return leases.try_acquire_turn_lease(session_id=session_id, holder=holder, ttl_seconds=300)
 
-    def _pid_exists(pid: int) -> bool:
-        probed.append(pid)
-        return False
+        seed_session(db, "shared", "test")
+        # Same-namespace stamp, as real holders carry: an unstamped pid= is never probed (TTL only).
+        dead_holder = f"pid=424242{holder_namespace_token()}:turn=dead:platform=test"
+        assert acquire("shared", dead_holder) is True
 
-    monkeypatch.setattr(hermes_state, "psutil", SimpleNamespace(pid_exists=_pid_exists))
-    fresh_holder = "pid=525252:turn=fresh:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("shared", fresh_holder, ttl_seconds=300)
-        is True
-    )
-    assert probed == [424242]
+        probed: list[int] = []
 
-    # Differential: a lease held by a live owner is retained (owner-fenced) against another caller.
-    db.create_session("live-sess", source="test")
-    live_holder = f"pid={os.getpid()}:turn=live:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("live-sess", live_holder, ttl_seconds=300)
-        is True
-    )
-    other = f"pid={os.getpid()}:turn=other:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("live-sess", other, ttl_seconds=300) is False
-    )
+        def _pid_exists(pid: int) -> bool:
+            probed.append(pid)
+            return False
 
-    # A lease held by a live foreign PID (the psutil.pid_exists path, not the self-pid
-    # shortcut) is retained against a contender.
-    db.create_session("nonself-sess", source="test")
-    live_pid = 777001
-    monkeypatch.setattr(
-        hermes_state, "psutil", SimpleNamespace(pid_exists=lambda pid: pid == live_pid)
-    )
-    nonself_holder = f"pid={live_pid}{holder_namespace_token()}:turn=live:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("nonself-sess", nonself_holder, ttl_seconds=300)
-        is True
-    )
-    contender = "pid=777002:turn=other:platform=test"
-    assert (
-        db.try_acquire_session_turn_lease("nonself-sess", contender, ttl_seconds=300)
-        is False
-    )
+        monkeypatch.setattr(process_identity, "psutil", SimpleNamespace(pid_exists=_pid_exists))
+        fresh_holder = "pid=525252:turn=fresh:platform=test"
+        assert acquire("shared", fresh_holder) is True
+        assert probed == [424242]
+
+        # Differential: a lease held by a live owner is retained (owner-fenced) against another caller.
+        seed_session(db, "live-sess", "test")
+        live_holder = f"pid={os.getpid()}:turn=live:platform=test"
+        assert acquire("live-sess", live_holder) is True
+        other = f"pid={os.getpid()}:turn=other:platform=test"
+        assert acquire("live-sess", other) is False
+
+        # A lease held by a live foreign PID (the psutil.pid_exists path, not the self-pid
+        # shortcut) is retained against a contender.
+        seed_session(db, "nonself-sess", "test")
+        live_pid = 777001
+        monkeypatch.setattr(
+            process_identity, "psutil", SimpleNamespace(pid_exists=lambda pid: pid == live_pid)
+        )
+        nonself_holder = f"pid={live_pid}{holder_namespace_token()}:turn=live:platform=test"
+        assert acquire("nonself-sess", nonself_holder) is True
+        contender = "pid=777002:turn=other:platform=test"
+        assert acquire("nonself-sess", contender) is False
 
 
 @pytest.fixture
@@ -785,7 +774,7 @@ def test_ac_iso_f17_9(_kanban_conn, monkeypatch):
 def test_ac_iso_f17_10(monkeypatch):
     """Sandbox orphans are reaped by the terminal Docker backend, once per process, and
     only exited+labelled+aged containers are selected — never a running one."""
-    from tools.environments import docker as docker_env
+    from terminal_backends import docker as docker_env
 
     from datetime import timedelta, timezone
 
@@ -835,7 +824,7 @@ def test_ac_iso_f17_10(monkeypatch):
         terminal_tool, "_docker_orphan_reaper_ran", False, raising=False
     )
     monkeypatch.setattr(
-        "tools.environments.docker.reap_orphan_containers",
+        "terminal_backends.docker.reap_orphan_containers",
         lambda **kw: calls.__setitem__("n", calls["n"] + 1) or 0,
     )
     for _ in range(3):

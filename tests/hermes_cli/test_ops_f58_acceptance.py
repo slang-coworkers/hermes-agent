@@ -196,16 +196,19 @@ def test_ac_ops_f58_3(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -
 def test_ac_ops_f58_4(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     """`hermes sessions list` lists a persisted session (the sessions analog).
 
-    A session seeded in the state DB is shown in the CLI list output.
+    A session seeded in the state DB is shown in the CLI list output. The list shows
+    the conversations a user resumes, so the seeded session carries a message: since
+    v0.23.6 (b3bd07bda0e) a zero-message row is listed only with ``--all``.
     """
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    # conftest _hermetic_environment repins SessionDB's DEFAULT_DB_PATH to the
-    # temp home's state.db, so an argless SessionDB() and the CLI share one DB.
+    # conftest _hermetic_environment points HERMES_HOME at a temp home, so the
+    # current profile's store and the CLI share one state.db.
     sess_id = "f58sess"
-    db = SessionDB()
-    db.create_session(sess_id, source="cli")
-    db.close()
+    with open_persistence(profile_scope()) as db:
+        seed_session(db, sess_id, "cli")
+        seed_messages(db, sess_id, {"role": "user", "content": "ops-f58 seeded turn"})
 
     capsys.readouterr()  # drop setup noise
     assert _run_cli(monkeypatch, ["sessions", "list", "--limit", "100"]) == 0

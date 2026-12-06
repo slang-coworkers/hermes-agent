@@ -25,7 +25,6 @@ from agent.monitoring.otlp_exporter import _span_attrs
 from agent.monitoring import gateway_health_export as ghe
 from agent.monitoring.gateway_health_export import _gateway_health_event
 from agent.insights import InsightsEngine
-from hermes_state import SessionDB
 from cron import jobs as cron_jobs
 
 
@@ -176,32 +175,33 @@ def test_ac_obs_f48_5():
 
 def test_ac_obs_f48_6(tmp_path):
     """Native usage/cost analytics attribute tokens/cost per model across a profile's sessions."""
-    db = SessionDB(db_path=tmp_path / "obs.db")
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
+
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session(session_id="sw", source="cli",
-                          model="deepseek/deepseek-v4-pro")
-        db.update_token_counts(
-            "sw", input_tokens=40000, output_tokens=8000,
+        seed_session(db, "sw", "cli", model="deepseek/deepseek-v4-pro")
+        seed_usage(
+            db, "sw", input_tokens=40000, output_tokens=8000,
             model="deepseek/deepseek-v4-pro", billing_provider="deepseek",
             estimated_cost_usd=1.25, actual_cost_usd=1.0,
             cost_status="estimated", cost_source="provider", api_call_count=2,
         )
-        db.update_session_model("sw", "anthropic/claude-opus-4.8")
-        db.update_token_counts(
-            "sw", input_tokens=50000, output_tokens=4000,
+        db.sessions.update_model("sw", "anthropic/claude-opus-4.8")
+        seed_usage(
+            db, "sw", input_tokens=50000, output_tokens=4000,
             model="anthropic/claude-opus-4.8", billing_provider="openrouter",
             estimated_cost_usd=2.5, actual_cost_usd=2.0,
             cost_status="estimated", cost_source="provider", api_call_count=3,
         )
-        db.create_session(session_id="s2", source="cli", model="openai/gpt-5.2")
-        db.update_token_counts(
-            "s2", input_tokens=1000, output_tokens=200,
+        seed_session(db, "s2", "cli", model="openai/gpt-5.2")
+        seed_usage(
+            db, "s2", input_tokens=1000, output_tokens=200,
             model="openai/gpt-5.2", billing_provider="openai",
             estimated_cost_usd=0.5, actual_cost_usd=0.4,
             cost_status="estimated", cost_source="provider", api_call_count=1,
         )
-        db.flush_token_counts()
-        report = InsightsEngine(db).generate(days=30)
+        report = InsightsEngine(db, persistence=db).generate(days=30)
     finally:
         db.close()
 

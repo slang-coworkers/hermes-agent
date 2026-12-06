@@ -13,11 +13,13 @@ import shutil
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from tools import bot_mode_dm, bot_mode_probe
+from bots import roster_probe as bot_mode_probe
 from tests.tools.test_bot_mode_dm import _canonical_target, _runner_parts
+from tools.message_agent_tool import message_agent_tool
 
 
 @pytest.fixture(autouse=True)
@@ -52,18 +54,25 @@ def _managed_home(tmp_path, *, teammates=("researcher",), peers=()):
     return home
 
 
-class _FakeDB:
-    def __init__(self, home, title):
-        self.db_path = str(home / "state.db")
+class _FakeSessions:
+    def __init__(self, title):
         self._title = title
 
-    def get_session_title(self, _sid):
+    def get_title(self, _sid):
         return self._title
+
+
+class _FakePersistence:
+    """The agent's storage interface handle: its profile scope and the session title verb."""
+
+    def __init__(self, home, title):
+        self.scope = SimpleNamespace(profile_dir=home)
+        self.sessions = _FakeSessions(title)
 
 
 class _FakeAgent:
     def __init__(self, home, title="Bot Chat"):
-        self._session_db = _FakeDB(home, title)
+        self.persistence = _FakePersistence(home, title)
         self.session_id = "sess-1"
         self._session_title_hint = None
         self._bot_mode_protocol = True
@@ -105,7 +114,7 @@ def _service_context_cli(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.executable", str(python))
     # An install without a published launcher keeps the sibling fallback; keep this
     # checkout's own published launcher out of the resolution (#124868).
-    from tools import bot_relay
+    from bots import relay as bot_relay
     monkeypatch.setattr(bot_relay, "__file__", str(tmp_path / "tools" / "bot_relay.py"))
     empty = tmp_path / "empty-path"
     empty.mkdir()
@@ -141,7 +150,7 @@ def test_ac_msg_deliv_1(tmp_path, monkeypatch):
     agent = _FakeAgent(home, title="Bot Chat")
 
     result = json.loads(
-        bot_mode_dm.message_agent_tool(
+        message_agent_tool(
             target="@researcher", message="ping", agent=agent
         )
     )
@@ -155,7 +164,7 @@ def test_ac_msg_deliv_1(tmp_path, monkeypatch):
     # The queued command executes this runner, not the transport argv parsed above.
     runner = shlex.split(calls[0]["command"])
     assert all(os.path.isabs(part) and os.path.exists(part) for part in runner[:2]), runner[:2]
-    assert Path(runner[1]).name == "bot_mode_dm.py", runner[:2]
+    assert Path(runner[1]).name == "dm_delivery.py", runner[:2]
 
 
 def test_ac_msg_deliv_2(tmp_path, monkeypatch):
@@ -169,7 +178,7 @@ def test_ac_msg_deliv_2(tmp_path, monkeypatch):
     agent = _FakeAgent(home, title="Bot Chat")
 
     result = json.loads(
-        bot_mode_dm.message_agent_tool(target="spark", message="ping", agent=agent)
+        message_agent_tool(target="spark", message="ping", agent=agent)
     )
     assert result["status"] == "queued"
     assert result["delivery_id"]

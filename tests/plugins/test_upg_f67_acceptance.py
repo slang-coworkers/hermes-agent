@@ -418,7 +418,10 @@ class _RunsSelf:
     def _concurrency_limited_response(self):
         return None
 
-    async def _ensure_session_db_async(self):
+    async def _ensure_store_async(self):
+        return None
+
+    def _store_beside(self, db):
         return None
 
     async def _get_existing_session_or_404(self, session_id):

@@ -170,21 +170,22 @@ def test_ac_obs_f47_4(tmp_path: Path) -> None:
     """In-agent session_search over FTS5 finds a session by a message term.
 
     A present term returns the owning session; a term in no message returns no
-    hit (differential control). Hermetic: the seeded SessionDB is injected via
-    db=, so no default store is opened.
+    hit (differential control). Hermetic: the seeded store handle is injected via
+    persistence=, so no default store is opened.
     """
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tools.session_search_tool import session_search
 
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("s-quokka", source="cli")
-        db.append_message("s-quokka", "user", f"the {MARKER} lives in the tundra")
-        db.create_session("s-other", source="cli")
-        db.append_message("s-other", "user", "an unrelated conversation about weather")
+        seed_session(db, "s-quokka", "cli")
+        seed_messages(db, "s-quokka", {"role": "user", "content": f"the {MARKER} lives in the tundra"})
+        seed_session(db, "s-other", "cli")
+        seed_messages(db, "s-other", {"role": "user", "content": "an unrelated conversation about weather"})
 
-        present = session_search(query=MARKER, db=db)
-        absent = session_search(query=ABSENT_MARKER, db=db)
+        present = session_search(query=MARKER, persistence=db)
+        absent = session_search(query=ABSENT_MARKER, persistence=db)
     finally:
         db.close()
 

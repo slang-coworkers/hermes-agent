@@ -22,9 +22,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tools import bot_mode_dm, bot_mode_probe
+from bots import dm_delivery as bot_mode_dm
+from bots import roster_probe as bot_mode_probe
 from tests.tools.test_bot_mode_dm import _canonical_target, _runner_parts
-from tests.tools.test_bot_live_owner_delivery import _FakeAuthority, _ready
+from tests.bots.test_bot_live_owner_delivery import _FakeAuthority, _ready
+from tools.message_agent_tool import message_agent_tool
 
 
 @pytest.fixture(autouse=True)
@@ -54,18 +56,25 @@ def _managed_home(tmp_path, *, teammates=("researcher",)) -> Path:
     return home
 
 
-class _FakeDB:
-    def __init__(self, home: Path, title: str):
-        self.db_path = str(home / "state.db")
+class _FakeSessions:
+    def __init__(self, title: str):
         self._title = title
 
-    def get_session_title(self, _sid):
+    def get_title(self, _sid):
         return self._title
+
+
+class _FakePersistence:
+    """The agent's storage interface handle: its profile scope and the session title verb."""
+
+    def __init__(self, home: Path, title: str):
+        self.scope = SimpleNamespace(profile_dir=home)
+        self.sessions = _FakeSessions(title)
 
 
 class _FakeAgent:
     def __init__(self, home: Path, title: str = "Bot Chat"):
-        self._session_db = _FakeDB(home, title)
+        self.persistence = _FakePersistence(home, title)
         self.session_id = "sess-1"
         self._session_title_hint = None
         self._bot_mode_protocol = True
@@ -113,7 +122,7 @@ def test_ac_a2a_f20_1(tmp_path, monkeypatch):
     origin_task = "a2a-origin-7f91"
 
     result = json.loads(
-        bot_mode_dm.message_agent_tool(
+        message_agent_tool(
             target="@researcher", message="status?", task_id=origin_task, agent=agent
         )
     )
@@ -137,7 +146,7 @@ def test_ac_a2a_f20_2(tmp_path, monkeypatch):
     invocation; the message body is delivered verbatim off the command line."""
     import hermes_cli.gateway_runtime as runtime
     from hermes_state import SessionDB
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     calls = _capture_spawn(monkeypatch, tmp_path)
     home = _managed_home(tmp_path)
@@ -153,7 +162,7 @@ def test_ac_a2a_f20_2(tmp_path, monkeypatch):
     agent = _FakeAgent(home, title="Bot Chat")
 
     body = 'give me the "PAYLOAD_SENTINEL_7A91" numbers $(not shell)'
-    bot_mode_dm.message_agent_tool(target="@researcher", message=body, agent=agent)
+    message_agent_tool(target="@researcher", message=body, agent=agent)
 
     command = calls[0]["command"]
     _mode, dm_file, _transport_argv, _home = _runner_parts(command)

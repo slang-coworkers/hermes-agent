@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from gateway.session_contract import Principal
+from gateway.session_contract import SessionActor
 from tests.gateway.test_session_bot_retry import _admissions, _settle_quietly
 
 
@@ -172,26 +172,27 @@ def test_ac_iso_f11_3(kanban_conn, monkeypatch):
     assert _status(conn, alive) == "running"
 
 
-def _ob_state(dl, oid):
-    conn = dl._connect()
+def _ob_column(dl, oid, column):
+    """One ``delivery_obligations`` cell, read raw from the ledger's own store (``dl._store()``)."""
+    from tests.fixtures.storage_holder import raw_holder
+
+    store = dl._store()
     try:
-        row = conn.execute(
-            "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)
-        ).fetchone()
+        with raw_holder(store)._read_ctx() as conn:
+            row = conn.execute(
+                f"SELECT {column} FROM delivery_obligations WHERE obligation_id=?", (oid,)
+            ).fetchone()
         return row[0] if row else None
     finally:
-        conn.close()
+        store.close()
+
+
+def _ob_state(dl, oid):
+    return _ob_column(dl, oid, "state")
 
 
 def _ob_attempts(dl, oid):
-    conn = dl._connect()
-    try:
-        row = conn.execute(
-            "SELECT attempts FROM delivery_obligations WHERE obligation_id=?", (oid,)
-        ).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
+    return _ob_column(dl, oid, "attempts")
 
 
 def test_ac_iso_f11_4(tmp_path, monkeypatch):
@@ -206,7 +207,10 @@ def test_ac_iso_f11_4(tmp_path, monkeypatch):
 
     home = tmp_path / "hermes_home"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    from persistence_assembly import profile_scope
+
+    # The ledger opens its store through ``_scope()`` (the launch home's profile scope).
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     # recovered rows must read as orphaned (owner not alive) for the sweep to reclaim them
     monkeypatch.setattr(dl, "_owner_alive", lambda *a, **k: False)
 
@@ -225,11 +229,15 @@ def test_ac_iso_f11_4(tmp_path, monkeypatch):
     assert _ob_state(dl, "ob-deliv") == "delivered"
 
     _record("ob-abandon", "body:abandon")
-    conn = dl._connect()
-    conn.execute("UPDATE delivery_obligations SET state='attempting', attempts=? WHERE obligation_id=?",
-                 (dl.MAX_ATTEMPTS, "ob-abandon"))
-    conn.commit()
-    conn.close()
+    from tests.fixtures.storage_holder import raw_holder
+
+    store = dl._store()
+    try:
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "UPDATE delivery_obligations SET state='attempting', attempts=? WHERE obligation_id=?",
+            (dl.MAX_ATTEMPTS, "ob-abandon")))
+    finally:
+        store.close()
     dl.sweep_recoverable()
     assert _ob_state(dl, "ob-abandon") == "abandoned"
 
@@ -266,7 +274,7 @@ def test_ac_iso_f11_4(tmp_path, monkeypatch):
 def _make_store(tmp_path):
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     # write_sessions_json=False so recovery can only come from state.db — the legacy
     # sessions.json mirror is not written and cannot mask a broken state.db path
@@ -274,7 +282,7 @@ def _make_store(tmp_path):
                          config=GatewayConfig(write_sessions_json=False))
     if store._db is not None:
         store._db.close()
-    store._db = SessionDB(db_path=tmp_path / "state.db")
+    store._db = open_persistence(profile_scope(home=tmp_path))
     return store
 
 
@@ -395,17 +403,15 @@ async def bot(tmp_path, monkeypatch):
     from gateway.session_authority import initialize_session_authority
     from gateway.session_local import create_local_session
     from gateway.session_local_title import title_new_session
-    from hermes_state import SessionDB
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / 'state.db')
-    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
                              _evict_cached_agent=lambda route: None)
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='fixture')
-    owner = Principal('uid:1000', 'default', frozenset({'session:create', 'session:read', 'session:submit'}), 'native')
+    owner = SessionActor('uid:1000', 'default', frozenset({'session:create', 'session:read', 'session:submit'}), 'native')
     chat = create_local_session(authority, owner, {'request_id': 'bot', 'source': 'gui', 'cwd': str(tmp_path),
                                                     'model': 'fixture', 'toolsets': []})
     title_new_session(authority, chat, 'Bot Chat')
@@ -424,7 +430,7 @@ async def bot(tmp_path, monkeypatch):
         yield SimpleNamespace(authority=authority, chat=chat.session_id, errors=errors, home=tmp_path,
                               connection=SimpleNamespace(authority=authority, actor=owner))
     finally:
-        store._db.close()
+        store.close_all_db_handles()
 
 
 async def _bot_delivery(bot, key, errors, admissions):
@@ -450,7 +456,7 @@ async def test_ac_iso_f11_9(bot, monkeypatch):
     """AC-ISO-F11-9: Bot-to-bot delivery retries exactly once for a transient (retryable)
     failure and does not retry a non-retryable one; the retry decision is keyed on a
     machine-readable failure code, not on string-matching at the call site."""
-    from tools import bot_failure_reasons as bfr
+    from bots import failure_reasons as bfr
 
     assert bfr.retry_action(bfr.classify_agent_error("server error - overloaded")) != bfr.RETRY_NONE
     assert bfr.retry_action(bfr.classify_agent_error("No LLM provider configured")) == bfr.RETRY_NONE
