@@ -231,7 +231,12 @@ async def test_ac_iso_f12_6(monkeypatch):
 
     # Drain-before-stop: stop() is deferred until the active turn finishes.
     runner, _adapter = make_restart_runner()
-    runner.stop = AsyncMock()
+    admission_at_stop = []
+
+    async def _stop(**_kwargs):
+        admission_at_stop.append(runner._draining)
+
+    runner.stop = AsyncMock(side_effect=_stop)
     runner._launch_detached_restart_command = AsyncMock()
     runner._restart_after_turn_timeout = 5.0
     session_key = "agent:main:telegram:dm:123"
@@ -248,6 +253,32 @@ async def test_ac_iso_f12_6(monkeypatch):
     await runner._restart_task
     runner.stop.assert_awaited_once_with(
         restart=True, detached_restart=False, service_restart=True
+    )
+    # Admission closed once the wait saw idle, before the restart yielded to stop().
+    assert admission_at_stop == [True]
+    runner._launch_detached_restart_command.assert_not_awaited()
+
+    # Detached: the helper launch is the restart path's first yield; admission is already closed there.
+    detached_runner, _ = make_restart_runner()
+    admission_at = []
+
+    async def _launch():
+        admission_at.append(("helper", detached_runner._draining))
+
+    async def _detached_stop(**_kwargs):
+        admission_at.append(("stop", detached_runner._draining))
+
+    detached_runner.stop = AsyncMock(side_effect=_detached_stop)
+    detached_runner._launch_detached_restart_command = AsyncMock(side_effect=_launch)
+    detached_runner._restart_after_turn_timeout = 5.0
+    detached_runner._running_agents[session_key] = MagicMock()
+    assert detached_runner.request_restart(detached=True, via_service=False) is True
+    assert detached_runner._draining is False
+    del detached_runner._running_agents[session_key]
+    await detached_runner._restart_task
+    assert admission_at == [("helper", True), ("stop", True)]
+    detached_runner.stop.assert_awaited_once_with(
+        restart=True, detached_restart=True, service_restart=False
     )
 
     # The real service-restart stop path exits with EX_TEMPFAIL (and spawns no helper).
