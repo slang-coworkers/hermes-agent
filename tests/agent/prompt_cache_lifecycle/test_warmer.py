@@ -457,7 +457,7 @@ def test_a_keep_alive_goes_through_the_llm_execution_middleware_and_reports_its_
     """A keep-alive is a provider call billed to the session: it runs through the ``llm_execution`` middleware
     (``aux_task="cache_warm"``, the session it bills, its request id), and the ``post_auxiliary_call`` the
     provider attempt fires names that session and id and carries the price the accounting books."""
-    state, seen, aux = gate
+    _state, seen, aux = gate
     agent = _agent(platform="slack")
     warmer = pcw.get_prompt_cache_warmer(agent)
     assert _arm(agent) is None
