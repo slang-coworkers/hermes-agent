@@ -584,12 +584,25 @@ def test_ac_fleet_f62_h_12(fleet, case, monkeypatch):
         monkeypatch.setattr(fleet.loaded.module.send, "reported_success", lambda *a, **k: False)
     elif case == "publish_lost_after_persist":
         # Core persists the runner's result, then its publication raises before completion_queue.put.
+        lost_error = RuntimeError("gateway died before publishing")
+
         def lost(result):
             if (isinstance(result, dict) and result.get("type") == "completion"
                     and "--run-delivery" in str(result.get("command") or "")):
-                raise RuntimeError("gateway died before publishing")
+                raise lost_error
             return real_redact(result)
         monkeypatch.setattr(pr_mod, "_redact_process_result", lost)
+        # The raise ends core's reader thread: that death IS the simulated gateway loss, so it is collected and
+        # asserted below rather than left to pytest's unhandled-thread warning (whose traceback filled the CI
+        # runner's 30-line failure tail and hid which test failed). Any other thread exception still reaches pytest.
+        reader_deaths, pytest_hook = [], threading.excepthook
+
+        def collect(args):
+            if args.exc_value is lost_error:
+                reader_deaths.append(args.thread.name if args.thread else "")
+            else:
+                pytest_hook(args)
+        monkeypatch.setattr(threading, "excepthook", collect)
     ack = fleet.send("status? PAYLOAD_H12")
     did, pid = ack["delivery_id"], ack["process_id"]
     assert ack.get("status") == "queued" and ack.get("reply_delivery") == "notification", ack
@@ -637,6 +650,8 @@ def test_ac_fleet_f62_h_12(fleet, case, monkeypatch):
         _wait_runner_done(fleet, pid, timeout=40.0)
         assert fleet.until(session._completion_event.is_set, ticks=False, timeout=30.0)
     if case == "publish_lost_after_persist":
+        # Core's publication really failed, once, in its reader (the hook runs just after the thread's finally).
+        assert fleet.until(lambda: reader_deaths, ticks=False, timeout=30.0) and len(reader_deaths) == 1, reader_deaths
         assert (fleet.root / "logs" / "process-results" / f"{pid}.json").exists()
         fleet.tick(3, pause=0.3)
         assert _notices(fleet, "default", did) == []     # the documented in-process residual
