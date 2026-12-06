@@ -10,15 +10,15 @@ from tests.tools.test_bot_mode_dm import _canonical_target, _capture_spawn, _Fak
 
 def test_spawn_delivery_sets_persist_on_release(tmp_path, monkeypatch):
     calls = _capture_spawn(monkeypatch)
-    from tools import bot_relay
+    from bots import relay as bot_relay
     monkeypatch.setattr(bot_relay, "_hermes_cli", lambda: "hermes")
-    from tools import bot_mode_dm
+    from tools.message_agent_tool import message_agent_tool
 
     home = _managed_home(tmp_path, teammates=("researcher",))
     _canonical_target(monkeypatch, home / "profiles" / "researcher")
     agent = _FakeAgent(home, title="Bot Chat")
 
-    out = json.loads(bot_mode_dm.message_agent_tool(
+    out = json.loads(message_agent_tool(
         target="@researcher", message="ping", agent=agent))
 
     assert out["status"] == "queued", out
