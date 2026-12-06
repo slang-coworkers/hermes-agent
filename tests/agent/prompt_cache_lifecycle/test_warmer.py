@@ -427,3 +427,61 @@ def test_a_refresh_moves_the_clock_and_the_next_one_is_due_from_its_new_deadline
     assert warmer._run.next_warm_at == pytest.approx(after.guaranteed_until - 50, rel=0, abs=0.5)
     (row,) = booked
     assert row["task"] == "cache_warm" and json.loads(row["prompt_cache_clock"])["read_tokens"] == 119_997
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """A fresh plugin manager with one ``llm_execution`` middleware (holding every call while ``held``) and a
+    ``post_auxiliary_call`` observer; returns ``(state, middleware_calls, aux_payloads)``."""
+    from hermes_cli import plugins as plugins_mod
+    from hermes_cli.plugins import PluginManager
+
+    manager = PluginManager()
+    manager._discovered = True
+    monkeypatch.setattr(plugins_mod, "_plugin_manager", manager)
+    monkeypatch.setattr(plugins_mod, "_plugin_managers_by_home", {})
+    state, seen, aux = {"held": False}, [], []
+
+    def middleware(request=None, next_call=None, **kw):
+        seen.append(kw)
+        if state["held"]:
+            return SimpleNamespace(content=[], stop_reason="end_turn", usage=None)
+        return next_call(request)
+
+    manager._middleware.setdefault("llm_execution", []).append(middleware)
+    manager._hooks.setdefault("post_auxiliary_call", []).append(lambda **kw: aux.append(kw))
+    return state, seen, aux
+
+
+def test_a_keep_alive_goes_through_the_llm_execution_middleware_and_reports_its_booked_price(priced, gate):
+    """A keep-alive is a provider call billed to the session: it runs through the ``llm_execution`` middleware
+    (``aux_task="cache_warm"``, the session it bills, its request id), and the ``post_auxiliary_call`` the
+    provider attempt fires names that session and id and carries the price the accounting books."""
+    _state, seen, aux = gate
+    agent = _agent(platform="slack")
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    _fire(warmer)
+    (ctx,) = seen
+    assert (ctx["aux_task"], ctx["session_id"], ctx["platform"]) == ("cache_warm", "s", "slack")
+    assert ctx["api_request_id"].startswith("cache-warm-")
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["session_id"] == "s" and post["api_request_id"] == ctx["api_request_id"]
+    assert post["usage"]["cost_status"] == "estimated"
+    assert post["usage"]["core_cost"] == agent.session_estimated_cost_usd > 0
+    assert len(agent._anthropic_client.calls) == 1 and warmer.status["state"] == "scheduled"
+
+
+def test_a_keep_alive_the_middleware_holds_is_never_sent_and_ends_warming(priced, gate):
+    """A middleware that answers instead of the provider (a spend cap that stopped the session) holds the
+    keep-alive: nothing reaches the provider, nothing is booked, and warming stops until the next request."""
+    state, seen, aux = gate
+    state["held"] = True
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    _fire(warmer)
+    assert len(seen) == 1 and agent._anthropic_client.calls == [] and aux == []
+    assert agent.session_estimated_cost_usd == 0.0 and getattr(agent, "session_cache_warm_calls", 0) == 0
+    assert warmer.status == {"state": "inactive", "reason": "keep-alive held by an llm_execution middleware",
+                             "decision": warmer.status["decision"]}
