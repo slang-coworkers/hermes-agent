@@ -209,17 +209,26 @@ def test_ac_ch_f50_6():
     telegram._set_reaction = AsyncMock(return_value=True)
     runner = SimpleNamespace(adapters={Platform.TELEGRAM: telegram})
     actions = PlatformActions("ch-f50")
+
+    def _granting(plugin_id, capability):
+        # The real grant resolver reads plugins.entries.<id>.granted_capabilities from the config.
+        return {"plugins": {"entries": {plugin_id: {"granted_capabilities": [capability]}}}}
+
     with patch("gateway.run._gateway_runner_ref", lambda: runner):
-        with patch("hermes_cli.plugin_capabilities.plugin_capability_granted", return_value=True):
+        with patch("hermes_cli.config.load_config", return_value=_granting("ch-f50", "gateway.platform_actions")):
             result = asyncio.run(actions.add_reaction("telegram", "123", "456", "❤️"))
         assert result == {"ok": True, "action": "add_reaction"}
         telegram._set_reaction.assert_awaited_once_with("123", "456", "❤️")
-        # Differential: without the capability grant the adapter is never touched.
-        telegram._set_reaction.reset_mock()
-        with patch("hermes_cli.plugin_capabilities.plugin_capability_granted", return_value=False):
-            denied = asyncio.run(actions.add_reaction("telegram", "123", "456", "❤️"))
-        assert denied["ok"] is False and denied["error"] == "capability_not_granted"
-        telegram._set_reaction.assert_not_awaited()
+        # Differential: the grant must be this plugin's and this capability; otherwise the
+        # adapter is never touched.
+        for wrong in (_granting("other-plugin", "gateway.platform_actions"),
+                      _granting("ch-f50", "conversation.cards"),
+                      {}):
+            telegram._set_reaction.reset_mock()
+            with patch("hermes_cli.config.load_config", return_value=wrong):
+                denied = asyncio.run(actions.add_reaction("telegram", "123", "456", "❤️"))
+            assert denied["ok"] is False and denied["error"] == "capability_not_granted", wrong
+            telegram._set_reaction.assert_not_awaited()
 
 
 @pytest.mark.asyncio
