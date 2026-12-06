@@ -286,6 +286,7 @@ def drain_outbox_once() -> int:
         # plugin_data_dir() would create the directory; a profile that never ran the plugin has nothing queued.
         if not (home / "plugin-data" / PLUGIN_KEY / "data.db").exists():
             continue
+        # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
         token = set_hermes_home_override(str(home))
         try:
             claimed += _drain_current_profile()

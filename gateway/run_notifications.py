@@ -1849,7 +1849,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         )
         return future is not None
 
-    # health: allow CC -- an exited session's watcher must wait for its publish before building the completion
     async def _run_process_watcher(self, watcher: dict) -> None:
         """Run :meth:`_watch_process` inside the owning profile's scope, start to finish. A watcher starts
         in an empty context (live-armed from a tool thread, or recovered at startup), and the output it
@@ -1866,6 +1865,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         finally:
             live.discard(watcher["session_id"])
 
+    # health: allow CC -- an exited session's watcher must wait for its publish before building the completion
     async def _watch_process(self, watcher: dict) -> None:
         """Poll a background process and push updates until it exits. Mode
         (``display.background_process_notifications``): concise (default one-liner; failures append

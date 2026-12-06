@@ -527,6 +527,7 @@ def open_store(owner: str, *, repair: bool = True) -> sqlite3.Connection:
     def _open():
         conn = None
         try:
+            # health: allow HX016 -- binds only the home so plugin_db() opens the owner profile's ledger file; the caller's secret scope and terminal policy must not move
             token = set_hermes_home_override(home)
             try:
                 conn = plugin_db(PLUGIN_KEY, DB_FILE)

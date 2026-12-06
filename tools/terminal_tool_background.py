@@ -182,7 +182,9 @@ def spawn_background_process(
         env=env,
     )
     try:
+        # health: allow PLC0415 -- lazy as in _stamp_gateway_routing: tests patch async_delivery_supported at its module
         from gateway.session_context import async_delivery_supported
+        # health: allow PLC0415 -- lazy as in _stamp_gateway_routing: tests patch hosted_scope at its module
         from terminal_backends.hosted_scope import hosted_scope
 
         # Set before the reader starts: a process that exits before the arm below would publish no completion.

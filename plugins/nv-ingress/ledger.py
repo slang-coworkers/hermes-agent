@@ -112,6 +112,7 @@ def connect(*, keep_journal_mode: bool = False) -> sqlite3.Connection:
     while True:
         conn = None
         try:
+            # health: allow HX016 -- binds only the home so plugin_db() opens the owner profile's ledger file; the caller's secret scope and terminal policy must not move
             token = set_hermes_home_override(str(ledger_home()))
             try:
                 path = _db_path()

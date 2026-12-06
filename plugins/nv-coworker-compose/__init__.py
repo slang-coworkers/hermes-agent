@@ -697,6 +697,7 @@ def activate_shared_learnings(profile_homes: dict[str, str], orchestrator: str, 
 
     _upsert_env_var(orch_home / ".env", "WIKI_PATH", WIKI_MOUNT)
 
+    # health: allow HX016 -- home-only pin so sync_skills() seeds the orchestrator profile's skills dir; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(str(orch_home))
     try:
         sync_skills(quiet=True)

@@ -123,6 +123,7 @@ def _connect() -> sqlite3.Connection:
     conn = _conns.get(key)
     if conn is not None:
         return conn
+    # health: allow HX016 -- home-only pin so plugin_db() opens the store root's redrive db; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(base)
     try:
         conn = plugin_db(PLUGIN_NAME)

@@ -128,6 +128,7 @@ def _delivery_lock():
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from plugins.plugin_storage import plugin_data_dir
 
+    # health: allow HX016 -- home-only pin so plugin_data_dir() names the store root's lock file; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(store.root())
     try:
         path = plugin_data_dir(store.PLUGIN_NAME) / "notices.lock"

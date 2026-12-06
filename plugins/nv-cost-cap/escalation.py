@@ -172,6 +172,7 @@ def _pinned_profile(profile):
 
     canon = normalize_profile_name(profile)
     validate_profile_name(canon)
+    # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(str(get_profile_dir(canon)))
     try:
         yield canon
@@ -397,6 +398,7 @@ def reconcile_once() -> int:
         name = getattr(info, "name", None)
         if not name:
             continue
+        # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
         token = set_hermes_home_override(str(get_profile_dir(name)))
         try:
             for row in store.claimed_unapplied():

@@ -457,6 +457,7 @@ def _fleet_conn():
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     from hermes_cli.profiles import get_profile_dir
 
+    # health: allow HX016 -- home-only pin so _conn() opens the default profile's cost-cap store; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(str(get_profile_dir("default")))
     try:
         return _conn()

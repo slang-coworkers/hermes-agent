@@ -540,6 +540,7 @@ def _on_session_finalize(session_id=None, profile=None, **kwargs):
             name = getattr(info, "name", None)
             if not name:
                 continue
+            # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
             token = set_hermes_home_override(str(get_profile_dir(name)))
             try:
                 store.mark_session_closed(session_id)
@@ -560,6 +561,7 @@ def _pinned_profile_home(profile):
 
     canon = normalize_profile_name(profile)
     validate_profile_name(canon)
+    # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(str(get_profile_dir(canon)))
     try:
         yield canon
@@ -990,6 +992,7 @@ def _write_profile_override(profile, value) -> None:
         raise ValueError("profile ceiling must be a finite number")
     canon = normalize_profile_name(profile)
     validate_profile_name(canon)
+    # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
     token = set_hermes_home_override(str(get_profile_dir(canon)))
     try:
         _CTX.set_config("profile_ceiling_usd", float(value))

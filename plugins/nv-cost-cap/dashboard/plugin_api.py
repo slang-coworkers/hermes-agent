@@ -77,6 +77,7 @@ def _pin(profile: str):
     # create one for any syntactically-valid name an authenticated caller passes. 404 instead.
     if not profile_exists(canon):
         raise HTTPException(status_code=404, detail="unknown profile")
+    # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
     return canon, set_hermes_home_override(str(get_profile_dir(canon)))
 
 
