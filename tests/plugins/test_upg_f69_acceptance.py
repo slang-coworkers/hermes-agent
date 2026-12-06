@@ -26,6 +26,13 @@ CHECKER = SCEN / "replay_check.py"
 # The bump of record: the checker's data for the fork's current re-pin (UPG-F71, v0.22.5 -> v0.23.6). UPG-F69/ keeps
 # the v0.22.5 record it was written for; a record inside the fork's own delta could not rule its own residual.
 RECORD = REPO / "tests" / "e2e-scenarios" / "UPG-F71"
+# The bump the record must name, pinned here so a stale record cannot pick the release these tests verify:
+# from the v0.22.5 release, onto the v0.23.6 release, replaying the v0.22.5 fork head.
+EXPECTED_BUMP = {
+    "from": "bf0203a794a07aac3ff764972ab9087baa4e4f4e",
+    "onto": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
+    "head": "5969e4e6e7f62d3db3404bad1de3044b8fc59d86",
+}
 CHECKOUT_PIN = "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a"
 RUNNER_LABEL = re.compile(r"blacksmith-\d|-latest-32-(?:arm-)?core")
 
@@ -72,8 +79,8 @@ def _walk(node, key=None):
 
 def test_ac_upg_f69_1():
     """The re-pinned replay checker, run on the candidate with the bump of record (`UPG-F71/bump.json`: from v0.22.5 `bf0203a7`, onto v0.23.6 `a6d60eda`, head = the v0.22.5 fork head it replays), exits 0: every path changed between onto and candidate has exactly one inventory row; every core and fork-ci row has an authority; every core scope and file has an empty residual, a ruled residual or an `absorbed` disposition; every overlap scope carries a matching ruling."""
-    bump = json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig"))
-    result = _run_checker(REPO, bump["from"], bump["onto"], bump["head"], "HEAD", RECORD)
+    assert json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig")) == EXPECTED_BUMP
+    result = _run_checker(REPO, EXPECTED_BUMP["from"], EXPECTED_BUMP["onto"], EXPECTED_BUMP["head"], "HEAD", RECORD)
     findings = [ln for ln in result.stdout.splitlines() if ln.startswith("FAIL ")]
     assert result.returncode == 0 and not findings, result.stdout[-4000:] + result.stderr[-2000:]
     assert result.stdout.splitlines()[-1].startswith("OK "), result.stdout[-2000:]
@@ -269,9 +276,9 @@ def test_ac_upg_f69_2(synthetic, mutation):
 
 
 def test_ac_upg_f69_3():
-    """The candidate is the record's `onto` plus exactly the inventoried fork delta: the merge base of HEAD and the `onto` named in the bump of record's `bump.json` is that `onto`, and every path that differs between onto and HEAD is an inventory row of that record (all other paths are byte-identical to the release it pins)."""
-    bump = json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig"))
-    onto = bump["onto"]
+    """The candidate is the record's `onto` plus exactly the inventoried fork delta: the bump of record's `bump.json` names exactly the pinned expected bump (`from` v0.22.5 `bf0203a7`, `onto` v0.23.6 `a6d60eda`, `head` the v0.22.5 fork head `5969e4e6`), the merge base of HEAD and that `onto` is that `onto`, and every path that differs between onto and HEAD is an inventory row of that record (all other paths are byte-identical to the release it pins)."""
+    assert json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig")) == EXPECTED_BUMP
+    onto = EXPECTED_BUMP["onto"]
     assert _git(REPO, "merge-base", "HEAD", onto).stdout.strip() == onto
     changed = {p for p in _git(REPO, "diff", "--no-renames", "--name-only", onto, "HEAD").stdout.splitlines() if p}
     inventoried = {row["path"] for row in _tsv_rows(RECORD / "path_inventory.tsv") if "#" not in row["path"]}
