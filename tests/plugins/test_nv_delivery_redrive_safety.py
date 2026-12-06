@@ -185,3 +185,18 @@ def test_build_content_matches_core_admission_and_send_is_tracked(fleet, extra):
     admitted = fleet.authority.receipt(did)["message"]
     assert fleet.loaded.module.send.build_content("default", fleet.root, {"message": body, **extra}) == admitted
     assert fleet.ticket(did)["content"] == admitted, fleet.ticket(did)
+
+
+@pytest.mark.platforms("linux")
+def test_build_content_restates_core_s_marker_and_envelope_exactly(fleet):
+    """The plugin restates core's no-reply marker and request envelope (private in core, so not imported):
+    each agrees with core's own for every spelling a model sends."""
+    from bots.roster_probe import NO_REPLY_MARKER
+    from tools.message_agent_tool import _envelope, _wants_reply
+
+    send = fleet.loaded.module.send
+    assert send._NO_REPLY_MARKER == NO_REPLY_MARKER
+    for value in (True, False, "false", " No ", "0", 0, "yes", None, "", "FALSE", "no\n"):
+        assert send._wants_reply(value) is _wants_reply(value), value
+        for args in ((value, value, value), (" hi ", "  ", None), ("x", " c ", "e"), (None, "c", "")):
+            assert send._envelope(*args) == _envelope(*args), args

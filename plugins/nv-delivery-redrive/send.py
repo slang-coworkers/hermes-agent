@@ -52,18 +52,35 @@ def _resolve_target(target: Any, me: str, roster: dict[str, Path], root: Path) -
     return resolved
 
 
+# Core's no-reply marker and request envelope (``bots/roster_probe.py`` ``NO_REPLY_MARKER``,
+# ``tools/message_agent_tool.py`` ``_wants_reply`` / ``_envelope``) are private there, so they are restated here;
+# tests/plugins/test_nv_delivery_redrive_safety.py pins build_content to the exact text core admits.
+_NO_REPLY_MARKER = "[no reply needed]"
+
+
+def _wants_reply(value: Any) -> bool:
+    """``expects_reply`` as models send it: a bool, or its string spelling."""
+    return str(value).strip().lower() not in ("false", "0", "no")
+
+
+def _envelope(message: Any, constraints: Any, expecting: Any) -> str:
+    """The message, then its typed constraints and the reply the sender needs back, each on its own labelled line."""
+    typed = [f"{label}: {str(value).strip()}" for label, value in (("Constraints", constraints),
+                                                                  ("Reply needed", expecting)) if str(value or "").strip()]
+    return "\n\n".join([str(message or "").strip(), *(["\n".join(typed)] if typed else [])])
+
+
 def build_content(me: str, sender_home: Path, args: dict[str, Any]) -> str:
     """The attributed text exactly as core builds it (``tools/message_agent_tool.py`` ``message_agent_tool``): the
     signature (display name and @handle resolved against the roster's folder ids), the no-reply marker when the call
     wants no reply, then the envelope (message plus its typed constraints / reply-needed lines)."""
-    from bots.roster_probe import NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _roster
-    from tools.message_agent_tool import _envelope, _wants_reply
+    from bots.roster_probe import _display_name, _handle
 
-    roster_homes = dict(_roster(_hermes_root(Path(sender_home))))
+    roster_homes = _sender(str(sender_home))[2]
     names = list(roster_homes)
     signature = (f"Message from 🤖 {_display_name(me, roster_homes.get(me, Path(sender_home)), names)} "
                  f"(@{_handle(me, names)}): ")
-    marker = "" if _wants_reply(args.get("expects_reply", True)) else f"{NO_REPLY_MARKER} "
+    marker = "" if _wants_reply(args.get("expects_reply", True)) else f"{_NO_REPLY_MARKER} "
     return signature + marker + _envelope(args.get("message"), args.get("constraints"), args.get("expecting"))
 
 
