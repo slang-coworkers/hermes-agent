@@ -32,6 +32,8 @@ def _conn():
         "stage TEXT)"
     )
     conn.execute("CREATE TABLE IF NOT EXISTS plans (session_id TEXT PRIMARY KEY)")
+    conn.execute("CREATE TABLE IF NOT EXISTS critique_texts (event_id INTEGER NOT NULL, verdict TEXT NOT NULL, "
+                 "digest TEXT NOT NULL)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS invitations ("
         "repo TEXT NOT NULL, pr INTEGER NOT NULL, PRIMARY KEY (repo, pr))"
@@ -40,13 +42,26 @@ def _conn():
     return conn
 
 
-def record_critique(session_id: str, stage: str) -> None:
+def text_digest(text: str) -> str:
+    """sha256 of the exact text (only final line breaks dropped): the key a reviewed artifact and the text later
+    sent are compared by (nv-slang-chain ci_taint keeps the same rule). No other normalization: a trailing space can
+    change what a copied command does."""
+    import hashlib
+    return hashlib.sha256(str(text).rstrip("\r\n").encode("utf-8")).hexdigest()
+
+
+def record_critique(session_id: str, stage: str, verdict: str = "", contents: Iterable[str] = ()) -> None:
+    """One critique event; with ``verdict`` and ``contents`` also the reviewed artifacts' digests (same transaction),
+    so a delivery can be held to the exact text an approving critique saw."""
     conn = _conn()
     try:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO events (session_id, kind, stage) VALUES (?, 'critique', ?)",
             (session_id, stage),
         )
+        for content in contents or ():
+            conn.execute("INSERT INTO critique_texts (event_id, verdict, digest) VALUES (?, ?, ?)",
+                         (cur.lastrowid, str(verdict or ""), text_digest(content)))
         conn.commit()
     finally:
         conn.close()
