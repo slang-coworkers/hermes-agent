@@ -59,6 +59,14 @@ included (a 1h write costs more than a 5m one, and the token summary does not sa
 was), 0.0 for a call a subscription includes. The fast path accrues it as-is, so it books
 what core books; without `reported_cost` or `core_cost` it prices the tokens as before.
 
+**Prompt-cache keep-alives** (the warmer's replays, `aux_task="cache_warm"`) are provider
+calls billed to the session, sent from a timer thread while a tool runs or between turns.
+Each goes through the `llm_execution` middleware first, so the same stop check as a main-loop
+call holds it (nothing is sent, and warming ends until the next request). Its
+`post_auxiliary_call` names the session it bills and carries the price core books for it
+(`usage.core_cost`, or `cost_status: unknown`), which the fast path accrues at once under
+the keep-alive's request id (an unknown price is recorded unpriced, fail-closed).
+
 **Auxiliary calls** (titles, compression, vision) are recorded without a cost status, so
 the cap never sees an unknown price there: an auxiliary call on a model Hermes cannot
 price counts as $0.
@@ -373,6 +381,11 @@ serves. The proxy already reports its own bill for each request in `usage.cost`.
 - `agent/api_request_hooks.py`: the `post_api_request` usage summary carries
   `reported_cost`, and `core_cost` (core's price for any non-MoA main-loop response it could
   price), for the same response object only.
+- `agent/prompt_cache_lifecycle/warmer.py`: a keep-alive is sent through the `llm_execution`
+  middleware (`aux_task="cache_warm"`, its session and request id); one held there is never
+  sent. Its reply is priced once, and the `post_auxiliary_call` usage carries that price.
+- `agent/auxiliary_hooks.py`: a caller off the turn's thread names the session it bills
+  (`metadata["session_id"]`).
 
 **Why not a plugin.** The usage summary a plugin receives drops the raw usage, so a plugin
 cannot read `usage.cost`. Core's provider-profile hook (`get_usage_cost(model, usage)`) runs

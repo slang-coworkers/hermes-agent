@@ -147,6 +147,12 @@ class _Run:
     stable_prefix_tokens: int = 0
     #: What the last keep-alive was billed (``None`` when unpriced).
     last_billed_usd: Optional[float] = None
+    #: The keep-alive being sent: its one request id (the ``llm_execution`` middleware and the auxiliary hooks
+    #: name it alike), whether it reached the provider (no middleware held it), and its price
+    #: ``(reply, canonical usage, CostResult)``, computed once for the hooks and the accounting.
+    request_id: str = ""
+    sent: bool = False
+    priced: Optional[tuple] = None
 
     @property
     def warm_count(self) -> int:
@@ -623,6 +629,7 @@ class PromptCacheWarmer:
             return
         sent_at = time.time()
         self._set_in_flight(sent_at)
+        run.request_id, run.sent, run.priced = f"cache-warm-{uuid.uuid4().hex}", False, None
         try:
             message = self._send(run)
         except Exception as exc:  # health: allow BLE001 -- warming must never disturb the live turn; logged
@@ -632,6 +639,12 @@ class PromptCacheWarmer:
             return
         finally:
             run.refreshing = False
+        if not run.sent:
+            # An llm_execution middleware answered instead of the provider (a spend cap that stopped this
+            # session): nothing was sent or billed, and nothing is warmed again until the next request.
+            self._set_in_flight(None)
+            self._stop_if_current(run, "keep-alive held by an llm_execution middleware")
+            return
         miss = self._record(run, message, decision, sent_at, reserved)
         self._set_in_flight(None)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
         self._announce()
@@ -733,10 +746,25 @@ class PromptCacheWarmer:
         logger.info("%sprompt cache warming disabled for session: keep-alive missed", self._prefix())
 
     def _send(self, run: _Run) -> Any:
-        client = run.client
-        with_options = getattr(client, "with_options", None)
-        if callable(with_options):
-            client = with_options(max_retries=0, timeout=WARM_REQUEST_TIMEOUT_S)
+        """Send one keep-alive through the ``llm_execution`` middleware (a plugin that gates the session's
+        provider calls, such as a spend cap, gates its keep-alives too: ``aux_task="cache_warm"``), the
+        provider attempt itself between the auxiliary hooks. ``run.sent`` says whether it reached the provider."""
+        from hermes_cli.middleware import run_llm_execution_middleware
+
+        b = run.billing
+
+        def physical(request: dict[str, Any]) -> Any:
+            run.sent = True
+            return self._send_physical(run, request)
+
+        return run_llm_execution_middleware(
+            self._send_kwargs(run), physical, aux_task="cache_warm", api_request_id=run.request_id,
+            session_id=str(b.get("session_id") or ""), platform=str(b.get("platform") or ""), model=run.model,
+            provider=b.get("provider"), base_url=b.get("base_url"), api_mode=run.api_mode,
+        )
+
+    @staticmethod
+    def _send_kwargs(run: _Run) -> dict[str, Any]:
         kwargs = dict(run.api_kwargs)
         kwargs.pop("stream", None)
         kwargs.pop("timeout", None)  # the warm request keeps its own short timeout
@@ -745,10 +773,19 @@ class PromptCacheWarmer:
             # A byte-identical replay inside OpenRouter's response-cache TTL would be answered
             # from that cache and never reach (or refresh) the prompt cache upstream.
             kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-OpenRouter-Cache": "false"}
+        else:
+            kwargs["max_tokens"] = 1
+        return kwargs
+
+    def _send_physical(self, run: _Run, kwargs: dict[str, Any]) -> Any:
+        client = run.client
+        with_options = getattr(client, "with_options", None)
+        if callable(with_options):
+            client = with_options(max_retries=0, timeout=WARM_REQUEST_TIMEOUT_S)
+        if run.api_mode == "chat_completions":
             return self._with_aux_hooks(run, client, kwargs, lambda: client.chat.completions.create(**kwargs))
         from agent.anthropic_adapter import create_anthropic_message
 
-        kwargs["max_tokens"] = 1
         return self._with_aux_hooks(
             run, client, kwargs,
             lambda: create_anthropic_message(client, kwargs, log_prefix=self._prefix(), prefer_stream=False),
@@ -761,15 +798,20 @@ class PromptCacheWarmer:
         from agent.auxiliary_hooks import run_with_aux_hooks
 
         return run_with_aux_hooks(
-            call, aux_task="cache_warm", metadata={"api_request_id": f"cache-warm-{uuid.uuid4().hex}"},
+            call, aux_task="cache_warm",
+            # The timer thread runs no turn: name the session the keep-alive bills, and its one request id.
+            metadata={"api_request_id": run.request_id or f"cache-warm-{uuid.uuid4().hex}",
+                      "session_id": str(run.billing.get("session_id") or "")},
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
             api_mode=run.api_mode, normalized=lambda message: self._hook_view(run, message),
         )
 
-    @staticmethod
-    def _hook_view(run: _Run, message: Any) -> tuple[Any, Any, Optional[dict[str, Any]]]:
+    @classmethod
+    def _hook_view(cls, run: _Run, message: Any) -> tuple[Any, Any, Optional[dict[str, Any]]]:
         """``(assistant_message, finish_reason, usage)`` on either wire, usage normalized on the
-        wire it came from (an Anthropic Message has no ``choices``)."""
+        wire it came from (an Anthropic Message has no ``choices``). ``usage`` carries the price the
+        accounting books for this keep-alive: ``core_cost`` (a float) when it is priced, and its
+        ``cost_status`` (``unknown`` when it cannot be priced)."""
         from agent.usage_pricing import normalize_usage
 
         choice = (getattr(message, "choices", None) or [None])[0]
@@ -779,7 +821,40 @@ class PromptCacheWarmer:
             cu = normalize_usage(message.usage, provider=run.billing["provider"], api_mode=run.api_mode)
             usage = {k: v for k, v in asdict(cu).items() if k != "raw_usage"}
             usage.update(prompt_tokens=cu.prompt_tokens, total_tokens=cu.total_tokens)
+            try:
+                _canonical, cost = cls._price(run, message)
+                usage["cost_status"] = cost.status
+                if cost.amount_usd is not None and cost.status != "unknown":
+                    usage["core_cost"] = float(cost.amount_usd)
+            except Exception:  # health: allow BLE001 -- an unpriced keep-alive is reported unknown; logged
+                logger.debug("prompt cache warm pricing failed", exc_info=True)
+                usage["cost_status"] = "unknown"
         return getattr(choice, "message", None), finish, usage
+
+    @staticmethod
+    def _price(run: _Run, message: Any) -> tuple[Any, Any]:
+        """``(canonical usage, CostResult)`` of a keep-alive reply, priced once per reply (the hooks and the
+        accounting read the same result): the served tier and the tier the request declared, as a normal turn."""
+        stash = run.priced
+        if stash is not None and stash[0] is message:
+            return stash[1], stash[2]
+        from agent.prompt_cache_clock import request_write_tier
+        from agent.turn_usage import with_write_tier
+        from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+
+        b = run.billing
+        # The served tier (OpenAI ``service_tier`` on the response) prices it, as for a normal turn.
+        canonical = with_served_service_tier(
+            normalize_usage(message.usage, provider=b["provider"], api_mode=b["api_mode"]), message)
+        # Priced at the tier the request declared (a 1h write is 2x input), as a normal response is.
+        priced = with_write_tier(canonical, request_write_tier(
+            run.api_kwargs, canonical, provider=b["provider"], base_url=b["base_url"], api_mode=b["api_mode"],
+            model=b["model"]))
+        cost = estimate_usage_cost(
+            b["model"], priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
+        )
+        run.priced = (message, canonical, cost)
+        return canonical, cost
 
     def _record(self, run: _Run, message: Any, decision: CacheWarmingDecision, sent_at: float,
                 reserved: float = 0.0) -> Optional[str]:
@@ -793,20 +868,7 @@ class PromptCacheWarmer:
         if not usage:
             return "cache refresh returned no usage"
         try:
-            from agent.prompt_cache_clock import request_write_tier
-            from agent.turn_usage import with_write_tier
-            from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
-
-            # The served tier (OpenAI ``service_tier`` on the response) prices it, as for a normal turn.
-            canonical = with_served_service_tier(
-                normalize_usage(usage, provider=b["provider"], api_mode=b["api_mode"]), message)
-            # Priced at the tier the request declared (a 1h write is 2x input), as a normal response is.
-            priced = with_write_tier(canonical, request_write_tier(
-                run.api_kwargs, canonical, provider=b["provider"], base_url=b["base_url"], api_mode=b["api_mode"],
-                model=b["model"]))
-            cost = estimate_usage_cost(
-                b["model"], priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
-            )
+            canonical, cost = self._price(run, message)
             amount = float(cost.amount_usd) if cost.amount_usd is not None else None
             if amount is not None:
                 with self._lock:
@@ -981,6 +1043,7 @@ class PromptCacheWarmer:
 
         return {
             "session_id": getattr(agent, "session_id", None), "source": agent_session_source(agent),
+            "platform": getattr(agent, "platform", None),
             "provider": agent.provider, "base_url": agent.base_url, "model": agent.model,
             "api_mode": agent.api_mode, "api_key": getattr(agent, "api_key", ""),
             "reset_epoch": getattr(agent, "_session_reset_epoch", 0),
