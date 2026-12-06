@@ -7,6 +7,8 @@ plugin as loaded on a stock tree.
 
 import pathlib
 
+import pytest
+
 from tests.plugins.test_nv_cost_cap_resume_card_acceptance import (
     NOTICE_TAIL,
     _approve,
@@ -122,3 +124,42 @@ def test_exhausted_notice_warning_says_the_stop_was_lifted(env, caplog):
              if card["card_id"] in r.getMessage() and "delivering notice" in r.getMessage()]
     assert len(final) == 1, [r.getMessage() for r in caplog.records]
     assert "WAS lifted" in final[0] and "stop is kept" not in final[0], final[0]
+
+
+
+@pytest.mark.parametrize("caller", ["launch_process_env", "legacy_secret_scope", "bound_scope"])
+def test_a_drain_sends_each_card_under_its_own_profile_s_credentials(env, caller):
+    """The drain sends through core's send engine, which resolves the outbound credentials: each profile's
+    outbox is drained bound to that profile (home, secrets and terminal policy together), never with the
+    credentials of whoever started the drain. Two profiles with different outbound credentials: a drain
+    started from the launch profile (its credential in the process environment, no scope bound), under a
+    legacy secret scope, or bound to the approver profile sends the costbot card with costbot's credential."""
+    import json
+
+    import gateway.outbound.send as smt
+    from agent.runtime_scope import bind_profile_scope
+    from agent.secret_scope import get_secret, reset_secret_scope, set_secret_scope
+    from hermes_constants import get_hermes_home
+
+    (env.home / ".env").write_text("SLACK_BOT_TOKEN=test-cred-costbot\n", encoding="utf-8")
+    (env.approver_home / ".env").write_text("SLACK_BOT_TOKEN=test-cred-approver\n", encoding="utf-8")
+    env.monkeypatch.setattr(env.mod.resume, "kick_drain", lambda: None)  # the drain below is the only one
+    seen = []
+    env.monkeypatch.setattr(smt, "send_message_tool", lambda args, **k: seen.append(
+        (get_secret("SLACK_BOT_TOKEN"), str(get_hermes_home()))) or json.dumps({"success": True}))
+    _new_stop(env, "s-two-profiles", blocked=True)
+    # The drain runs in the approver's process: its home is the process home, its credential the environment's.
+    env.monkeypatch.setenv("HERMES_HOME", str(env.approver_home))
+    env.monkeypatch.setenv("SLACK_BOT_TOKEN", "test-cred-approver")
+    if caller == "bound_scope":
+        with bind_profile_scope(env.approver_home):
+            assert env.mod.resume.drain_outbox_once() == 1
+    elif caller == "legacy_secret_scope":
+        token = set_secret_scope({"SLACK_BOT_TOKEN": "test-cred-approver"}, profile_home=str(env.approver_home))
+        try:
+            assert env.mod.resume.drain_outbox_once() == 1
+        finally:
+            reset_secret_scope(token)
+    else:
+        assert env.mod.resume.drain_outbox_once() == 1
+    assert seen == [("test-cred-costbot", str(env.home))]

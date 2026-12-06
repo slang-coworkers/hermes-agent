@@ -269,8 +269,8 @@ def drain_outbox_once() -> int:
     never re-sent (a crash mid-send leaves it ``sending``); a failed post-resume notice is re-claimed
     by later passes up to ``NOTICE_MAX_ATTEMPTS`` sends in total (erratum E1).
     """
+    from agent.runtime_scope import bind_profile_scope
     from hermes_cli.profiles import get_profile_dir, list_profile_names
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     claimed = 0
     try:
@@ -286,14 +286,13 @@ def drain_outbox_once() -> int:
         # plugin_data_dir() would create the directory; a profile that never ran the plugin has nothing queued.
         if not (home / "plugin-data" / PLUGIN_KEY / "data.db").exists():
             continue
-        # health: allow HX016 -- home-only pin so the cost-cap store and config resolve that profile's files; the caller's secret scope and terminal policy must not move
-        token = set_hermes_home_override(str(home))
+        # The drain sends through core's send engine, which resolves that profile's adapter and credentials:
+        # bind the whole profile (home, secrets, terminal policy), never only its home under the caller's secrets.
         try:
-            claimed += _drain_current_profile()
+            with bind_profile_scope(home):
+                claimed += _drain_current_profile()
         except Exception:
             logger.warning("nv-cost-cap resume drain failed for profile %s", name, exc_info=True)
-        finally:
-            reset_hermes_home_override(token)
     return claimed
 
 
