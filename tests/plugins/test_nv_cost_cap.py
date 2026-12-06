@@ -543,3 +543,27 @@ def test_reconcile_counts_a_session_row_task_once(tmp_path, monkeypatch):
     finally:
         conn.close()
     assert abs(loaded.module.policy.reconcile_session("s", state_db_path=db) - 3.75) < 1e-12
+
+
+def test_core_cost_is_accrued_as_core_priced_it(tmp_path, monkeypatch):
+    """``usage.core_cost`` (the amount core priced the main-loop response at, its served and declared
+    cache-write tier included; 0.0 for an included call) is the call's amount: the cap never re-prices the
+    tokens, which carry no tier. Anything but a finite float >= 0 there is ignored and the call is priced
+    from its tokens as before (unpriced, fail-closed, for an unknown model)."""
+    _, _, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    store = loaded.module.store
+    # Tokens of a 1h-tier cache write: re-priced without the tier they cost $0.37545, core booked $0.60045.
+    usage = {"input_tokens": 100, "output_tokens": 10, "cache_write_tokens": 100000, "request_count": 1}
+    total = loaded.module.record_api_request(
+        "s-tier", "claude-sonnet-4-5", dict(usage, core_cost=0.60045), "req-1", provider="anthropic",
+        base_url="https://api.anthropic.com")
+    assert total == 0.60045
+    total = loaded.module.record_api_request(
+        "s-incl", "vendor/open-model-x", dict(usage, core_cost=0.0), "req-1", provider="custom", base_url="")
+    assert total == 0.0 and store.unpriced_count("s-incl") == 0
+    assert loaded.module._session_stopped("s-incl", today="2026-01-01") == (False, "under")
+    for n, bad in enumerate((True, "0.1", -1.0, float("nan"), float("inf"), 5, None), start=2):
+        sid = f"s-bad-{n}"
+        loaded.module.record_api_request(
+            sid, "vendor/open-model-x", dict(usage, core_cost=bad), f"req-{n}", provider="custom", base_url="")
+        assert store.unpriced_count(sid) == 1, bad

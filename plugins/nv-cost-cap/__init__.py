@@ -264,7 +264,10 @@ def record_api_request(session_id, model, usage, api_request_id, *, provider=Non
     properties, not constructor args. ``reported_cost`` (core's own price for this
     response, from a route that reports its cost: ``agent/api_request_hooks.py``; a
     finite float > 0, core's own contract) is accrued as-is, so both accrual paths hold
-    the same number. Unknown pricing is
+    the same number. ``core_cost`` (core's price for ANY non-MoA main-loop response, its
+    served and declared cache-write tier included; 0.0 for an included call) is accrued as-is
+    too: the tokens here carry no tier, so re-pricing them can book a 1h write at the 5m rate.
+    Without either, the tokens are priced as before. Unknown pricing is
     fail-CLOSED: the call is recorded ``unpriced`` (never as free), which the
     middleware / ``pre_tool_call`` treat as a Tier-2 breach for a non-immortal
     session. Returns the running priced fast-path total.
@@ -274,8 +277,11 @@ def record_api_request(session_id, model, usage, api_request_id, *, provider=Non
     usage = usage or {}
     amount = None
     reported = usage.get("reported_cost")
+    core = usage.get("core_cost")
     if type(reported) is float and math.isfinite(reported) and reported > 0:
         amount = reported
+    elif type(core) is float and math.isfinite(core) and core >= 0:
+        amount = core
     else:
         canonical = CanonicalUsage(
             input_tokens=int(usage.get("input_tokens", 0) or 0),
