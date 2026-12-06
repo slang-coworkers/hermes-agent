@@ -567,3 +567,64 @@ def test_core_cost_is_accrued_as_core_priced_it(tmp_path, monkeypatch):
         loaded.module.record_api_request(
             sid, "vendor/open-model-x", dict(usage, core_cost=bad), f"req-{n}", provider="custom", base_url="")
         assert store.unpriced_count(sid) == 1, bad
+
+
+def _warm_cap(tmp_path, monkeypatch):
+    """nv-cost-cap as the active plugin manager, and a prompt-cache warmer armed on session ``s``, its route
+    priced at the warmer tests' official rates."""
+    from decimal import Decimal
+
+    from agent.usage_pricing import PricingEntry
+    from hermes_cli import plugins as plugins_mod
+    from tests.agent.prompt_cache_lifecycle import test_warmer as tw
+
+    _, manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    monkeypatch.setattr(plugins_mod, "_plugin_manager", manager)
+    monkeypatch.setattr(plugins_mod, "_plugin_managers_by_home", {})
+    entry = PricingEntry(**{k: Decimal(str(v)) for k, v in vars(tw._OPUS).items()}, source="official_docs_snapshot")
+    monkeypatch.setattr("agent.usage_pricing.get_pricing_entry", lambda *a, **k: entry)
+    monkeypatch.setattr(tw.pcw.PromptCacheWarmer, "_pricing", lambda self: tw._OPUS)
+    agent = tw._agent(platform="cli")
+    warmer = tw.pcw.get_prompt_cache_warmer(agent)
+    assert tw._arm(agent) is None
+    return loaded, agent, warmer, tw
+
+
+def _calls(loaded, session_id):
+    conn = loaded.module.store._conn()
+    try:
+        return conn.execute("SELECT api_request_id, amount_usd, priced FROM calls WHERE session_id = ?",
+                            (session_id,)).fetchall()
+    finally:
+        conn.close()
+
+
+def test_a_keep_alive_is_accrued_live_at_core_s_price(tmp_path, monkeypatch):
+    """A prompt-cache keep-alive (sent from the warmer's timer, no tool hook runs) is accrued at once, at the
+    price core books for it, under its own request id; an unknown price is recorded unpriced (fail-closed)."""
+    loaded, agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
+    tw._fire(warmer)
+    ((request_id, amount, is_priced),) = _calls(loaded, "s")
+    assert request_id.startswith("cache-warm-") and is_priced == 1
+    assert amount == agent.session_estimated_cost_usd > 0
+    assert loaded.module.session_spend("s") == amount
+
+    from agent.usage_pricing import CostResult
+
+    # The next reply cannot be priced (the economics still decide to warm on the known rates).
+    monkeypatch.setattr(tw.pcw.PromptCacheWarmer, "_cache_costs_known", lambda self, *a: True)
+    monkeypatch.setattr("agent.usage_pricing.estimate_usage_cost",
+                        lambda *a, **k: CostResult(amount_usd=None, status="unknown", source="none", label="?"))
+    tw._fire(warmer)
+    assert loaded.module.store.unpriced_count("s") == 1
+    assert loaded.module._session_stopped("s", today="2026-01-01") == (True, "unpriced")
+
+
+def test_a_stopped_session_sends_no_keep_alive(tmp_path, monkeypatch):
+    """The cap's llm_execution gate holds a keep-alive of a session it stopped: nothing reaches the provider,
+    nothing is accrued, and warming ends."""
+    loaded, agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
+    loaded.module.store.set_state("s", blocked=1)
+    tw._fire(warmer)
+    assert agent._anthropic_client.calls == [] and _calls(loaded, "s") == []
+    assert warmer.status["state"] == "inactive"

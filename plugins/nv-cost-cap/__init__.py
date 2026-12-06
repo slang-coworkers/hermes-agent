@@ -474,6 +474,28 @@ def _post_api_request(session_id=None, model=None, usage=None, api_request_id=No
         return None
 
 
+def _post_auxiliary_call(session_id=None, aux_task=None, api_request_id=None, usage=None, **kwargs):
+    """Accrue a prompt-cache keep-alive (``aux_task="cache_warm"``) at once, at core's price for it.
+
+    The warmer sends from a timer thread, during a long tool or between turns, so no tool hook runs
+    after it and the reconcile would see it only once core's queued row lands. Core names the session
+    it bills and prices the reply once (``usage.core_cost``, the amount it books); a reply it cannot
+    price is recorded unpriced, fail-closed. A held keep-alive (the ``llm_execution`` gate) never
+    reaches here. Other auxiliary tasks keep the reconcile path.
+    """
+    try:
+        if aux_task != "cache_warm" or not session_id or not api_request_id or not isinstance(usage, dict):
+            return None
+        core = usage.get("core_cost")
+        priced = type(core) is float and math.isfinite(core) and core >= 0
+        total = store.record_call(session_id, api_request_id, core if priced else 0.0, priced)
+        store.bump_effective(session_id, total)
+        return total
+    except Exception:
+        logger.warning("nv-cost-cap post_auxiliary_call failed", exc_info=True)
+        return None
+
+
 def _post_tool_call(session_id=None, **kwargs):
     try:
         if session_id:
@@ -1138,6 +1160,7 @@ def register(ctx) -> None:
     from .cli import setup_cost_cap
 
     ctx.register_hook("post_api_request", _post_api_request)
+    ctx.register_hook("post_auxiliary_call", _post_auxiliary_call)
     ctx.register_hook("post_tool_call", _post_tool_call)
     ctx.register_hook("on_session_end", _on_session_end)
     ctx.register_hook("pre_tool_call", _pre_tool_call)
