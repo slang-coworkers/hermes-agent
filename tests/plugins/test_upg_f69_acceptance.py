@@ -570,3 +570,5 @@ def _assert_durable_notifier(api, owner, path, caplog, home, *, saved):
     assert all("did not confirm persistence" in r.getMessage() for r in alerts), [r.getMessage() for r in alerts]
     assert cursors == [before] and [(e.payload or {}).get("idempotency_key") for e in pending] == [f"o/r#f69-6:{path}"]
     assert [s["retry_policy"] for s in subs] == ["durable"]
+
+# CI base proof (draft PR, never merge): no behaviour change.
