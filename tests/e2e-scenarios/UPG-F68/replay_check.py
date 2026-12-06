@@ -523,7 +523,7 @@ def check_core(repo, revs, core_paths, allowed, out):
             if wpd1 and WP_D1_SCOPES.get(path) != scope:
                 fails.append(f"WP-D1 outside its scope: {path}#{scope}")
             if residual != allowed.get((path, scope), {}):
-                first = sorted(residual.items())[0] if residual else ("(missing ruled residual)", 0)
+                first = min(residual.items()) if residual else ("(missing ruled residual)", 0)
                 fails.append(f"CORE-REPLAY: {path}#{scope}: {len(residual)} line(s) differ from tag + H5 delta, "
                              f"first {first[1]:+d} {first[0][:100]!r}")
             rows[f"{path}#{scope}"] = ("M", "core", "replay", "H5", auth or "none")
@@ -876,7 +876,7 @@ def check_f62h_carry(repo, tag, head, after_c1, sources):
     for sha, src, item in after_c1:
         touched = set(name_status(repo, f"{sha}^", sha)) & paths
         if touched and src not in sources and not (item == "A1" and touched <= set(CORE_A1)):
-            fails.append(f"F62H: {sha[:10]} changes {sorted(touched)[0]} and is not a pick of #86")
+            fails.append(f"F62H: {sha[:10]} changes {min(touched)} and is not a pick of #86")
     return fails
 
 

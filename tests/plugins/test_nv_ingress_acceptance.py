@@ -1038,7 +1038,7 @@ def _qualifying_action(route: dict, event: str) -> str:
     """An action the route's own `action in [...]` filter admits, so the request reaches its script."""
     for spec in route.get("filters") or []:
         if isinstance(spec, dict) and spec.get("field") == "action" and spec.get("in"):
-            return sorted(spec["in"])[0]
+            return min(spec["in"])
     return _DEFAULT_ACTION.get(event, "opened")
 
 
@@ -1241,7 +1241,7 @@ def test_ac_ing_f66_13(ingress, tmp_path, monkeypatch, capsys):
 
 def test_ac_ing_f66_14(ingress, tmp_path, monkeypatch):
     """No model-driven tool in the gateway sandbox can reach the loopback route: the rendered fleet keeps sandbox enforcement on with the ssh backend for every profile, no profile config or env template enables any of the three private-URL switches, and the release URL guard refuses the ingress loopback URL under the rendered config; the running gateway process's own env override is checked live by AC-20 step 1 (trust point 3, derived)."""
-    from utils import url_safety as url_safety
+    from utils import url_safety
 
     out = tmp_path / "out"
     _render(tmp_path, out)

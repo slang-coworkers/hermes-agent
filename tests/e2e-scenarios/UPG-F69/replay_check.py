@@ -711,7 +711,7 @@ class Checker:
 
 def describe(res: Counter) -> str:
     plus, minus = sum(v for v in res.values() if v > 0), -sum(v for v in res.values() if v < 0)
-    first = sorted(res)[0]
+    first = min(res)
     return f"residual +{plus}/-{minus} (sha256 {residual_sha(res)}), e.g. {'+' if res[first] > 0 else '-'}{first[:100]!r}"
 
 

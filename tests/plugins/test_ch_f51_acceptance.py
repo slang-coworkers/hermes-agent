@@ -14,7 +14,7 @@ import pytest
 import hermes_yaml as yaml
 
 from hermes_cli.plugins import PluginManager
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse closer)
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 PLUGIN_KEY = "nv-fleet-gates"
 _REPO = Path(__file__).resolve().parents[2]
