@@ -52,6 +52,11 @@ class ApiRequestHooksMixin:
         stash = getattr(self, "_route_reported_cost", None)
         if isinstance(stash, tuple) and len(stash) == 2 and stash[0] is response and isinstance(stash[1], float):
             summary["reported_cost"] = stash[1]
+        # The amount core priced this main-loop response at (agent/turn_usage.py), whatever its source:
+        # ``core_cost``. Absent for a MoA response, an unknown price, or another response object.
+        core = getattr(self, "_core_call_cost", None)
+        if isinstance(core, tuple) and len(core) == 2 and core[0] is response and isinstance(core[1], float):
+            summary["core_cost"] = core[1]
         return summary
 
     @staticmethod

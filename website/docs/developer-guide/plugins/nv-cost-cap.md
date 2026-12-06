@@ -53,6 +53,12 @@ hold one number. A call Hermes cannot otherwise price stays unknown when it has 
 quote, so the fail-closed rule above still applies to it. This is a core change; see
 [Core change (COST-F31)](#core-change-cost-f31).
 
+For every other main-loop response (not mixture-of-agents) core prices, the summary carries
+`core_cost`: the amount core priced it at, its served and declared cache-write tier
+included (a 1h write costs more than a 5m one, and the token summary does not say which it
+was), 0.0 for a call a subscription includes. The fast path accrues it as-is, so it books
+what core books; without `reported_cost` or `core_cost` it prices the tokens as before.
+
 **Auxiliary calls** (titles, compression, vision) are recorded without a cost status, so
 the cap never sees an unknown price there: an auxiliary call on a model Hermes cannot
 price counts as $0.
@@ -365,7 +371,8 @@ serves. The proxy already reports its own bill for each request in `usage.cost`.
   to the priced URL's own origin and never follow a redirect (anything unknown does not
   vouch); one float is the delta core persists and the amount the hook passes on.
 - `agent/api_request_hooks.py`: the `post_api_request` usage summary carries
-  `reported_cost` for the same response object only.
+  `reported_cost`, and `core_cost` (core's price for any non-MoA main-loop response it could
+  price), for the same response object only.
 
 **Why not a plugin.** The usage summary a plugin receives drops the raw usage, so a plugin
 cannot read `usage.cost`. Core's provider-profile hook (`get_usage_cost(model, usage)`) runs

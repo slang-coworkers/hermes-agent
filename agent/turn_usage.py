@@ -170,6 +170,7 @@ def record_response_usage(
     rearmed = False
     compressor = agent.context_compressor
     agent._route_reported_cost = None
+    agent._core_call_cost = None
     # Count every completed provider attempt, including providers that omit usage.
     # Token/cost accounting below stays gated on real usage, but the request itself
     # must remain observable.
@@ -340,6 +341,12 @@ def record_response_usage(
     _call_cost = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
     agent._route_reported_cost = (response, _call_cost) if (
         cost_result.pricing_version == REPORTED_COST_VERSION and _call_cost is not None) else None
+    # The amount core priced THIS main-loop response at (its served and declared cache-write tier included;
+    # 0.0 for an included call), passed to plugins as the post_api_request ``usage.core_cost`` so a plugin
+    # accrues what core books instead of re-pricing tokens without the tier. Never for a MoA response (its
+    # delta adds advisor spend priced elsewhere) nor an unknown price.
+    agent._core_call_cost = (response, _call_cost) if (
+        not _moa_response and _call_cost is not None and cost_result.status != "unknown") else None
     # Cost delta = aggregator + MoA advisor cost (already priced per-advisor at each
     # advisor's own model rate), so state.db's estimated_cost_usd matches the folded
     # token counts.

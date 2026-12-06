@@ -1268,6 +1268,61 @@ class TestRouteReportedUsageCost:
             db.close()
             agent.close()
 
+    @pytest.mark.parametrize("moa", [False, True])
+    def test_the_cap_books_core_s_tiered_price_for_a_main_loop_call(self, tmp_path, monkeypatch, moa):
+        """A main-loop response whose cache writes core prices at their declared 1h tier: the delta core persists,
+        the ``core_cost`` the real post_api_request dispatch hands to plugins and nv-cost-cap's accrual are one
+        number, and it is the tiered price, not the 5m price the tier-less token summary would re-price to. A MoA
+        response carries no ``core_cost`` (its delta adds advisor spend priced elsewhere), nor does another
+        response object."""
+        from agent import turn_usage
+        from agent.turn_response_intake import _fire_post_api_request_hook
+        from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
+        from persistence_assembly import open_persistence, profile_scope
+
+        agent = self._agent(tmp_path, monkeypatch, [])
+        cap, dispatched = self._load_cap(tmp_path, monkeypatch)
+        agent.provider, agent.model, agent.base_url = "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com"
+        real_client = agent.client
+        if moa:
+            agent.client = SimpleNamespace(last_aggregator_slot={"model": "claude-sonnet-4-5"})
+        # The request declared the 1h tier (agent.prompt_cache_clock.declared_write_tier on its cache event).
+        monkeypatch.setattr(turn_usage, "_with_declared_write_tier", lambda u, e: turn_usage.with_write_tier(u, "1h"))
+        db = open_persistence(profile_scope(home=tmp_path))
+        try:
+            agent._session_db = agent.persistence = db
+            agent.session_id, agent._session_db_created = "tiered", False
+            response = SimpleNamespace(id=None, model="claude-sonnet-4-5", usage=SimpleNamespace(
+                input_tokens=100, output_tokens=10, cache_creation_input_tokens=100000, cache_read_input_tokens=0))
+            self._record(agent, response)
+            _fire_post_api_request_hook(
+                agent, response, SimpleNamespace(content="ok", tool_calls=None), "stop", api_messages=[],
+                api_call_count=1, api_duration=0.2, api_start_time=0.0, api_request_id="req-tier",
+                effective_task_id="task", turn_id="turn",
+            )
+            assert db.usage.flush_usage()
+            summary = dispatched[-1]
+            untiered = float(estimate_usage_cost(
+                "claude-sonnet-4-5", CanonicalUsage(input_tokens=100, output_tokens=10, cache_write_tokens=100000),
+                provider="anthropic", base_url="https://api.anthropic.com").amount_usd)
+            persisted = db.sessions.get("tiered").estimated_cost_usd
+            assert persisted == pytest.approx(0.60045) and untiered == pytest.approx(0.37545)
+            other = SimpleNamespace(id=None, model="claude-sonnet-4-5", usage=response.usage)
+            assert "core_cost" not in agent._usage_summary_for_api_request_hook(other)
+            conn = cap.module.store._conn()
+            try:
+                accrued = conn.execute("SELECT amount_usd FROM calls WHERE api_request_id = 'req-tier'").fetchone()[0]
+            finally:
+                conn.close()
+            if moa:
+                assert "core_cost" not in summary
+            else:
+                assert summary["core_cost"] == persisted == accrued
+        finally:
+            agent.client = real_client
+            db.close()
+            agent.close()
+
     @staticmethod
     def _sse_body(cost):
         """A LiteLLM-style stream: content, finish, then the usage-only final chunk carrying ``usage.cost``."""
