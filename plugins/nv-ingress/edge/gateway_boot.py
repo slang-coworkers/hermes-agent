@@ -227,8 +227,10 @@ def tick(gw: dict[str, Any], now: float) -> str:
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text(str(now), encoding="utf-8")
     try:
+        # The started gateway must outlive this stdlib-only host supervisor, which never stops it (E15).
         subprocess.Popen(list(gw["start"]), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+                         stderr=subprocess.DEVNULL,
+                         start_new_session=True)  # detached-spawn: ok — the gateway outlives its supervisor
     except OSError:
         logger.error("gateway-boot: the start command could not be launched", exc_info=True)
         return "start-failed"

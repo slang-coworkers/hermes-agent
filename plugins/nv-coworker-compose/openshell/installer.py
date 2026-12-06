@@ -715,7 +715,7 @@ def install_trust(spec_path: Any) -> dict[str, Any]:
             f"install-trust requires {_trust.SPEC_KEY} (the live OpenShell bundle) in the spec")
     home = _require_home()
     cfg_path = home / "config.yaml"
-    existing = (yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}) if cfg_path.exists() else {}
+    existing = (yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}) if cfg_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
     _preflight_trust_inputs(spec, existing)
     diff = {k: v for k, v in _trust_keys(existing, spec).items() if _get_dotted(existing, k) != (True, v)}
     if diff:
@@ -1279,7 +1279,7 @@ def _unparked_non_fleet(home: Path, roles: list[str]) -> list[str]:
             continue
         cfg = entry / "config.yaml"
         try:
-            gw = ((yaml.safe_load(cfg.read_text(encoding="utf-8-sig")) or {}).get("gateway") or {}) if cfg.is_file() else {}
+            gw = ((yaml.safe_load(cfg.read_text(encoding="utf-8-sig")) or {}).get("gateway") or {}) if cfg.is_file() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         except Exception:
             logger.debug("_unparked_non_fleet failed", exc_info=True)
             gw = {}
@@ -1314,8 +1314,8 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
 
     default_config: dict[str, Any] = {}
     cfg = home / "config.yaml"
-    if cfg.exists():
-        default_config = yaml.safe_load(cfg.read_text(encoding="utf-8-sig")) or {}
+    if cfg.exists():  # config-reader: ok — standalone installer edits the sandbox home's files by path
+        default_config = yaml.safe_load(cfg.read_text(encoding="utf-8-sig")) or {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
     cfg_enabled = set(((default_config.get("plugins") or {}).get("enabled")) or [])
 
     home_meta = _install_metadata(home)
@@ -1334,7 +1334,7 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
         present_profiles.append(role)
         legacy_snapshots += _legacy_snapshots(pdir / "plugins")
         pconf = pdir / "config.yaml"
-        pcfg = yaml.safe_load(pconf.read_text(encoding="utf-8-sig")) or {} if pconf.exists() else {}
+        pcfg = yaml.safe_load(pconf.read_text(encoding="utf-8-sig")) or {} if pconf.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         penabled = set(((pcfg.get("plugins") or {}).get("enabled")) or [])
         pmeta = _install_metadata(pdir)
         scope: dict[str, Any] = {}
@@ -1345,8 +1345,8 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
 
     managed_config: dict[str, Any] = {}
     mcfg = Path(managed_dir, "config.yaml") if managed_dir else None
-    if mcfg and mcfg.exists():
-        managed_config = yaml.safe_load(mcfg.read_text(encoding="utf-8-sig")) or {}
+    if mcfg and mcfg.exists():  # config-reader: ok — standalone installer edits the sandbox home's files by path
+        managed_config = yaml.safe_load(mcfg.read_text(encoding="utf-8-sig")) or {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
     fleet_settings = (
         (((managed_config.get("plugins") or {}).get("entries") or {}).get(_FLEET_GATES) or {}).get("settings") or {}
     )
@@ -1368,7 +1368,7 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
                          and fleet_settings.get("expected_ssh_host") == want_hosts
                          and approvals_present
                          and scan_guarded)
-    backup_present = (home / ("config.yaml" + _BACKUP_SUFFIX)).exists()
+    backup_present = (home / ("config.yaml" + _BACKUP_SUFFIX)).exists()  # config-reader: ok — standalone installer edits the sandbox home's files by path
 
     return {
         "default_config": default_config,
@@ -1818,8 +1818,9 @@ def _restart_gateway_detached(cmd: list[str], home: Path) -> None:
             subprocess.run(["setsid", "-f", *cmd], check=True, stdin=subprocess.DEVNULL,
                            stdout=log, stderr=subprocess.STDOUT, env=env, timeout=_CAPTURE_TIMEOUT_S)
         else:
+            # Without a service manager this child becomes the new gateway and must outlive the installer.
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                             env=env, start_new_session=True)
+                             env=env, start_new_session=True)  # detached-spawn: ok — it is the gateway
     # The first poll waits one interval so a status answer is less likely to come from the
     # gateway being replaced; an answer is reported, not treated as proof of the new one.
     answered = False
@@ -2035,8 +2036,8 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         import shutil
         home_cfg = home / "config.yaml"
         home_bak = home_cfg.with_suffix(home_cfg.suffix + _BACKUP_SUFFIX)
-        if home_cfg.exists() and not home_bak.exists():
-            shutil.copy2(home_cfg, home_bak)
+        if home_cfg.exists() and not home_bak.exists():  # config-reader: ok — standalone installer edits the sandbox home's files by path
+            shutil.copy2(home_cfg, home_bak)  # config-reader: ok — standalone installer edits the sandbox home's files by path
         if managed_dir:
             # Record the managed config's ORIGINAL state before scan_guard_write creates/mutates
             # it: a .bak of its content, or an .absent marker when it did not exist — so rollback
@@ -2046,8 +2047,8 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
             mbak = mcfg.with_suffix(mcfg.suffix + _BACKUP_SUFFIX)
             mabsent = mcfg.with_suffix(mcfg.suffix + _ABSENT_SUFFIX)
             if not mbak.exists() and not mabsent.exists():
-                if mcfg.exists():
-                    shutil.copy2(mcfg, mbak)
+                if mcfg.exists():  # config-reader: ok — standalone installer edits the sandbox home's files by path
+                    shutil.copy2(mcfg, mbak)  # config-reader: ok — standalone installer edits the sandbox home's files by path
                 else:
                     # Record absence even when the managed dir does not exist yet — scan_guard_write
                     # creates it next, so without the marker Phase B would snapshot that new file.
@@ -2071,7 +2072,7 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
             shutil.copy2(side, sbak)
     elif tag == "default_edit":
         cfg_path = home / "config.yaml"
-        current = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {} if cfg_path.exists() else {}
+        current = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {} if cfg_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         _, diff, _ = default_config_diff(current, ctx["spec_path"], backup_present=True)
         _atomic_write_yaml(cfg_path, apply_config_diff(current, diff))
     elif tag == "scan_guard_write":
@@ -2081,7 +2082,7 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
                 "absent); refusing to write the §D6 scan guard to the cwd"
             )
         managed_path = Path(managed_dir, "config.yaml")
-        existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}
+        existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         managed_path.parent.mkdir(parents=True, exist_ok=True)
         # Deep-merge just the guard so any pre-seeded operator managed keys survive; the durable
         # step-4 managed_write later folds in the full rendered fragment (which also carries it).
@@ -2097,7 +2098,7 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         rhits = sorted(Path(ctx["out"]).rglob("managed/config.yaml"))
         if rhits:
             rendered = yaml.safe_load(rhits[0].read_text(encoding="utf-8-sig")) or {}
-        existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}
+        existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         managed_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_yaml(managed_path, managed_config_diff(existing, rendered))
     elif tag == "park":
@@ -2112,7 +2113,7 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
             record.write_text("".join(f"{name}\n" for name in [*listed, *new]), encoding="utf-8")
     elif tag == "route_scripts":
         cfg_path = home / "config.yaml"
-        current = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {} if cfg_path.exists() else {}
+        current = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {} if cfg_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         _place_route_scripts(_route_script_copies(home, Path(ctx["out"]), ctx["spec"], current))
     elif tag == "rooms":
         creator = ctx.get("room_creator")

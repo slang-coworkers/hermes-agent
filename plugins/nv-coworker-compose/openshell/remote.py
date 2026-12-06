@@ -636,7 +636,7 @@ def check_render(out_dir: Any, spec: dict[str, Any], cfg: dict[str, Any]) -> Non
     for profile in roles + [default_profile]:
         pdir = out / profile
         cfg_path = pdir / "config.yaml"
-        if not cfg_path.is_file():
+        if not cfg_path.is_file():  # config-reader: ok — a compose render's output file under out_dir, not a live home
             problems.append(f"{profile}: rendered config {cfg_path} is missing")
             continue
         files = [cfg_path] + (sorted(pdir.glob("policy-*.yaml")))
@@ -645,7 +645,7 @@ def check_render(out_dir: Any, spec: dict[str, Any], cfg: dict[str, Any]) -> Non
             for bad in _FORBIDDEN_RENDER_STRINGS:
                 if bad in text:
                     problems.append(f"{profile}: {path.name} contains {_forbidden_label(bad)}")
-        rendered = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}
+        rendered = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}  # config-reader: ok — a compose render's output file under out_dir, not a live home
         if profile != default_profile:
             if not (pdir / f"policy-{profile}.yaml").is_file():
                 problems.append(f"{profile}: rendered policy policy-{profile}.yaml is missing")

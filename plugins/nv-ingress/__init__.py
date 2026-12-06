@@ -65,7 +65,7 @@ def _config_sources() -> list[dict[str, Any]]:
     sources = []
     for path in paths:
         try:
-            mtime_ns = path.stat().st_mtime_ns
+            mtime_ns = path.stat().st_mtime_ns  # config-reader: ok — mtime fingerprint only; the route script re-stats these same files
         except FileNotFoundError:
             mtime_ns = None
         sources.append({"path": str(path), "mtime_ns": mtime_ns})
