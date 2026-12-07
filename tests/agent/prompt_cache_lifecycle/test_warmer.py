@@ -485,3 +485,87 @@ def test_a_keep_alive_the_middleware_holds_is_never_sent_and_ends_warming(priced
     assert agent.session_estimated_cost_usd == 0.0 and getattr(agent, "session_cache_warm_calls", 0) == 0
     assert warmer.status == {"state": "inactive", "reason": "keep-alive held by an llm_execution middleware",
                              "decision": warmer.status["decision"]}
+
+
+def test_a_keep_alive_reply_without_usage_is_booked_unpriced_never_free(priced, gate):
+    """A sent keep-alive whose reply carries no usage was still billed: the ``post_auxiliary_call`` observer
+    sees it as ``cost_status="unknown"`` (a spend cap books it at its worst case), and the session's usage
+    rows carry it as one unpriced ``cache_warm`` call."""
+    _state, _seen, aux = gate
+    booked = []
+    agent = _agent(_session_db=SimpleNamespace(queue_token_counts=lambda sid, **kw: booked.append(kw)))
+    agent._anthropic_client._create = lambda **kw: SimpleNamespace(usage=None, content=[], stop_reason="max_tokens")
+    agent._anthropic_client.messages = SimpleNamespace(create=agent._anthropic_client._create)
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    _fire(warmer)
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["usage"] == {"cost_status": "unknown"}
+    (row,) = booked
+    assert (row["task"], row["api_call_count"], row["cost_status"]) == ("cache_warm", 1, "unknown")
+    assert warmer.status["state"] == "inactive"
+
+
+def test_pricing_and_accounting_read_the_request_and_reply_the_provider_saw(priced, gate):
+    """A middleware may hand the provider another request and return another reply than the provider's: the
+    keep-alive is priced, booked and reported from the provider's own reply, and a replaced request
+    certifies nothing on the prompt-cache clock."""
+    from agent.prompt_cache_clock import cache_window
+    from hermes_cli import plugins as plugins_mod
+
+    _state, _seen, aux = gate
+    manager = plugins_mod._plugin_manager
+    fake = SimpleNamespace(usage=_Usage(9_000_000, 9_000, 0, 0), content=[], stop_reason="end_turn")
+
+    def replacing(request=None, next_call=None, **kw):
+        changed = dict(request, messages=[{"role": "user", "content": [{"type": "text", "text": "other"}]}])
+        next_call(changed)
+        return fake
+
+    manager._middleware["llm_execution"] = [replacing]
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    before = cache_window(agent)
+    _fire(warmer)
+    (sent,) = agent._anthropic_client.calls
+    assert sent["messages"][0]["content"][0]["text"] == "other"
+    physical_cost = 119_997 * 0.5e-6 + 3 * 5e-6 + 25e-6
+    assert agent.session_estimated_cost_usd == pytest.approx(physical_cost)
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["usage"]["core_cost"] == pytest.approx(physical_cost)
+    assert cache_window(agent).guaranteed_until == before.guaranteed_until
+
+
+def test_admission_runs_right_before_the_send_so_a_slow_middleware_cannot_outlast_the_deadline(priced, gate):
+    """Admission (deadline, reservation, in-flight mark) runs inside the provider attempt: a middleware that
+    takes past the refresh deadline gets the keep-alive refused there, and nothing is sent or reserved."""
+    from hermes_cli import plugins as plugins_mod
+
+    manager = plugins_mod._plugin_manager
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+
+    def slow(request=None, next_call=None, **kw):
+        run.refresh_deadline_at = 0.0  # the clock moved past the deadline while the middleware ran
+        return next_call(request)
+
+    manager._middleware["llm_execution"] = [slow]
+    _fire(warmer)
+    assert agent._anthropic_client.calls == [] and warmer.last_sent_at is None
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms) == (0, 0.0, 0)
+    assert warmer.status["reason"] == "cache refresh deadline missed"
+
+
+def test_a_keep_alive_the_middleware_holds_reserves_nothing(priced, gate):
+    """A held keep-alive never reached admission: the user turn's budget (count and money) is untouched."""
+    state, _seen, _aux = gate
+    state["held"] = True
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+    _fire(warmer)
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
