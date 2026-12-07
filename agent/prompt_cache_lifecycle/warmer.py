@@ -96,7 +96,7 @@ def learned_window(agent: Any, window: tuple[float, float], marked: bool
     return (deadline - (tier_s - life), life), rule
 
 
-def _billed_model(run: "_Run") -> str:
+def _billed_model(run: _Run) -> str:
     """The model a keep-alive is billed as: the one the request actually sent named (a middleware may
     rewrite it), else the session's route model."""
     sent = run.sent_kwargs.get("model") if isinstance(run.sent_kwargs, dict) else None
