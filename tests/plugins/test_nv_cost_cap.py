@@ -637,7 +637,7 @@ def test_a_restored_session_s_reconciled_spend_never_hides_a_live_keep_alive(tmp
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session, seed_usage
 
-    loaded, agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
+    loaded, _agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
     hermes_home = tmp_path / "hermes-home"
     route = {"model": "m", "billing_provider": "p", "api_call_count": 1, "input_tokens": 10}
     with open_persistence(profile_scope(home=hermes_home)) as s:
