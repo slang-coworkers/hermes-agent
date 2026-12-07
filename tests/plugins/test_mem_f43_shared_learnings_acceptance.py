@@ -612,7 +612,7 @@ def test_mem_f43_wiki_skill_seed_ignores_a_support_dir_copy(tmp_path, monkeypatc
 
 
 def test_mem_f43_wiki_skill_seed_verifies_the_installed_copy_by_content_hash(tmp_path, monkeypatch):
-    """A staged copy that does not match the official copy byte for byte is refused after the publish."""
+    """A staged copy that does not match the official copy byte for byte is refused before the publish."""
     loaded = _load_compose(tmp_path, monkeypatch)
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -632,8 +632,13 @@ def test_mem_f43_wiki_skill_seed_verifies_the_installed_copy_by_content_hash(tmp
     try:
         with pytest.raises(RuntimeError, match="content hash"):
             loaded.module._ensure_wiki_skill()
+        # Refused before the publish: nothing lands at the install path, so a clean retry installs it.
+        assert not (home / "skills" / "research" / "llm-wiki").exists()
+        monkeypatch.setattr(shutil, "copytree", real_copytree)
+        assert loaded.module._ensure_wiki_skill() is True
     finally:
         reset_hermes_home_override(token)
+    assert "tampered" not in (home / "skills" / "research" / "llm-wiki" / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_mem_f43_no_replace_rename_refuses_any_existing_destination(tmp_path, monkeypatch):
@@ -649,3 +654,19 @@ def test_mem_f43_no_replace_rename_refuses_any_existing_destination(tmp_path, mo
     assert (src / "f").is_file() and list(dst.iterdir()) == []
     loaded.module._rename_noreplace(src, tmp_path / "fresh")
     assert (tmp_path / "fresh" / "f").is_file() and not src.exists()
+
+
+def test_mem_f43_wiki_skill_seed_ignores_a_directory_named_like_a_flat_skill(tmp_path, monkeypatch):
+    """A directory at ``skills/llm-wiki.md`` is no installed copy (only a regular, readable skill file is):
+    the official copy is installed."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    (home / "skills" / "llm-wiki.md").mkdir(parents=True)
+    token = set_hermes_home_override(str(home))
+    try:
+        assert loaded.module._ensure_wiki_skill() is True
+    finally:
+        reset_hermes_home_override(token)
+    assert (home / "skills" / "research" / "llm-wiki" / "SKILL.md").is_file()

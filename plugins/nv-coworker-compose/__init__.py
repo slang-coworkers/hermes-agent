@@ -741,6 +741,23 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
         raise OSError(err, os.strerror(err), str(dst))
 
 
+_SEED_DIGEST_SKIP = frozenset(("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"))
+
+
+def _tree_digest(root: Path) -> str:
+    """sha256 over every file under ``root`` (its relative path and bytes, in sorted order), skipping the
+    caches the seed copy ignores. A read error propagates: an unreadable tree is never taken as verified."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if any(part in _SEED_DIGEST_SKIP for part in rel.parts) or path.is_dir():
+            continue
+        digest.update(rel.as_posix().encode("utf-8", "surrogatepass") + b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
     """The active ``llm-wiki`` skill dir in ``skills_dir``, resolved by core's published ``locate_skill`` (its
     scanner exclusions: dot, dependency and support dirs, so ``x/references/llm-wiki`` is no skill).
@@ -752,6 +769,15 @@ def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
         return None
     error, skill_dir, skill_md = locate_skill(_WIKI_SKILL, None, roots)
     if skill_md is not None:
+        # Only a regular, readable skill file is an installed copy (a directory named ``llm-wiki.md`` is not).
+        try:
+            with open(skill_md, "rb") as fh:
+                fh.read(1)
+            readable = stat.S_ISREG(os.stat(skill_md).st_mode)
+        except OSError:
+            readable = False
+        if not readable:
+            return None
         return skill_dir if skill_dir is not None else skill_md.parent
     try:
         refused = bool(json.loads(error or "{}").get("matches"))  # a collision lists its candidates
@@ -773,10 +799,9 @@ def _ensure_wiki_skill() -> bool:
     and publishes it with an atomic rename that never replaces anything at the install path.
     An active copy, found before or by the publish, is success and stays as is, so an
     operator-edited copy is never moved or replaced. An install path occupied by anything
-    that is not an active ``llm-wiki`` (an empty dir included) raises. The installed copy is
-    verified against the official copy by content hash. Cores that still bundle it need
+    that is not an active ``llm-wiki`` (an empty dir included) raises. The staged copy is
+    verified against the official copy by content hash before it is published. Cores that still bundle it need
     nothing here."""
-    from tools.skills_sync import dir_hash
     from tools.skills_tool import skill_search_dirs
     skills_dir = Path(skill_search_dirs()[1])
     with _skill_publication_lock(skills_dir, _WIKI_SKILL):
@@ -792,7 +817,9 @@ def _ensure_wiki_skill() -> bool:
         try:
             staged = staging / _WIKI_SKILL
             shutil.copytree(src, staged, ignore=_SEED_COPY_IGNORE)
-            expected = dir_hash(src)
+            # Verified before it is published: a copy that does not match the official one never lands.
+            if _tree_digest(staged) != _tree_digest(src):
+                raise RuntimeError("staged llm-wiki does not match the official copy's content hash")
             try:
                 _rename_noreplace(staged, dest)
             except FileExistsError:
@@ -804,8 +831,6 @@ def _ensure_wiki_skill() -> bool:
                 raise RuntimeError(
                     f"llm-wiki install path {dest} is occupied by something that is not an active llm-wiki skill"
                 ) from None
-            if dir_hash(dest) != expected:
-                raise RuntimeError(f"installed llm-wiki at {dest} does not match the official copy's content hash")
             return True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
