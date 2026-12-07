@@ -628,3 +628,28 @@ def test_a_stopped_session_sends_no_keep_alive(tmp_path, monkeypatch):
     tw._fire(warmer)
     assert agent._anthropic_client.calls == [] and _calls(loaded, "s") == []
     assert warmer.status["state"] == "inactive"
+
+
+def test_a_restored_session_s_reconciled_spend_never_hides_a_live_keep_alive(tmp_path, monkeypatch):
+    """A restored session whose reconciled spend ($10 in state.db) exceeds its fast-path ledger: a keep-alive
+    charged before core's row lands is added on top of that spend, not hidden under it, and the row landing
+    later counts it once."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
+
+    loaded, agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
+    hermes_home = tmp_path / "hermes-home"
+    route = {"model": "m", "billing_provider": "p", "api_call_count": 1, "input_tokens": 10}
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_session(s, "s", "cli")
+        seed_usage(s, "s", estimated_cost_usd=10.0, **route)
+    tw._fire(warmer)
+    ((_rid, amount, _priced),) = _calls(loaded, "s")
+    assert amount > 0
+    # The gate before core's cache_warm row is flushed: reconciled $10 plus the live charge.
+    loaded.module._session_stopped("s", today="2026-01-01")
+    assert abs(loaded.module.session_spend("s") - (10.0 + amount)) < 1e-9
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_usage(s, "s", estimated_cost_usd=amount, task="cache_warm", **route)
+    loaded.module._session_stopped("s", today="2026-01-01")
+    assert abs(loaded.module.session_spend("s") - (10.0 + amount)) < 1e-9

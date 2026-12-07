@@ -480,17 +480,20 @@ def _post_auxiliary_call(session_id=None, aux_task=None, api_request_id=None, us
     The warmer sends from a timer thread, during a long tool or between turns, so no tool hook runs
     after it and the reconcile would see it only once core's queued row lands. Core names the session
     it bills and prices the reply once (``usage.core_cost``, the amount it books); a reply it cannot
-    price is recorded unpriced, fail-closed. A held keep-alive (the ``llm_execution`` gate) never
+    price is recorded unpriced, fail-closed. A priced one is added on top of the reconciled spend, in the
+    transaction that records its request id, so a restored session's larger reconciled total never hides
+    it until core's row lands. A held keep-alive (the ``llm_execution`` gate) never
     reaches here. Other auxiliary tasks keep the reconcile path.
     """
     try:
         if aux_task != "cache_warm" or not session_id or not api_request_id or not isinstance(usage, dict):
             return None
         core = usage.get("core_cost")
-        priced = type(core) is float and math.isfinite(core) and core >= 0
-        total = store.record_call(session_id, api_request_id, core if priced else 0.0, priced)
-        store.bump_effective(session_id, total)
-        return total
+        if not (type(core) is float and math.isfinite(core) and core >= 0):
+            store.record_call(session_id, api_request_id, 0.0, False)  # fail-closed: unpriced, never free
+            return store.get_state(session_id)["effective_usd"]
+        # Reconciled spend cannot hold this call yet (core queues its row after the reply): add it on top.
+        return store.record_live_charge(session_id, api_request_id, core, _refresh_effective(session_id))
     except Exception:
         logger.warning("nv-cost-cap post_auxiliary_call failed", exc_info=True)
         return None

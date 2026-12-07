@@ -236,6 +236,36 @@ def record_call(session_id: str, api_request_id: str, amount_usd: float, priced:
         conn.close()
 
 
+def record_live_charge(session_id: str, api_request_id: str, amount_usd: float, floor_usd: float) -> float:
+    """Book one live charge the reconcile cannot see yet (a prompt-cache keep-alive, whose usage row core
+    queues only after the call) and return the effective spend.
+
+    One transaction: the call row under its request id, and, only when that id is new, the effective spend
+    raised to ``max(previous, floor) + amount``. ``floor`` is the reconcile read just before (it cannot hold
+    this call yet), so a session whose reconciled total exceeds its fast-path ledger (a restored session)
+    still shows the new charge on top of it, never hidden under ``max``. A re-delivered id changes nothing;
+    a later reconcile that includes the call lifts nothing past it (``bump_effective`` is a ``max``).
+    """
+    amount, floor = _sanitize(amount_usd), _sanitize(floor_usd)
+
+    def _tx(conn):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO calls (session_id, api_request_id, amount_usd, priced) VALUES (?, ?, ?, 1)",
+            (session_id, api_request_id, amount),
+        )
+        if cur.rowcount == 1:
+            conn.execute(
+                "INSERT INTO cap_state (session_id, effective_usd) VALUES (?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "effective_usd = MAX(cap_state.effective_usd, ?) + ?",
+                (session_id, floor + amount, floor, amount),
+            )
+        row = conn.execute("SELECT effective_usd FROM cap_state WHERE session_id = ?", (session_id,)).fetchone()
+        return float(row[0]) if row else floor
+
+    return _in_tx(_tx)
+
+
 def unpriced_count(session_id: str) -> int:
     conn = _conn()
     try:
