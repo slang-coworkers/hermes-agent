@@ -52,8 +52,8 @@ M	.github/workflows/windows-desktop-attach-e2e.yml	fork-ci	ruled	UPG-F69	5a/msg-
 M	.github/workflows/windows-install-update-e2e.yml	fork-ci	fork-ci	F68+UPG-F69	msg-596,msg-3924,msg-206:5a,arch-msg-20
 M	.github/workflows/windows-venv-e2e.yml	fork-ci	fork-ci	F68+UPG-F69	msg-596,msg-206:5a,arch-msg-20
 M	agent/api_request_hooks.py	core	new	COST-F31	owner ruling 2026-11-21 14:36Z (AskUserQuestion, COST-F31): Yes, fork only - the core change in the fork, and the AI service's reported price for calls Hermes cannot price, on the listed host only (CORE-CHANGE; record: website/docs/developer-guide/plugins/nv-cost-cap.md, Core change (COST-F31))
-M	agent/auxiliary_hooks.py	core	new	UPG-F71	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [pending-owner: codex r2 #8]
-M	agent/prompt_cache_lifecycle/warmer.py	core	new	UPG-F71	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [pending-owner: codex r2 #8]
+M	agent/auxiliary_hooks.py	core	new	UPG-F71	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [owner ruling 2026-12-07: keep, carry to Astra; closes codex r2 #8]
+M	agent/prompt_cache_lifecycle/warmer.py	core	new	UPG-F71	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [owner ruling 2026-12-07: keep, carry to Astra; closes codex r2 #8]
 M	agent/session_persistence.py	core	replay	F68	GOV-F25 (UPG-F68 carry)
 M	agent/turn_facade.py	core	replay	F68	GOV-F25 (UPG-F68 carry)
 M	agent/turn_finalizer.py	core	replay	F68	GOV-F25 (UPG-F68 carry)
@@ -76,11 +76,13 @@ A	contributors/emails/harsh1492@gmail.com	fork-ci	fork-ci	F68+UPG-F69	msg-990
 A	contributors/emails/hermes-builder@slang-coworkers.local	fork-ci	fork-ci	F68+UPG-F69	msg-990
 M	gateway/kanban_watchers.py	core	replay	F68	GOV-F25,GOV-F25.b (UPG-F68 carry)
 M	gateway/kanban_watchers_notifier.py	core	replay	F68	GOV-F25,GOV-F25.b (UPG-F68 carry)
+M	gateway/outbound/send.py	core	new	UPG-F71	UPG-F71 codex round-2 finding 7 (PR #103; coordinator brief 2026-12-07: fix #1-#7): profile_outbound_scope, one narrow published outbound seam that binds a local profile's whole scope so a plugin delivers as that profile, replacing the private bind_profile_scope import in nv-cost-cap
 M	gateway/platforms/api_server.py	core	replay	F68	GOV-F25,GOV-F25.b,WP-D1 (UPG-F68 carry)
 M	gateway/platforms/api_server_openai_routes.py	core	replay	F68+UPG-F69	GOV-F25,GOV-F25.b (UPG-F68 carry); ADR §D1 union + 1a/msg-206 + E1.4 + architect msg 38 (UPG-F69 ack)
 M	gateway/platforms/api_server_runs.py	core	replay	F68+UPG-F69	WP-D1 (UPG-F68 carry); 1a/msg-206 + E1.4 + architect msg 38 (UPG-F69 ack)
 M	gateway/run_notifications.py	core	replay	F68+UPG-F69	FLEET-F62.h (UPG-F68 carry); 2a/msg-206 + E2.1 re-cut (UPG-F69 F62.h-recut); decision-g1-waiver-drop-2026-10-26 (3f19efc4); user msg 1790 (orch msg 214): DN-E4-15 option 1, the waiver line on _run_process_watcher (UPG-F69 F62.h-recut)
 M	gateway/wake.py	core	replay	F68	GOV-F25,GOV-F25.b,WP-D1 (UPG-F68 carry)
+M	hermes_cli/data/plugin_api.json	core	new	UPG-F71	UPG-F71 codex round-2 finding 7 (PR #103; coordinator brief 2026-12-07: fix #1-#7): publishes gateway.outbound.send:profile_outbound_scope
 M	hermes_cli/kanban_db.py	core	replay	F68	GOV-F25,GOV-F25.b (UPG-F68 carry)
 M	hermes_cli/kanban_db_connect.py	core	replay	F68	GOV-F25,GOV-F25.b (UPG-F68 carry)
 M	hermes_cli/kanban_db_notify.py	core	replay	F68	GOV-F25,GOV-F25.b (UPG-F68 carry)
@@ -201,7 +203,7 @@ A	plugins/podman-onecli/secret_source.py	in-surface	replay	F68
 M	scripts/boundary_lint_baseline.json	core	new	UPG-F71	UPG-F71 a849885c8d8: scripts/boundary_lint.py is new in v0.23.6; `--update` recorded the 154 imports that fork plugins (nv-approval-ledger, nv-artifact, nv-cost-cap, nv-coworker-compose, nv-delivery-redrive, nv-fleet-gates, nv-ingress, hello, podman-onecli) already made into core. Entries only added, none removed, core_to_module unchanged: no new core change [codex r1+r2]
 A	scripts/common_drift.py	core	new	UNIFY-F70	DN-21 msg 36 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D3, the common-path drift files
 M	terminal_backends/process_registry.py	core	new	UPG-F71	A1 (UPG-F68 carry); user msg 306 (UPG-F69 E2); F62.h/MSG-DELIV carried: v0.23.6 moved tools/process_registry.py to terminal_backends/process_registry.py (upstream leaves a shim); the fork's keyword-only `notify_on_complete`/`completion_output_chars` on spawn_local/spawn_via_env moved with it (UPG-F71 re-pin a6cac8ad17c (v0.22.5 fork delta onto v0.23.6; conflicts ruled in CONFLICTS-v0.23.6.md)). Cross-file residuals cancel line for line, except that the fork's signature lines now also carry upstream's new `restore_login_path` parameter [codex r1+r2]
-M	tests/agent/prompt_cache_lifecycle/test_warmer.py	in-surface	new	UPG-F71	UPG-F71 codex round 1: dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [pending-owner: codex r2 #8]
+M	tests/agent/prompt_cache_lifecycle/test_warmer.py	in-surface	new	UPG-F71	UPG-F71 codex round 1: dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [owner ruling 2026-12-07: keep, carry to Astra; closes codex r2 #8]
 A	tests/agent/test_a2a_f21_runaway_protection.py	in-surface	replay	F68	
 M	tests/agent/test_compression_review.py	in-surface	replay	F68	
 A	tests/agent/test_loop_f36_workflows_overlays_adopt.py	in-surface	replay	F68	
@@ -966,6 +968,7 @@ M	website/docs/developer-guide/gateway-internals.md	in-surface	replay	F68
 A	website/docs/developer-guide/plugins/nv-cost-cap.md	in-surface	replay	F68	
 A	website/docs/developer-guide/plugins/nv-fleet-gates.md	in-surface	replay	F68	
 A	website/docs/developer-guide/plugins/nv-workflow-modes.md	in-surface	replay	F68	
+M	website/docs/developer-guide/plugins/public-api.md	in-surface	new	UPG-F71	generated from hermes_cli/data/plugin_api.json (scripts/gen_plugin_api_docs.py): codex r2 #7 profile_outbound_scope
 A	website/docs/developer-guide/plugins/router-seams.md	in-surface	replay	F68	
 A	website/docs/developer-guide/podman-onecli-plugin.md	in-surface	replay	F68	
 M	website/docs/user-guide/bot-mode.md	in-surface	replay	F68+UPG-F69	D-6 msg 888 (21c11095) + DN-E4-13 opt (a) (operator msg 1782, orch msg 212): follow-and-verify docs (UPG-F69 D-6)
