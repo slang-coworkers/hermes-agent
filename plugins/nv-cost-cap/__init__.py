@@ -814,6 +814,20 @@ def _maybe_start_reconcile_loop() -> None:
         logger.warning("nv-cost-cap reconcile loop start failed", exc_info=True)
 
 
+async def _drain_pass() -> int:
+    """One pass of the local outbox worker, in a worker thread and in the worker's own context.
+
+    The loop task is created from whichever dispatch started it and copies that caller's context. A
+    hosted activity's scope must not become the worker's: inside it every profile bind is refused, so
+    each pass would leave the queued cards pending for good. The pass runs in a fresh context; it binds
+    each profile itself (``resume.drain_outbox_once``), and a hosted caller only queues rows for it.
+    """
+    import asyncio
+    import contextvars
+
+    return await asyncio.to_thread(contextvars.Context().run, resume.drain_outbox_once)
+
+
 def _maybe_start_drain_loop() -> None:
     """Start the periodic resume-card outbox drain ONCE, from the gateway loop thread.
 
@@ -836,7 +850,7 @@ def _maybe_start_drain_loop() -> None:
             while True:
                 try:
                     await asyncio.sleep(interval)
-                    await asyncio.to_thread(resume.drain_outbox_once)
+                    await _drain_pass()
                 except asyncio.CancelledError:
                     raise
                 except Exception:

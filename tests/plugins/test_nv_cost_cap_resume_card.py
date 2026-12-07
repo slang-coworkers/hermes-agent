@@ -163,3 +163,30 @@ def test_a_drain_sends_each_card_under_its_own_profile_s_credentials(env, caller
     else:
         assert env.mod.resume.drain_outbox_once() == 1
     assert seen == [("test-cred-costbot", str(env.home))]
+
+
+def test_a_hosted_kick_leaves_the_card_to_the_local_drain_loop(env):
+    """A hosted caller may not bind a local profile, so its kick claims nothing and the card stays pending;
+    the gateway's drain loop, even when a hosted dispatch started it (its task copies that context), runs
+    each pass in its own context and delivers the card exactly once."""
+    import asyncio
+
+    from hermes_scope import Principal, Scope, pop_state, push_state
+
+    real_kick = env.mod.resume.kick_drain
+    env.monkeypatch.setattr(env.mod.resume, "kick_drain", lambda: None)  # the enqueue below queues only
+    card = _new_stop(env, "s-hosted-kick", blocked=True)
+    assert [r["status"] for r in env.mod.store.resume_outbox()] == ["pending"]
+    hosted = Scope("acme", "agent-7", Principal("u1"), owner=Principal("u1"), can_administer=True)
+    token = push_state(scope=hosted)
+    try:
+        real_kick()
+        assert env.mod.resume.drain_outbox_once() == 0
+        assert [r["status"] for r in env.mod.store.resume_outbox()] == ["pending"]
+        assert not any(card["card_id"] in m for m in _messages(env))
+        assert asyncio.run(env.mod._drain_pass()) == 1
+        assert asyncio.run(env.mod._drain_pass()) == 0
+    finally:
+        pop_state(token)
+    assert [r["status"] for r in env.mod.store.resume_outbox()] == ["sent"]
+    assert sum(card["card_id"] in m for m in _messages(env)) == 1

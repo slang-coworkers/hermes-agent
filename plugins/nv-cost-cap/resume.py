@@ -291,7 +291,13 @@ def drain_outbox_once() -> int:
         try:
             with bind_profile_scope(home):
                 claimed += _drain_current_profile()
-        except Exception:
+        except Exception as exc:
+            # A hosted caller (its scope is fixed by its signed inbound frame) may not bind a local profile.
+            # The bind refuses before any claim, so every row stays claimable for the gateway's drain loop,
+            # which runs in its own context (``_drain_pass``); no other profile would bind either.
+            if type(exc).__name__ == "ScopeSwitchRefused":
+                logger.debug("nv-cost-cap resume drain: hosted caller, rows left to the local drain loop")
+                return claimed
             logger.warning("nv-cost-cap resume drain failed for profile %s", name, exc_info=True)
     return claimed
 
