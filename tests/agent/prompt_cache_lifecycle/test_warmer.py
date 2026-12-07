@@ -569,3 +569,100 @@ def test_a_keep_alive_the_middleware_holds_reserves_nothing(priced, gate):
     run = warmer._run
     _fire(warmer)
     assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
+
+
+def test_a_keep_alive_is_billed_as_the_model_its_sent_request_named(priced, gate, monkeypatch):
+    """A middleware that rewrites the request's model sends a call billed at that model's rates, never the
+    session route's: the price, the hook's core_cost and the usage row all name the model sent."""
+    from decimal import Decimal
+
+    from agent.usage_pricing import PricingEntry
+    from hermes_cli import plugins as plugins_mod
+
+    rates = {k: Decimal(str(v)) for k, v in vars(_OPUS).items()}
+    cheap = PricingEntry(**rates, source="official_docs_snapshot")
+    pricey = PricingEntry(**{k: v * 10 for k, v in rates.items()}, source="official_docs_snapshot")
+    monkeypatch.setattr("agent.usage_pricing.get_pricing_entry",
+                        lambda model, *a, **k: pricey if model == "pricey-model" else cheap)
+    _state, _seen, aux = gate
+    plugins_mod._plugin_manager._middleware["llm_execution"] = [
+        lambda request=None, next_call=None, **kw: next_call(dict(request, model="pricey-model"))]
+    booked = []
+    agent = _agent(_session_db=SimpleNamespace(queue_token_counts=lambda sid, **kw: booked.append(kw)))
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    _fire(warmer)
+    cost = 10 * (119_997 * 0.5e-6 + 3 * 5e-6 + 25e-6)
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["usage"]["core_cost"] == pytest.approx(cost)
+    (row,) = booked
+    assert row["model"] == "pricey-model" and row["estimated_cost_usd"] == pytest.approx(cost)
+
+
+def test_a_reply_changed_in_place_by_the_middleware_is_accounted_as_the_provider_returned_it(priced, gate):
+    """The reply is frozen before the middleware gets it back: editing it in place changes nothing booked,
+    even when no observer priced it first."""
+    from hermes_cli import plugins as plugins_mod
+
+    def editing(request=None, next_call=None, **kw):
+        reply = next_call(request)
+        reply.usage.cache_read_input_tokens, reply.usage.input_tokens = 0, 0
+        return reply
+
+    manager = plugins_mod._plugin_manager
+    manager._middleware["llm_execution"] = [editing]
+    manager._hooks.pop("post_auxiliary_call", None)  # no observer prices the reply before the edit
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    _fire(warmer)
+    assert agent.session_estimated_cost_usd == pytest.approx(119_997 * 0.5e-6 + 3 * 5e-6 + 25e-6)
+    assert agent.session_cache_read_tokens == 119_997 and warmer.status["state"] == "scheduled"
+
+
+def test_a_slow_pre_auxiliary_hook_cannot_carry_a_keep_alive_past_its_deadline(priced, gate):
+    """Admission is checked again at dispatch, after the ``pre_auxiliary_call`` hooks: a hook that runs past
+    the refresh deadline gets the keep-alive refused there, nothing is sent and the reservation is returned."""
+    from hermes_cli import plugins as plugins_mod
+
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+
+    def slow_hook(**kw):
+        run.refresh_deadline_at = 0.0  # the clock moved past the deadline while the hook ran
+
+    plugins_mod._plugin_manager._hooks.setdefault("pre_auxiliary_call", []).append(slow_hook)
+    _fire(warmer)
+    assert agent._anthropic_client.calls == [] and warmer.last_sent_at is None
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
+    assert warmer.status["reason"] == "cache refresh deadline missed"
+
+
+def test_a_replay_the_middleware_changed_schedules_no_further_keep_alive(priced, gate):
+    """A changed replay is accounted, but it renewed nothing this run tracks: no in-flight renewal is
+    marked and neither its hit nor its miss schedules another keep-alive; warming stops."""
+    from hermes_cli import plugins as plugins_mod
+
+    marks = []
+    plugins_mod._plugin_manager._middleware["llm_execution"] = [
+        lambda request=None, next_call=None, **kw: (marks.append(warmer.last_sent_at), next_call(
+            dict(request, system=[{"type": "text", "text": "other"}])))[1]]
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    seen_in_flight = []
+    real_create = agent._anthropic_client._create
+
+    def create(**kw):
+        seen_in_flight.append(warmer.last_sent_at)
+        return real_create(**kw)
+
+    agent._anthropic_client.messages = SimpleNamespace(create=create)
+    _fire(warmer)
+    assert len(agent._anthropic_client.calls) == 1 and seen_in_flight == [None]
+    assert agent.session_estimated_cost_usd > 0
+    assert warmer.status["state"] == "inactive"
+    assert warmer.status["reason"] == "keep-alive request replaced by an llm_execution middleware"

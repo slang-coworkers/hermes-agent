@@ -96,6 +96,13 @@ def learned_window(agent: Any, window: tuple[float, float], marked: bool
     return (deadline - (tier_s - life), life), rule
 
 
+def _billed_model(run: "_Run") -> str:
+    """The model a keep-alive is billed as: the one the request actually sent named (a middleware may
+    rewrite it), else the session's route model."""
+    sent = run.sent_kwargs.get("model") if isinstance(run.sent_kwargs, dict) else None
+    return str(sent) if sent else run.billing["model"]
+
+
 class _AdmissionRefused(Exception):
     """Raised inside the provider attempt when admission refuses the keep-alive there (deadline passed, run
     cancelled or replaced, budget spent): nothing is sent, and admission has already decided the run."""
@@ -670,6 +677,11 @@ class PromptCacheWarmer:
         miss = self._record(run, message, decision, sent_at, run.reserved)
         self._set_in_flight(None)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
         self._announce()
+        if run.replaced:
+            # A middleware changed the replay: it is accounted, but it renewed nothing this run tracks, so
+            # neither a hit nor a miss schedules from it; warming stops until the next request.
+            self._stop_if_current(run, "keep-alive request replaced by an llm_execution middleware")
+            return
         if miss is not None and not miss.startswith("cache refresh missed"):
             self._stop_if_current(run, miss)
             return
@@ -772,10 +784,12 @@ class PromptCacheWarmer:
         provider calls, such as a spend cap, gates its keep-alives too: ``aux_task="cache_warm"``), the
         provider attempt itself between the auxiliary hooks. ``run.sent`` says whether it reached the provider.
 
-        Admission (deadline, currency, budget reservation) and the in-flight mark run inside the provider
-        attempt, right before the request goes out: a slow middleware can never carry a keep-alive past its
-        deadline, and one it holds reserves nothing. The attempt records the request it was handed and the
-        reply the provider returned, so pricing, hooks and accounting all read the pair actually billed."""
+        Admission (deadline, currency, budget reservation) runs inside the provider attempt, and is checked
+        again at dispatch, after the ``pre_auxiliary_call`` hooks, where the send time and the in-flight mark
+        are set: neither a slow middleware nor a slow hook can carry a keep-alive past its deadline, one the
+        middleware holds reserves nothing, and one refused at dispatch gives its reservation back. The attempt
+        records the request it was handed and a frozen copy of the provider's reply, so pricing (the model that
+        request named), hooks and accounting all read the pair actually billed."""
         from hermes_cli.middleware import run_llm_execution_middleware
 
         b = run.billing
@@ -787,11 +801,8 @@ class PromptCacheWarmer:
             if reserved is None:
                 run.refused = True
                 raise _AdmissionRefused()
-            run.reserved, run.sent_at = reserved, time.time()
-            self._set_in_flight(run.sent_at)
-            run.sent, run.sent_kwargs, run.replaced = True, request, request != replay
-            run.reply = self._send_physical(run, request)
-            return run.reply
+            run.reserved, run.sent_kwargs, run.replaced = reserved, copy.deepcopy(request), request != replay
+            return self._send_physical(run, request)
 
         return run_llm_execution_middleware(
             built, physical, aux_task="cache_warm", api_request_id=run.request_id,
@@ -819,13 +830,58 @@ class PromptCacheWarmer:
         if callable(with_options):
             client = with_options(max_retries=0, timeout=WARM_REQUEST_TIMEOUT_S)
         if run.api_mode == "chat_completions":
-            return self._with_aux_hooks(run, client, kwargs, lambda: client.chat.completions.create(**kwargs))
+            return self._with_aux_hooks(
+                run, client, kwargs, lambda: self._dispatch(run, lambda: client.chat.completions.create(**kwargs)))
         from agent.anthropic_adapter import create_anthropic_message
 
         return self._with_aux_hooks(
             run, client, kwargs,
-            lambda: create_anthropic_message(client, kwargs, log_prefix=self._prefix(), prefer_stream=False),
+            lambda: self._dispatch(run, lambda: create_anthropic_message(
+                client, kwargs, log_prefix=self._prefix(), prefer_stream=False)),
         )
+
+    def _dispatch(self, run: _Run, provider_call: Callable[[], Any]) -> Any:
+        """The provider call itself, after the ``pre_auxiliary_call`` hooks: admission is checked once more
+        (a slow hook may have outlasted the deadline or seen the run cancelled; refused, the reservation is
+        given back and nothing is sent), then the send time and, for the unchanged replay, the in-flight mark
+        are set, and the reply is frozen (a middleware returning it may change it in place)."""
+        with self._lock:
+            reason = None
+            if self._run is not run or run.cancelled:
+                reason = ""
+            else:
+                reason = self._stale_reason(run)
+                if reason is None and time.time() > run.refresh_deadline_at:
+                    reason = "cache refresh deadline missed"
+                if reason is None and self.warming_disabled:
+                    reason = WARMING_DISABLED
+            if reason is not None:
+                self._unreserve(run, run.reserved)
+                if reason:
+                    self._stop(reason)
+                run.refused = True
+        if run.refused:
+            raise _AdmissionRefused()
+        run.sent, run.sent_at = True, time.time()
+        if not run.replaced:  # a changed request renews nothing this run tracks
+            self._set_in_flight(run.sent_at)
+        reply = provider_call()
+        try:
+            run.reply = copy.deepcopy(reply)
+        except Exception:  # health: allow BLE001 -- an uncopyable reply is accounted as returned; logged
+            logger.debug("prompt cache warm reply not copyable; accounted as returned", exc_info=True)
+            run.reply = reply
+        return reply
+
+    def _unreserve(self, run: _Run, reserved: float) -> None:
+        """Give back a reservation :meth:`_admit` made for a keep-alive that was never sent (caller holds
+        the warmer lock)."""
+        if run.inflight_tool:
+            run.tool_warms -= 1
+            run.tool_spent_usd -= reserved
+        else:
+            run.budget.used -= 1
+            run.budget.spent_usd -= reserved
 
     def _with_aux_hooks(self, run: _Run, client: Any, kwargs: dict[str, Any], call: Callable[[], Any]) -> Any:
         """One keep-alive attempt between ``pre_auxiliary_call`` and ``post_auxiliary_call``
@@ -839,7 +895,9 @@ class PromptCacheWarmer:
             metadata={"api_request_id": run.request_id or f"cache-warm-{uuid.uuid4().hex}",
                       "session_id": str(run.billing.get("session_id") or "")},
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
-            api_mode=run.api_mode, normalized=lambda message: self._hook_view(run, message),
+            # The hooks read the frozen copy the accounting books (set before the reply is returned).
+            api_mode=run.api_mode,
+            normalized=lambda message: self._hook_view(run, run.reply if run.reply is not None else message),
         )
 
     @classmethod
@@ -886,9 +944,9 @@ class PromptCacheWarmer:
         # Priced at the tier the request declared (a 1h write is 2x input), as a normal response is.
         priced = with_write_tier(canonical, request_write_tier(
             run.sent_kwargs if run.sent_kwargs is not None else run.api_kwargs, canonical, provider=b["provider"], base_url=b["base_url"], api_mode=b["api_mode"],
-            model=b["model"]))
+            model=_billed_model(run)))
         cost = estimate_usage_cost(
-            b["model"], priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
+            _billed_model(run), priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
         )
         run.priced = (message, canonical, cost)
         return canonical, cost
@@ -934,7 +992,7 @@ class PromptCacheWarmer:
                     cost_status=cost.status, cost_source=cost.source,
                     billing_provider=b["provider"], billing_base_url=b["base_url"],
                     billing_mode="subscription_included" if cost.status == "included" else None,
-                    model=b["model"], api_call_count=1, task="cache_warm", **clock,
+                    model=_billed_model(run), api_call_count=1, task="cache_warm", **clock,
                 )
             logger.info(
                 "%sprompt cache refresh sent (#%d): cache_read=%d write=%d cost=%s "
@@ -965,7 +1023,7 @@ class PromptCacheWarmer:
             from agent.turn_usage import queue_usage
             queue_usage(agent, b["session_id"], b["source"], estimated_cost_usd=None, cost_status="unknown",
                         cost_source="none", billing_provider=b["provider"], billing_base_url=b["base_url"],
-                        model=b["model"], api_call_count=1, task="cache_warm")
+                        model=_billed_model(run), api_call_count=1, task="cache_warm")
         except Exception:  # health: allow BLE001 -- warming stops on this reply anyway; logged
             logger.debug("prompt cache warm unpriced booking failed", exc_info=True)
 
