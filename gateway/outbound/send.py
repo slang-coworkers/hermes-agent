@@ -30,6 +30,17 @@ _SLACK_USER_ID_RE = re.compile(r"^\s*(U[A-Z0-9]{8,})\s*$")
 # ``hermes send`` CLI, the kanban notifier and the opt-in MCP server import the helpers.
 
 
+def profile_outbound_scope(home):
+    """Context manager: deliver as the local profile at *home* (its plugin state, adapters and credentials).
+
+    The published outbound seam for a plugin that sends on behalf of each profile it serves (a queued
+    notice per profile, drained by one loop): the profile's whole scope (home, secrets and terminal
+    policy) is bound for the body, never its home alone under the caller's secrets. Refused inside a
+    hosted scope with ``hermes_scope.ScopeSwitchRefused`` before the body runs."""
+    from agent.runtime_scope import bind_profile_scope
+    return bind_profile_scope(home)
+
+
 def prepare_send_message_platforms() -> None:
     """Load enabled standalone plugins before tool schemas/cache keys are built."""
     from hermes_cli.plugins import discover_plugins

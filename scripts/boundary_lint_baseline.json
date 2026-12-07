@@ -265,7 +265,6 @@
     "plugins/nv-cost-cap/escalation.py hermes_cli.profiles.normalize_profile_name": 1,
     "plugins/nv-cost-cap/escalation.py hermes_cli.profiles.validate_profile_name": 1,
     "plugins/nv-cost-cap/resume.py agent.estop": 2,
-    "plugins/nv-cost-cap/resume.py agent.runtime_scope.bind_profile_scope": 1,
     "plugins/nv-cost-cap/resume.py hermes_cli.profiles.get_active_profile_name": 1,
     "plugins/nv-cost-cap/resume.py hermes_cli.profiles.get_profile_dir": 3,
     "plugins/nv-cost-cap/resume.py hermes_cli.profiles.list_profile_names": 1,

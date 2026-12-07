@@ -287,6 +287,22 @@ gateway profile that has nv-cost-cap enabled; it needs no active session.
   `approving` as `interrupted`. Its `attempt` row is kept. The reconciler never touches a
   sentinel.
 
+### Delivering as each profile
+
+The resume drain sends each profile's queued cards and notices with that profile's adapters and
+credentials. It binds the profile through core's published outbound seam:
+
+```python
+from gateway.outbound.send import profile_outbound_scope
+
+with profile_outbound_scope(profile_home):
+    ...  # read this profile's plugin state and send as it
+```
+
+The seam binds the profile's whole scope (home, secrets and terminal policy). Inside a hosted scope it
+raises `hermes_scope.ScopeSwitchRefused` before the body runs, so a hosted caller claims nothing and the
+gateway's own drain loop delivers the card.
+
 ### Refusals
 
 | reason | meaning | card |

@@ -269,7 +269,7 @@ def drain_outbox_once() -> int:
     never re-sent (a crash mid-send leaves it ``sending``); a failed post-resume notice is re-claimed
     by later passes up to ``NOTICE_MAX_ATTEMPTS`` sends in total (erratum E1).
     """
-    from agent.runtime_scope import bind_profile_scope
+    from gateway.outbound.send import profile_outbound_scope
     from hermes_cli.profiles import get_profile_dir, list_profile_names
 
     claimed = 0
@@ -289,7 +289,7 @@ def drain_outbox_once() -> int:
         # The drain sends through core's send engine, which resolves that profile's adapter and credentials:
         # bind the whole profile (home, secrets, terminal policy), never only its home under the caller's secrets.
         try:
-            with bind_profile_scope(home):
+            with profile_outbound_scope(home):
                 claimed += _drain_current_profile()
         except Exception as exc:
             # A hosted caller (its scope is fixed by its signed inbound frame) may not bind a local profile.

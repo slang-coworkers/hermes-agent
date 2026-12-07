@@ -190,3 +190,16 @@ def test_a_hosted_kick_leaves_the_card_to_the_local_drain_loop(env):
         pop_state(token)
     assert [r["status"] for r in env.mod.store.resume_outbox()] == ["sent"]
     assert sum(card["card_id"] in m for m in _messages(env)) == 1
+
+
+def test_the_drain_binds_each_profile_through_the_published_outbound_seam():
+    """The per-profile bind goes through core's published outbound seam
+    (``gateway.outbound.send.profile_outbound_scope``), never a private core import, so the plugin imports
+    nothing ``hermes plugins validate`` warns on for it."""
+    from pathlib import Path
+
+    from hermes_cli.plugin_validate_private_imports import is_public_import, private_import_findings
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins" / "nv-cost-cap"
+    assert is_public_import("gateway.outbound.send", "profile_outbound_scope")
+    assert [f for f in private_import_findings(plugin_dir) if "runtime_scope" in f] == []
