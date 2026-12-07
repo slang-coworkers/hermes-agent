@@ -18,6 +18,7 @@ from gateway.outbound.senders import (
     SharedBotTargetRefused, _adapter_media_method, _error, _live_adapter, _media_caption_split,
     _optional_sender_kwargs, _plugin_standalone_sender, _registry_standalone_send, _resolve_slack_user_target,
     _sanitize_error_text, _send_matrix_via_adapter)
+from agent.runtime_scope import bind_profile_scope
 from tools.context import run_async
 from tools.registry import tool_error
 
@@ -37,7 +38,6 @@ def profile_outbound_scope(home):
     notice per profile, drained by one loop): the profile's whole scope (home, secrets and terminal
     policy) is bound for the body, never its home alone under the caller's secrets. Refused inside a
     hosted scope with ``hermes_scope.ScopeSwitchRefused`` before the body runs."""
-    from agent.runtime_scope import bind_profile_scope
     return bind_profile_scope(home)
 
 
