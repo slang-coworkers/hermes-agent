@@ -653,3 +653,34 @@ def test_a_restored_session_s_reconciled_spend_never_hides_a_live_keep_alive(tmp
         seed_usage(s, "s", estimated_cost_usd=amount, task="cache_warm", **route)
     loaded.module._session_stopped("s", today="2026-01-01")
     assert abs(loaded.module.session_spend("s") - (10.0 + amount)) < 1e-9
+
+
+def test_a_pending_keep_alive_charge_survives_later_unrelated_durable_spend(tmp_path, monkeypatch):
+    """$10 durable; keep-alive A is charged and its row is still pending; an unrelated $2 lands; keep-alive B
+    is charged. Effective spend is 10 + 2 + A + B at every step (the gate's reconcile included), and stays so
+    as A's and then B's rows land: each pending charge counts until its own durable row is seen."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
+
+    loaded, _agent, warmer, tw = _warm_cap(tmp_path, monkeypatch)
+    hermes_home = tmp_path / "hermes-home"
+    route = {"model": "m", "billing_provider": "p", "api_call_count": 1, "input_tokens": 10}
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_session(s, "s", "cli")
+        seed_usage(s, "s", estimated_cost_usd=10.0, **route)
+    tw._fire(warmer)
+    ((_rid, a, _p),) = _calls(loaded, "s")
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_usage(s, "s", estimated_cost_usd=2.0, **route)
+    loaded.module._session_stopped("s", today="2026-01-01")
+    assert abs(loaded.module.session_spend("s") - (12.0 + a)) < 1e-9
+    tw._fire(warmer)
+    amounts = [r[1] for r in _calls(loaded, "s")]
+    assert len(amounts) == 2
+    b = amounts[0] + amounts[1] - a
+    assert abs(loaded.module.session_spend("s") - (12.0 + a + b)) < 1e-9
+    for landed in (a, b):
+        with open_persistence(profile_scope(home=hermes_home)) as s:
+            seed_usage(s, "s", estimated_cost_usd=landed, task="cache_warm", **route)
+        loaded.module._session_stopped("s", today="2026-01-01")
+        assert abs(loaded.module.session_spend("s") - (12.0 + a + b)) < 1e-9

@@ -192,7 +192,16 @@ def _refresh_effective(session_id, *, strict=False) -> float:
         if strict:
             raise
         logger.warning("nv-cost-cap unknown-pricing scan failed for %s", session_id, exc_info=True)
-    return store.bump_effective(session_id, reconciled)
+    # Reconciled spend plus every live keep-alive charge whose durable row has not landed yet.
+    return store.settle_effective(session_id, reconciled, _durable_warm(session_id))
+
+
+def _durable_warm(session_id):
+    try:
+        return policy.durable_warm_spend(session_id, state_db_path=_state_db_path())
+    except Exception:
+        logger.warning("nv-cost-cap cache_warm read failed for %s", session_id, exc_info=True)
+        return None
 
 
 def _unpriced_signal(session_id) -> int:
@@ -480,9 +489,9 @@ def _post_auxiliary_call(session_id=None, aux_task=None, api_request_id=None, us
     The warmer sends from a timer thread, during a long tool or between turns, so no tool hook runs
     after it and the reconcile would see it only once core's queued row lands. Core names the session
     it bills and prices the reply once (``usage.core_cost``, the amount it books); a reply it cannot
-    price is recorded unpriced, fail-closed. A priced one is added on top of the reconciled spend, in the
-    transaction that records its request id, so a restored session's larger reconciled total never hides
-    it until core's row lands. A held keep-alive (the ``llm_execution`` gate) never
+    price is recorded unpriced, fail-closed. A priced one stays a pending charge on top of the reconciled
+    spend (recorded with its request id in one transaction) until its own durable row lands, so neither a
+    restored session's larger reconciled total nor later unrelated spend hides it. A held keep-alive (the ``llm_execution`` gate) never
     reaches here. Other auxiliary tasks keep the reconcile path.
     """
     try:
@@ -492,8 +501,14 @@ def _post_auxiliary_call(session_id=None, aux_task=None, api_request_id=None, us
         if not (type(core) is float and math.isfinite(core) and core >= 0):
             store.record_call(session_id, api_request_id, 0.0, False)  # fail-closed: unpriced, never free
             return store.get_state(session_id)["effective_usd"]
-        # Reconciled spend cannot hold this call yet (core queues its row after the reply): add it on top.
-        return store.record_live_charge(session_id, api_request_id, core, _refresh_effective(session_id))
+        # Reconciled spend cannot hold this call yet (core queues its row after the reply): it stays a
+        # pending charge on top of it until its own durable row lands.
+        try:
+            reconciled = policy.reconcile_session(session_id, state_db_path=_state_db_path())
+        except Exception:
+            logger.warning("nv-cost-cap reconcile failed for %s", session_id, exc_info=True)
+            reconciled = float(store.get_state(session_id)["effective_usd"])
+        return store.record_live_charge(session_id, api_request_id, core, reconciled, _durable_warm(session_id))
     except Exception:
         logger.warning("nv-cost-cap post_auxiliary_call failed", exc_info=True)
         return None

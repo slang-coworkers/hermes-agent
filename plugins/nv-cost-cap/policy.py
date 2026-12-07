@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
-from typing import List
+from typing import List, Optional
 
 
 def _ro_connect(db_path: str):
@@ -142,6 +142,30 @@ def _lineage_has_unknown(conn, nodes, strict: bool = False) -> bool:
         if row is not None:
             return True
     return False
+
+
+def durable_warm_spend(session_id: str, *, state_db_path: str) -> Optional[float]:
+    """The session's prompt-cache keep-alive dollars core has persisted (``session_model_usage`` rows with
+    ``task='cache_warm'``), which retire the cap's pending live charges. ``None`` when it cannot be read: a
+    pending charge is then kept, never retired on a guess. A missing state.db has persisted nothing (0.0)."""
+    if not session_id or not state_db_path:
+        return None
+    if not os.path.exists(state_db_path):
+        return 0.0
+    try:
+        conn = _ro_connect(state_db_path)
+    except sqlite3.OperationalError:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM session_model_usage "
+            "WHERE session_id = ? AND task = 'cache_warm'", (session_id,),
+        ).fetchone()
+        return float(row[0] or 0.0)
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
 
 
 def lineage_unknown(session_id: str, *, state_db_path: str, strict: bool = False) -> bool:
