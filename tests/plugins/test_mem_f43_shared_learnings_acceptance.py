@@ -545,3 +545,107 @@ def test_mem_f43_wiki_skill_seed_lock_is_core_s_publication_lock(tmp_path, monke
         assert [p for p in (home / "skills" / ".locks").iterdir()] == [_skill_lock_path("llm-wiki")]
     finally:
         reset_hermes_home_override(token)
+
+
+def _seed_with_racing_copytree(tmp_path, monkeypatch, occupy):
+    """Run the seed while ``occupy(canonical)`` fills the install path just before the publish."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    canonical = home / "skills" / "research" / "llm-wiki"
+    real_copytree = shutil.copytree
+
+    def racing_copytree(src, dst, *args, **kwargs):
+        out = real_copytree(src, dst, *args, **kwargs)
+        if Path(src).name == "llm-wiki" and not canonical.exists():
+            occupy(canonical)
+        return out
+
+    monkeypatch.setattr(shutil, "copytree", racing_copytree)
+    token = set_hermes_home_override(str(home))
+    try:
+        with pytest.raises(RuntimeError, match="occupied"):
+            loaded.module._ensure_wiki_skill()
+    finally:
+        reset_hermes_home_override(token)
+    assert [p.name for p in (home / "skills").iterdir() if p.name.startswith(".llm-wiki")] == []
+    return canonical
+
+
+def test_mem_f43_wiki_skill_seed_never_replaces_an_empty_dir_created_just_before_the_publish(tmp_path, monkeypatch):
+    """An empty directory created at the install path just before the publish is neither replaced (a plain
+    POSIX rename would) nor taken as an installed skill: the seed refuses."""
+    canonical = _seed_with_racing_copytree(tmp_path, monkeypatch, lambda c: c.mkdir(parents=True))
+    assert canonical.is_dir() and list(canonical.iterdir()) == []
+
+
+def test_mem_f43_wiki_skill_seed_refuses_an_install_path_holding_no_skill(tmp_path, monkeypatch):
+    """A non-empty install path that holds no ``llm-wiki`` skill is not success: the seed refuses."""
+    def occupy(c):
+        c.mkdir(parents=True)
+        (c / "README.md").write_text("not a skill\n", encoding="utf-8")
+
+    canonical = _seed_with_racing_copytree(tmp_path, monkeypatch, occupy)
+    assert [p.name for p in canonical.iterdir()] == ["README.md"]
+
+
+def test_mem_f43_wiki_skill_seed_ignores_a_support_dir_copy(tmp_path, monkeypatch):
+    """``<skill>/references/llm-wiki/SKILL.md`` is a support file of another skill (core's scanner skips it),
+    not an active ``llm-wiki``: the official copy is installed."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    other = home / "skills" / "other-skill"
+    (other / "references" / "llm-wiki").mkdir(parents=True)
+    (other / "SKILL.md").write_text("---\nname: other-skill\ndescription: x\n---\nbody\n", encoding="utf-8")
+    (other / "references" / "llm-wiki" / "SKILL.md").write_text(
+        "---\nname: llm-wiki\ndescription: a reference\n---\nref\n", encoding="utf-8")
+    token = set_hermes_home_override(str(home))
+    try:
+        assert loaded.module._ensure_wiki_skill() is True
+    finally:
+        reset_hermes_home_override(token)
+    assert (home / "skills" / "research" / "llm-wiki" / "SKILL.md").is_file()
+
+
+def test_mem_f43_wiki_skill_seed_verifies_the_installed_copy_by_content_hash(tmp_path, monkeypatch):
+    """A staged copy that does not match the official copy byte for byte is refused after the publish."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    real_copytree = shutil.copytree
+
+    def corrupting_copytree(src, dst, *args, **kwargs):
+        out = real_copytree(src, dst, *args, **kwargs)
+        if Path(src).name == "llm-wiki":
+            (Path(dst) / "SKILL.md").write_text("---\nname: llm-wiki\ndescription: x\n---\ntampered\n",
+                                                encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(shutil, "copytree", corrupting_copytree)
+    token = set_hermes_home_override(str(home))
+    try:
+        with pytest.raises(RuntimeError, match="content hash"):
+            loaded.module._ensure_wiki_skill()
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_mem_f43_no_replace_rename_refuses_any_existing_destination(tmp_path, monkeypatch):
+    """The publish rename never replaces its destination, an empty directory included, and leaves the
+    source in place."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "f").write_text("x", encoding="utf-8")
+    dst.mkdir()
+    with pytest.raises(FileExistsError):
+        loaded.module._rename_noreplace(src, dst)
+    assert (src / "f").is_file() and list(dst.iterdir()) == []
+    loaded.module._rename_noreplace(src, tmp_path / "fresh")
+    assert (tmp_path / "fresh" / "f").is_file() and not src.exists()

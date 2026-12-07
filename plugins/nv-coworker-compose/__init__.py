@@ -713,21 +713,74 @@ def _skill_publication_lock(skills_dir: Path, name: str):
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Rename ``src`` to ``dst`` in one atomic step that never replaces ``dst``, whatever it holds (an empty
+    directory included): ``FileExistsError`` when ``dst`` exists. Linux ``renameat2(RENAME_NOREPLACE)``,
+    macOS ``renamex_np(RENAME_EXCL)``, Windows ``MoveFileExW`` without replace (``os.rename``). Where no
+    such call exists the rename is refused, never done by a call that could replace."""
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows: raises FileExistsError for any existing destination
+        return
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        call = getattr(libc, "renamex_np", None)
+        args = (os.fsencode(src), os.fsencode(dst), ctypes.c_uint(0x00000004))  # RENAME_EXCL
+    else:
+        call = getattr(libc, "renameat2", None)
+        at_fdcwd = ctypes.c_int(-100)
+        args = (at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), ctypes.c_uint(1))  # RENAME_NOREPLACE
+    if call is None:
+        raise OSError(errno.ENOSYS, "no atomic no-replace rename on this platform", str(dst))
+    if call(*args) != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), str(dst))
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
+    """The active ``llm-wiki`` skill dir in ``skills_dir``, resolved by core's published ``locate_skill`` (its
+    scanner exclusions: dot, dependency and support dirs, so ``x/references/llm-wiki`` is no skill).
+    ``None`` when there is none; raises when core refuses to pick one (a same-tier collision)."""
+    from tools.skills_tool import locate_skill, skill_search_dirs
+
+    roots = [(tier, Path(d)) for tier, d in skill_search_dirs()[0] if Path(d) == skills_dir]
+    if not roots or not skills_dir.is_dir():
+        return None
+    error, skill_dir, skill_md = locate_skill(_WIKI_SKILL, None, roots)
+    if skill_md is not None:
+        return skill_dir if skill_dir is not None else skill_md.parent
+    try:
+        refused = bool(json.loads(error or "{}").get("matches"))  # a collision lists its candidates
+    except (TypeError, ValueError):
+        refused = True  # an unreadable answer is never taken as "absent"
+    if refused:
+        raise RuntimeError(f"llm-wiki is ambiguous in {skills_dir}: {error}")
+    return None
+
+
 def _ensure_wiki_skill() -> bool:
     """Seed ``llm-wiki`` into the active Hermes home when ``sync_skills`` did not; True when it
     installed a copy.
 
     Upstream moved ``llm-wiki`` from the bundled ``skills/`` tree to ``optional-skills/``,
     so ``sync_skills`` no longer copies it and the fold job would run without its skill.
-    The install is create-only: under the skill publication lock it checks for an active
-    copy of that name, stages the official copy inside the skills dir, and publishes it with
-    a rename that never replaces a skill. An existing copy, found by the check or by the
-    publish, is success and stays as is, so an operator-edited copy is never moved or
-    replaced. Cores that still bundle it need nothing here."""
+    The install is create-only: under the skill publication lock it resolves the active copy
+    with core's published ``locate_skill``, stages the official copy inside the skills dir,
+    and publishes it with an atomic rename that never replaces anything at the install path.
+    An active copy, found before or by the publish, is success and stays as is, so an
+    operator-edited copy is never moved or replaced. An install path occupied by anything
+    that is not an active ``llm-wiki`` (an empty dir included) raises. The installed copy is
+    verified against the official copy by content hash. Cores that still bundle it need
+    nothing here."""
+    from tools.skills_sync import dir_hash
     from tools.skills_tool import skill_search_dirs
-    skills_dir = skill_search_dirs()[1]
+    skills_dir = Path(skill_search_dirs()[1])
     with _skill_publication_lock(skills_dir, _WIKI_SKILL):
-        if any(_is_wiki_skill(md) for md in _skill_md_files(skills_dir)):
+        if _active_wiki_copy(skills_dir) is not None:
             return False
         source = _official_wiki_source()
         if source is None:
@@ -739,16 +792,20 @@ def _ensure_wiki_skill() -> bool:
         try:
             staged = staging / _WIKI_SKILL
             shutil.copytree(src, staged, ignore=_SEED_COPY_IGNORE)
-            if dest.exists() or dest.is_symlink():
-                return False
+            expected = dir_hash(src)
             try:
-                # No-replace publish: rename refuses a non-empty destination on POSIX and any
-                # destination on Windows, so a copy published meanwhile is kept, never replaced.
-                os.rename(staged, dest)
-            except OSError:
-                if dest.exists() or dest.is_symlink():
+                _rename_noreplace(staged, dest)
+            except FileExistsError:
+                # Something holds the install path: success only if it is an active llm-wiki (resolved
+                # with the staged copy gone, so it is never mistaken for a second candidate).
+                shutil.rmtree(staging, ignore_errors=True)
+                if _active_wiki_copy(skills_dir) == dest:
                     return False
-                raise
+                raise RuntimeError(
+                    f"llm-wiki install path {dest} is occupied by something that is not an active llm-wiki skill"
+                ) from None
+            if dir_hash(dest) != expected:
+                raise RuntimeError(f"installed llm-wiki at {dest} does not match the official copy's content hash")
             return True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
