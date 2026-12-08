@@ -216,6 +216,8 @@ class PromptCacheWarmer:
         #: When the keep-alive still waiting for its reply went out (None once it failed or its reply
         #: folded into the clock): it renewed the entry, so the next message's tier check counts it.
         self.last_sent_at: Optional[float] = None
+        #: The request id of the keep-alive that set ``last_sent_at``: only that keep-alive clears it.
+        self._in_flight_owner: Optional[str] = None
         #: Set when a budget ended (keep-alives spent, or a miss) and carried to each later prompt of the
         #: same user turn; cleared by a new user message or a claim, never by a run ending. At most one
         #: compaction (``_compacted``) and one offload (``_offloaded``) per stretch.
@@ -490,9 +492,16 @@ class PromptCacheWarmer:
             return cache_window(self.agent), self.last_sent_at
 
     # -- internals ------------------------------------------------------------------------------
-    def _set_in_flight(self, sent_at: Optional[float]) -> None:
+    def _set_in_flight(self, run: _Run, sent_at: float) -> None:
         with self._lock:
-            self.last_sent_at = sent_at
+            self.last_sent_at, self._in_flight_owner = sent_at, run.request_id
+
+    def _clear_in_flight(self, run: _Run) -> None:
+        """Clear the in-flight mark only if this keep-alive set it: an older or replaced one returning late
+        never erases the mark of a newer keep-alive still waiting for its reply."""
+        with self._lock:
+            if self._in_flight_owner is not None and self._in_flight_owner == run.request_id:
+                self.last_sent_at, self._in_flight_owner = None, None
 
     def _clear_run(self) -> Optional[_Run]:
         with self._lock:
@@ -659,7 +668,7 @@ class PromptCacheWarmer:
         except Exception as exc:  # health: allow BLE001 -- warming must never disturb the live turn; logged
             if run.refused:
                 return  # a middleware wrapped the refusal: admission already decided the run
-            self._set_in_flight(None)  # it renewed nothing
+            self._clear_in_flight(run)  # it renewed nothing
             logger.info("%sprompt cache warm failed: %s", self._prefix(), exc, exc_info=True)
             self._stop_if_current(run, f"warm request failed: {type(exc).__name__}")
             return
@@ -675,7 +684,7 @@ class PromptCacheWarmer:
         # The provider's own reply is what was billed, whatever a middleware returned in its place.
         message, sent_at = run.reply, run.sent_at
         miss = self._record(run, message, decision, sent_at, run.reserved)
-        self._set_in_flight(None)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
+        self._clear_in_flight(run)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
         self._announce()
         if run.replaced:
             # A middleware changed the replay: it is accounted, but it renewed nothing this run tracks, so
@@ -797,12 +806,21 @@ class PromptCacheWarmer:
         replay = copy.deepcopy(built)  # a middleware may mutate the dict it is handed in place
 
         def physical(request: dict[str, Any]) -> Any:
+            # The request's record is taken before admission: a request that cannot be copied fails here with
+            # nothing reserved.
+            sent_kwargs, replaced = copy.deepcopy(request), request != replay
             reserved = self._admit(run, run.decision)
             if reserved is None:
                 run.refused = True
                 raise _AdmissionRefused()
-            run.reserved, run.sent_kwargs, run.replaced = reserved, copy.deepcopy(request), request != replay
-            return self._send_physical(run, request)
+            run.reserved, run.sent_kwargs, run.replaced = reserved, sent_kwargs, replaced
+            try:
+                return self._send_physical(run, request)
+            except BaseException:
+                if not run.sent and not run.refused:  # failed before dispatch: nothing was sent
+                    with self._lock:
+                        self._unreserve(run, reserved)
+                raise
 
         return run_llm_execution_middleware(
             built, physical, aux_task="cache_warm", api_request_id=run.request_id,
@@ -864,7 +882,7 @@ class PromptCacheWarmer:
             raise _AdmissionRefused()
         run.sent, run.sent_at = True, time.time()
         if not run.replaced:  # a changed request renews nothing this run tracks
-            self._set_in_flight(run.sent_at)
+            self._set_in_flight(run, run.sent_at)
         reply = provider_call()
         try:
             run.reply = copy.deepcopy(reply)
@@ -886,19 +904,33 @@ class PromptCacheWarmer:
     def _with_aux_hooks(self, run: _Run, client: Any, kwargs: dict[str, Any], call: Callable[[], Any]) -> Any:
         """One keep-alive attempt between ``pre_auxiliary_call`` and ``post_auxiliary_call``
         (``aux_task="cache_warm"``), so observers that meter auxiliary spend see every refresh.
-        The observers read the request; the bytes sent are unchanged."""
-        from agent.auxiliary_hooks import run_with_aux_hooks
+        The observers read the request; the bytes sent are unchanged. A keep-alive refused at dispatch
+        reports its refusal with ``api_call_count=0``: it never reached the provider."""
+        from agent.auxiliary_hooks import finish_aux_call_hooks, start_aux_call_hooks
 
-        return run_with_aux_hooks(
-            call, aux_task="cache_warm",
+        hooks = start_aux_call_hooks(
+            aux_task="cache_warm",
             # The timer thread runs no turn: name the session the keep-alive bills, and its one request id.
             metadata={"api_request_id": run.request_id or f"cache-warm-{uuid.uuid4().hex}",
                       "session_id": str(run.billing.get("session_id") or "")},
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
-            # The hooks read the frozen copy the accounting books (set before the reply is returned).
-            api_mode=run.api_mode,
-            normalized=lambda message: self._hook_view(run, run.reply if run.reply is not None else message),
+            api_mode=run.api_mode, streaming=False,
         )
+        try:
+            response = call()
+        except _AdmissionRefused as exc:
+            if hooks is not None:
+                hooks.base["api_call_count"] = 0  # refused at dispatch: the attempt made no provider call
+            finish_aux_call_hooks(hooks, error=exc)
+            raise
+        except BaseException as exc:
+            finish_aux_call_hooks(hooks, error=exc)
+            raise
+        if hooks is not None:
+            # The hooks read the frozen copy the accounting books (set before the reply is returned).
+            finish_aux_call_hooks(hooks, response, normalized=self._hook_view(
+                run, run.reply if run.reply is not None else response))
+        return response
 
     @classmethod
     def _hook_view(cls, run: _Run, message: Any) -> tuple[Any, Any, Optional[dict[str, Any]]]:

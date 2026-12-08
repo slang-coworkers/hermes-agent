@@ -666,3 +666,95 @@ def test_a_replay_the_middleware_changed_schedules_no_further_keep_alive(priced,
     assert agent.session_estimated_cost_usd > 0
     assert warmer.status["state"] == "inactive"
     assert warmer.status["reason"] == "keep-alive request replaced by an llm_execution middleware"
+
+
+def test_a_keep_alive_refused_at_dispatch_reports_no_provider_call(priced, gate):
+    """A keep-alive refused at dispatch (a ``pre_auxiliary_call`` hook ran past the refresh deadline) never
+    reaches the provider: no SDK call, nothing reserved, and the ``post_auxiliary_call`` its attempt fires
+    says so (``api_call_count`` 0, no usage), so an observer counting provider attempts counts none."""
+    from hermes_cli import plugins as plugins_mod
+
+    _state, _seen, aux = gate
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+
+    def slow_hook(**kw):
+        run.refresh_deadline_at = 0.0  # the clock moved past the deadline while the hook ran
+
+    plugins_mod._plugin_manager._hooks.setdefault("pre_auxiliary_call", []).append(slow_hook)
+    _fire(warmer)
+    assert agent._anthropic_client.calls == []
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["api_call_count"] == 0 and post["usage"] is None and post["error"]
+    assert sum(kw["api_call_count"] for kw in aux) == 0
+
+
+@pytest.mark.parametrize("failure", ["uncopyable request", "client options"])
+def test_a_keep_alive_that_fails_before_its_send_reserves_nothing(priced, gate, failure):
+    """A keep-alive that fails before it is sent (a middleware added a member the request record cannot copy,
+    or the client's options raise) leaves the user turn's budget as it was (count and money): nothing was
+    sent, so nothing is reserved for later keep-alives to inherit, and warming stops on the failure."""
+    from hermes_cli import plugins as plugins_mod
+
+    agent = _agent()
+    if failure == "uncopyable request":
+        plugins_mod._plugin_manager._middleware["llm_execution"] = [
+            lambda request=None, next_call=None, **kw: next_call(dict(request, metadata={"lock": threading.Lock()}))]
+    else:
+        def broken_options(**kw):
+            raise RuntimeError("client options refused")
+
+        agent._anthropic_client.with_options = broken_options
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+    _fire(warmer)
+    assert agent._anthropic_client.calls == [] and warmer.last_sent_at is None
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
+    assert warmer.status["state"] == "inactive" and warmer.status["reason"].startswith("warm request failed")
+
+
+def test_an_older_keep_alive_returning_late_never_clears_a_newer_ones_in_flight_mark(priced):
+    """Keep-alive A is waiting for its reply when a new request arms run B, whose keep-alive B goes out and
+    marks itself in flight. A's reply then lands: A clears only a mark it set, so B's mark stays until B's own
+    reply lands (the next message's tier check still counts B's renewal)."""
+    agent = _agent()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    calls = [(threading.Event(), threading.Event()) for _ in range(2)]  # (entered, release) per send, in order
+    sends = iter(calls)
+
+    def create(**kw):
+        entered, release = next(sends)
+        entered.set()
+        assert release.wait(10)
+        return SimpleNamespace(usage=_Usage(3, 1, 119_997, 0), content=[], stop_reason="max_tokens")
+
+    agent._anthropic_client.messages = SimpleNamespace(create=create)
+    assert _arm(agent) is None
+    run_a = warmer._run
+    run_a.timer.cancel()
+    worker_a = threading.Thread(target=warmer._refresh, args=(run_a,))
+    worker_a.start()
+    assert calls[0][0].wait(10)
+    assert _arm(agent) is None  # the next request arms run B while A is in flight
+    run_b = warmer._run
+    assert run_b is not run_a
+    run_b.timer.cancel()
+    worker_b = threading.Thread(target=warmer._refresh, args=(run_b,))
+    worker_b.start()
+    try:
+        assert calls[1][0].wait(10)
+        mark_b = warmer.last_sent_at
+        assert mark_b is not None and mark_b == run_b.sent_at
+        calls[0][1].set()  # A's reply lands
+        worker_a.join(10)
+        assert warmer.last_sent_at == mark_b
+    finally:
+        for _entered, release in calls:
+            release.set()
+        worker_a.join(10)
+        worker_b.join(10)
+    assert warmer.last_sent_at is None
