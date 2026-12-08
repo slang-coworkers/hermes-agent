@@ -13,6 +13,7 @@ report a default-valued key present even if never written. The test asserts beha
 never source text.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -709,6 +710,71 @@ def test_mem_f43_wiki_skill_seed_never_blocks_on_a_fifo_named_like_a_flat_skill(
         pytest.fail("the activation blocked opening the FIFO")
     assert len(outcome) == 1 and "not a readable skill file" in outcome[0], outcome
     assert not (home / "skills" / "research" / "llm-wiki").exists()
+
+
+def _activate_in_thread(loaded, home):
+    """Run the seed on a thread (a FIFO read would block it); ``(outcome, unblock)`` where ``outcome`` is
+    ``["installed" | "kept" | <RuntimeError text>]`` once it returns within 30 s."""
+    import threading
+
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    outcome = []
+
+    def activate():
+        token = set_hermes_home_override(str(home))
+        try:
+            outcome.append("installed" if loaded.module._ensure_wiki_skill() else "kept")
+        except RuntimeError as exc:
+            outcome.append(str(exc))
+        finally:
+            reset_hermes_home_override(token)
+
+    worker = threading.Thread(target=activate, daemon=True)
+    worker.start()
+    worker.join(30)
+    if worker.is_alive():  # unblock the reader so the test process can end
+        for fifo in (home / "skills").rglob("llm-wiki.md"):
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        pytest.fail("the activation blocked on a FIFO")
+    return outcome
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_mem_f43_wiki_skill_seed_never_blocks_on_a_fifo_beside_an_installed_copy(tmp_path, monkeypatch):
+    """A FIFO named ``llm-wiki.md`` beside a real copy makes two same-tier candidates, which core compares by
+    reading both: the seed checks every candidate's type first, so it fails at once naming the FIFO (it never
+    waits for a writer) and leaves the real copy as it is."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    home = tmp_path / "orch"
+    edited = home / "skills" / "research" / "llm-wiki"
+    edited.mkdir(parents=True)
+    (edited / "SKILL.md").write_text("---\nname: llm-wiki\ndescription: operator copy\n---\nlocal\n", encoding="utf-8")
+    os.mkfifo(home / "skills" / "llm-wiki.md")
+    outcome = _activate_in_thread(loaded, home)
+    assert len(outcome) == 1 and "not a readable skill file" in outcome[0], outcome
+    assert "operator copy" in (edited / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_mem_f43_wiki_skill_seed_takes_back_its_copy_when_a_fifo_appears_at_the_publish(tmp_path, monkeypatch):
+    """A FIFO named ``llm-wiki.md`` that appears right after the publish is seen by the post-publish check by
+    type, before core reads it: the seed fails at once, and the copy it just published is taken back."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    real = loaded.module._rename_noreplace
+
+    def publish_then_fifo(src, dst):
+        real(src, dst)
+        os.mkfifo(home / "skills" / "llm-wiki.md")
+
+    monkeypatch.setattr(loaded.module, "_rename_noreplace", publish_then_fifo)
+    outcome = _activate_in_thread(loaded, home)
+    assert len(outcome) == 1 and "taken back" in outcome[0] and "not a readable skill file" in outcome[0], outcome
+    assert not (home / "skills" / "research" / "llm-wiki").exists()
+    assert [p for p in (home / "skills").iterdir() if p.name.startswith(".llm-wiki-seed-")] == []
 
 
 def test_mem_f43_wiki_skill_seed_installs_a_copy_core_resolves_and_is_idempotent(tmp_path, monkeypatch):

@@ -758,16 +758,36 @@ def _tree_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def _refuse_non_file_wiki_candidates(skills_dir: Path) -> None:
+    """Raise when a path core may take as an ``llm-wiki`` candidate in ``skills_dir`` (a flat ``llm-wiki.md``
+    anywhere, or the ``SKILL.md`` of a dir named ``llm-wiki``) is not a regular file. Core compares same-tier
+    candidates by reading their bytes before compose can check the one it picks, and a FIFO there would block
+    that read: so the type of every such path is checked first, by stat, never by an open."""
+    paths = [*skills_dir.rglob(f"{_WIKI_SKILL}.md"), *(d / "SKILL.md" for d in skills_dir.rglob(_WIKI_SKILL))]
+    for path in paths:
+        try:
+            regular = stat.S_ISREG(os.stat(path).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # no candidate there (a dir without SKILL.md, a plain file named llm-wiki)
+        except OSError:
+            regular = False
+        if not regular:
+            raise RuntimeError(f"llm-wiki has a candidate at {path} in {skills_dir}, which is not a readable skill "
+                               "file: remove it so the official copy can be installed")
+
+
 def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
     """The active ``llm-wiki`` skill dir in ``skills_dir``, resolved by core's published ``locate_skill`` (its
     scanner exclusions: dot, dependency and support dirs, so ``x/references/llm-wiki`` is no skill).
-    ``None`` when there is none; raises when core refuses to pick one (a same-tier collision) or the one it
-    picks is not a readable skill file."""
+    ``None`` when there is none; raises when a candidate is not a regular file (checked before core reads
+    any), when core refuses to pick one (a same-tier collision) or the one it picks is not a readable skill
+    file."""
     from tools.skills_tool import locate_skill, skill_search_dirs
 
     roots = [(tier, Path(d)) for tier, d in skill_search_dirs()[0] if Path(d) == skills_dir]
     if not roots or not skills_dir.is_dir():
         return None
+    _refuse_non_file_wiki_candidates(skills_dir)
     error, skill_dir, skill_md = locate_skill(_WIKI_SKILL, None, roots)
     if skill_md is not None:
         # Only a regular, readable skill file is an installed copy. Anything else core takes as the candidate (a
@@ -779,7 +799,10 @@ def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
             if readable:
                 fd = os.open(skill_md, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
                 try:
-                    os.read(fd, 1)
+                    # The path may have changed between the stat and the open: the opened file must be one too.
+                    readable = stat.S_ISREG(os.fstat(fd).st_mode)
+                    if readable:
+                        os.read(fd, 1)
                 finally:
                     os.close(fd)
         except OSError:
