@@ -1,4 +1,4 @@
-# UPG-F71 core paths changed bf0203a7→5969e4e6 ∪ a6d60eda→candidate (ADR §D2 rule 1-4).
+# UPG-F71 core paths changed bf0203a7→b4d74547 ∪ a6d60eda→candidate (ADR §D2 rule 1-4).
 # Carried paths keep their UPG-F68/F69 authority; UPG-F71's own reason follows `;`.
 key	authority	disposition
 agent/api_request_hooks.py	owner ruling 2026-11-21 14:36Z (AskUserQuestion, COST-F31): Yes, fork only - the core change in the fork, and the AI service's reported price for calls Hermes cannot price, on the listed host only (CORE-CHANGE; record: website/docs/developer-guide/plugins/nv-cost-cap.md, Core change (COST-F31))	replay

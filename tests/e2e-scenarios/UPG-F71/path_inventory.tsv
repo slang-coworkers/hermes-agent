@@ -903,6 +903,7 @@ A	tests/plugins/test_nv_coworker_compose_yaml_compat_unit.py	in-surface	replay	F
 A	tests/plugins/test_nv_delivery_redrive_bind.py	in-surface	replay	F68+UPG-F69	D-6 msg 888 + E4′ d3c4f3ff + E4″ 31ef5b36 (architect msg 82 + E4″.4) (UPG-F69 D-6)
 A	tests/plugins/test_nv_delivery_redrive_safety.py	in-surface	replay	F68+UPG-F69	D-6 msg 888 + E4′ d3c4f3ff + E4″ 31ef5b36 (architect msg 82 + E4″.4) (UPG-F69 D-6)
 A	tests/plugins/test_nv_fleet_gates_acceptance.py	in-surface	replay	F68	
+A	tests/plugins/test_nv_fleet_gates_critique_texts.py	in-surface	new	WF-A	owner ruling 2026-12-05: WF A critique-before-send binds the verdict to the posted text digest (Astra MR !214)
 A	tests/plugins/test_nv_fleet_gates_generic_modules.py	in-surface	new	UNIFY-F70	request msg 26 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D2, the common nv-* plugins reconcile
 A	tests/plugins/test_nv_fleet_gates_iso_f10a_acceptance.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_fleet_gates_learnings.py	in-surface	new	LEARN-F71	owner approval: the shared-learnings build in the common nv-fleet-gates plugin, off by default
