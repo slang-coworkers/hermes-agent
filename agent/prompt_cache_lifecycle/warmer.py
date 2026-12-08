@@ -848,21 +848,29 @@ class PromptCacheWarmer:
         if callable(with_options):
             client = with_options(max_retries=0, timeout=WARM_REQUEST_TIMEOUT_S)
         if run.api_mode == "chat_completions":
-            return self._with_aux_hooks(
-                run, client, kwargs, lambda: self._dispatch(run, lambda: client.chat.completions.create(**kwargs)))
-        from agent.anthropic_adapter import create_anthropic_message
+            def prepare() -> Callable[[], Any]:
+                create = client.chat.completions.create
+                return lambda: create(**kwargs)
+        else:
+            from agent.anthropic_adapter import create_anthropic_message, sanitize_anthropic_kwargs
 
-        return self._with_aux_hooks(
-            run, client, kwargs,
-            lambda: self._dispatch(run, lambda: create_anthropic_message(
-                client, kwargs, log_prefix=self._prefix(), prefer_stream=False)),
-        )
+            def prepare() -> Callable[[], Any]:
+                # The adapter's local work (its kwargs guard, the SDK method lookup) runs here, before the
+                # send commits; it is idempotent, so the adapter repeating it in the send changes nothing.
+                sanitize_anthropic_kwargs(kwargs, log_prefix=self._prefix())
+                if not callable(client.messages.create):
+                    raise TypeError("the Anthropic client has no callable messages.create")
+                return lambda: create_anthropic_message(client, kwargs, log_prefix=self._prefix(), prefer_stream=False)
 
-    def _dispatch(self, run: _Run, provider_call: Callable[[], Any]) -> Any:
+        return self._with_aux_hooks(run, client, kwargs, lambda: self._dispatch(run, prepare))
+
+    def _dispatch(self, run: _Run, prepare: Callable[[], Callable[[], Any]]) -> Any:
         """The provider call itself, after the ``pre_auxiliary_call`` hooks: admission is checked once more
         (a slow hook may have outlasted the deadline or seen the run cancelled; refused, the reservation is
-        given back and nothing is sent), then the send time and, for the unchanged replay, the in-flight mark
-        are set, and the reply is frozen (a middleware returning it may change it in place)."""
+        given back and nothing is sent), then ``prepare`` does the call's local work and returns the provider
+        call (a failure there sends nothing: the run is not marked sent, so its reservation is given back and
+        its post hook counts no provider call), then the send time and, for the unchanged replay, the
+        in-flight mark are set, and the reply is frozen (a middleware returning it may change it in place)."""
         with self._lock:
             reason = None
             if self._run is not run or run.cancelled:
@@ -880,6 +888,7 @@ class PromptCacheWarmer:
                 run.refused = True
         if run.refused:
             raise _AdmissionRefused()
+        provider_call = prepare()
         run.sent, run.sent_at = True, time.time()
         if not run.replaced:  # a changed request renews nothing this run tracks
             self._set_in_flight(run, run.sent_at)
@@ -904,8 +913,8 @@ class PromptCacheWarmer:
     def _with_aux_hooks(self, run: _Run, client: Any, kwargs: dict[str, Any], call: Callable[[], Any]) -> Any:
         """One keep-alive attempt between ``pre_auxiliary_call`` and ``post_auxiliary_call``
         (``aux_task="cache_warm"``), so observers that meter auxiliary spend see every refresh.
-        The observers read the request; the bytes sent are unchanged. A keep-alive refused at dispatch
-        reports its refusal with ``api_call_count=0``: it never reached the provider."""
+        The observers read the request; the bytes sent are unchanged. A keep-alive refused at dispatch, or
+        one whose local preparation failed, reports ``api_call_count=0``: it never reached the provider."""
         from agent.auxiliary_hooks import finish_aux_call_hooks, start_aux_call_hooks
 
         hooks = start_aux_call_hooks(
@@ -918,12 +927,10 @@ class PromptCacheWarmer:
         )
         try:
             response = call()
-        except _AdmissionRefused as exc:
-            if hooks is not None:
-                hooks.base["api_call_count"] = 0  # refused at dispatch: the attempt made no provider call
-            finish_aux_call_hooks(hooks, error=exc)
-            raise
         except BaseException as exc:
+            if hooks is not None and not run.sent:
+                # Refused at dispatch, or failed in its local preparation: the attempt made no provider call.
+                hooks.base["api_call_count"] = 0
             finish_aux_call_hooks(hooks, error=exc)
             raise
         if hooks is not None:

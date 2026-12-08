@@ -717,6 +717,41 @@ def test_a_keep_alive_that_fails_before_its_send_reserves_nothing(priced, gate, 
     assert warmer.status["state"] == "inactive" and warmer.status["reason"].startswith("warm request failed")
 
 
+@pytest.mark.parametrize("api_mode", ["anthropic_messages", "chat_completions"])
+def test_a_keep_alive_whose_local_preparation_fails_reserves_nothing_and_reports_no_provider_call(
+        priced, gate, api_mode):
+    """The SDK method lookup is the keep-alive's local work, done after the ``pre_auxiliary_call`` hooks and
+    before the send commits: when it fails, nothing reached the provider, so nothing stays reserved, no
+    in-flight mark is set, and the attempt's ``post_auxiliary_call`` counts no provider call."""
+    from hermes_cli import plugins as plugins_mod
+
+    _state, _seen, aux = gate
+    pre = []
+    plugins_mod._plugin_manager._hooks.setdefault("pre_auxiliary_call", []).append(lambda **kw: pre.append(kw))
+
+    class _NoMethod:
+        @property
+        def create(self):
+            raise RuntimeError("SDK method unavailable")
+
+    agent = _agent(api_mode=api_mode)
+    if api_mode == "chat_completions":
+        agent._anthropic_client.chat = SimpleNamespace(completions=_NoMethod())
+        agent.client = agent._anthropic_client
+    else:
+        agent._anthropic_client.messages = _NoMethod()
+    warmer = pcw.get_prompt_cache_warmer(agent)
+    assert _arm(agent) is None
+    run = warmer._run
+    _fire(warmer)
+    assert pre, "the pre_auxiliary_call hooks ran: the failure is in the send's own preparation"
+    assert agent._anthropic_client.calls == [] and warmer.last_sent_at is None and not run.sent
+    assert (run.budget.used, run.budget.spent_usd, run.tool_warms, run.tool_spent_usd) == (0, 0.0, 0, 0.0)
+    (post,) = [kw for kw in aux if kw["aux_task"] == "cache_warm"]
+    assert post["api_call_count"] == 0 and post["usage"] is None and post["error"]
+    assert warmer.status["state"] == "inactive" and warmer.status["reason"].startswith("warm request failed")
+
+
 def test_an_older_keep_alive_returning_late_never_clears_a_newer_ones_in_flight_mark(priced):
     """Keep-alive A is waiting for its reply when a new request arms run B, whose keep-alive B goes out and
     marks itself in flight. A's reply then lands: A clears only a mark it set, so B's mark stays until B's own
