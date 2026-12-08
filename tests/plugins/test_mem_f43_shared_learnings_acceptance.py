@@ -14,6 +14,7 @@ never source text.
 """
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -656,9 +657,10 @@ def test_mem_f43_no_replace_rename_refuses_any_existing_destination(tmp_path, mo
     assert (tmp_path / "fresh" / "f").is_file() and not src.exists()
 
 
-def test_mem_f43_wiki_skill_seed_ignores_a_directory_named_like_a_flat_skill(tmp_path, monkeypatch):
-    """A directory at ``skills/llm-wiki.md`` is no installed copy (only a regular, readable skill file is):
-    the official copy is installed."""
+def test_mem_f43_wiki_skill_seed_refuses_a_directory_named_like_a_flat_skill(tmp_path, monkeypatch):
+    """A directory at ``skills/llm-wiki.md`` is no installed copy, but core admits it as a candidate: an official
+    copy installed beside it would never resolve (core refuses a same-tier collision). The seed fails naming it,
+    and installs nothing."""
     loaded = _load_compose(tmp_path, monkeypatch)
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -666,7 +668,93 @@ def test_mem_f43_wiki_skill_seed_ignores_a_directory_named_like_a_flat_skill(tmp
     (home / "skills" / "llm-wiki.md").mkdir(parents=True)
     token = set_hermes_home_override(str(home))
     try:
-        assert loaded.module._ensure_wiki_skill() is True
+        with pytest.raises(RuntimeError, match="not a readable skill file"):
+            loaded.module._ensure_wiki_skill()
     finally:
         reset_hermes_home_override(token)
-    assert (home / "skills" / "research" / "llm-wiki" / "SKILL.md").is_file()
+    assert not (home / "skills" / "research" / "llm-wiki").exists()
+    assert (home / "skills" / "llm-wiki.md").is_dir()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_mem_f43_wiki_skill_seed_never_blocks_on_a_fifo_named_like_a_flat_skill(tmp_path, monkeypatch):
+    """A FIFO at ``skills/llm-wiki.md`` is checked by type before anything opens it: the activation fails at
+    once naming it (it never waits for a writer), and installs nothing."""
+    import threading
+
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    os.mkfifo(home / "skills" / "llm-wiki.md")
+    outcome = []
+
+    def activate():
+        token = set_hermes_home_override(str(home))
+        try:
+            loaded.module._ensure_wiki_skill()
+            outcome.append("installed")
+        except RuntimeError as exc:
+            outcome.append(str(exc))
+        finally:
+            reset_hermes_home_override(token)
+
+    worker = threading.Thread(target=activate, daemon=True)
+    worker.start()
+    worker.join(30)
+    if worker.is_alive():  # unblock the reader so the test process can end
+        fd = os.open(home / "skills" / "llm-wiki.md", os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        pytest.fail("the activation blocked opening the FIFO")
+    assert len(outcome) == 1 and "not a readable skill file" in outcome[0], outcome
+    assert not (home / "skills" / "research" / "llm-wiki").exists()
+
+
+def test_mem_f43_wiki_skill_seed_installs_a_copy_core_resolves_and_is_idempotent(tmp_path, monkeypatch):
+    """The installed copy is the one core resolves for the bare name (``skill_view("llm-wiki")`` loads it), and
+    a second activation installs nothing more."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools.skills_tool import skill_view
+
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    token = set_hermes_home_override(str(home))
+    try:
+        assert loaded.module._ensure_wiki_skill() is True
+        view = json.loads(skill_view("llm-wiki", preprocess=False))
+        assert loaded.module._ensure_wiki_skill() is False
+    finally:
+        reset_hermes_home_override(token)
+    installed = home / "skills" / "research" / "llm-wiki"
+    assert view.get("success") is True and Path(view["skill_dir"]).resolve() == installed.resolve(), view
+    assert _llm_wiki_copies(home) == [installed]
+
+
+def test_mem_f43_wiki_skill_seed_takes_back_a_copy_core_does_not_resolve(tmp_path, monkeypatch):
+    """A published copy core then refuses to resolve (here: a same-tier collision reported after the publish)
+    is taken back and the seed fails: it never reports an install the fold job cannot load."""
+    loaded = _load_compose(tmp_path, monkeypatch)
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+
+    real = loaded.module._active_wiki_copy
+    calls = []
+
+    def collides_after_publish(skills_dir):
+        calls.append(skills_dir)
+        if len(calls) == 1:
+            return real(skills_dir)
+        raise RuntimeError(f"llm-wiki is ambiguous in {skills_dir}: two candidates")
+
+    monkeypatch.setattr(loaded.module, "_active_wiki_copy", collides_after_publish)
+    home = tmp_path / "orch"
+    (home / "skills").mkdir(parents=True)
+    token = set_hermes_home_override(str(home))
+    try:
+        with pytest.raises(RuntimeError, match="taken back"):
+            loaded.module._ensure_wiki_skill()
+    finally:
+        reset_hermes_home_override(token)
+    assert not (home / "skills" / "research" / "llm-wiki").exists()
+    assert [p for p in (home / "skills").iterdir() if p.name.startswith(".llm-wiki-seed-")] == []

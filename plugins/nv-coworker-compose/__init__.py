@@ -761,7 +761,8 @@ def _tree_digest(root: Path) -> str:
 def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
     """The active ``llm-wiki`` skill dir in ``skills_dir``, resolved by core's published ``locate_skill`` (its
     scanner exclusions: dot, dependency and support dirs, so ``x/references/llm-wiki`` is no skill).
-    ``None`` when there is none; raises when core refuses to pick one (a same-tier collision)."""
+    ``None`` when there is none; raises when core refuses to pick one (a same-tier collision) or the one it
+    picks is not a readable skill file."""
     from tools.skills_tool import locate_skill, skill_search_dirs
 
     roots = [(tier, Path(d)) for tier, d in skill_search_dirs()[0] if Path(d) == skills_dir]
@@ -769,15 +770,23 @@ def _active_wiki_copy(skills_dir: Path) -> Optional[Path]:
         return None
     error, skill_dir, skill_md = locate_skill(_WIKI_SKILL, None, roots)
     if skill_md is not None:
-        # Only a regular, readable skill file is an installed copy (a directory named ``llm-wiki.md`` is not).
+        # Only a regular, readable skill file is an installed copy. Anything else core takes as the candidate (a
+        # directory or a FIFO named ``llm-wiki.md``: core admits a flat candidate of any type) would sit beside
+        # an installed copy, and core would then refuse to pick one, or block reading it: the seed refuses
+        # instead. The type is checked before any open, so a FIFO never blocks the activation.
         try:
-            with open(skill_md, "rb") as fh:
-                fh.read(1)
             readable = stat.S_ISREG(os.stat(skill_md).st_mode)
+            if readable:
+                fd = os.open(skill_md, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    os.read(fd, 1)
+                finally:
+                    os.close(fd)
         except OSError:
             readable = False
         if not readable:
-            return None
+            raise RuntimeError(f"llm-wiki resolves to {skill_md} in {skills_dir}, which is not a readable skill "
+                               "file: remove it so the official copy can be installed")
         return skill_dir if skill_dir is not None else skill_md.parent
     try:
         refused = bool(json.loads(error or "{}").get("matches"))  # a collision lists its candidates
@@ -800,8 +809,9 @@ def _ensure_wiki_skill() -> bool:
     An active copy, found before or by the publish, is success and stays as is, so an
     operator-edited copy is never moved or replaced. An install path occupied by anything
     that is not an active ``llm-wiki`` (an empty dir included) raises. The staged copy is
-    verified against the official copy by content hash before it is published. Cores that still bundle it need
-    nothing here."""
+    verified against the official copy by content hash before it is published, and the published copy must be
+    the one core then resolves for the bare name (else it is taken back and the seed fails). Cores that still
+    bundle it need nothing here."""
     from tools.skills_tool import skill_search_dirs
     skills_dir = Path(skill_search_dirs()[1])
     with _skill_publication_lock(skills_dir, _WIKI_SKILL):
@@ -831,6 +841,17 @@ def _ensure_wiki_skill() -> bool:
                 raise RuntimeError(
                     f"llm-wiki install path {dest} is occupied by something that is not an active llm-wiki skill"
                 ) from None
+            # Installed only once core resolves the bare name to this copy: another same-tier candidate (core
+            # admits a flat ``llm-wiki.md`` of any type) makes it refuse to pick one. Then the copy is taken
+            # back (it is the one just published, under the lock) and the seed fails, never reports success.
+            try:
+                active, why = _active_wiki_copy(skills_dir), None
+            except RuntimeError as exc:
+                active, why = None, str(exc)
+            if active != dest:
+                os.rename(dest, staged)
+                raise RuntimeError(f"llm-wiki installed at {dest} is not the copy core resolves for "
+                                   f"'{_WIKI_SKILL}' ({why or f'it resolves {active}'}); the copy was taken back")
             return True
         finally:
             shutil.rmtree(staging, ignore_errors=True)
