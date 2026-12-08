@@ -67,13 +67,19 @@ def _ensure_schema(conn) -> None:
         "amount_usd REAL NOT NULL DEFAULT 0, priced INTEGER NOT NULL DEFAULT 1, "
         "PRIMARY KEY (session_id, api_request_id))"
     )
-    # Live charges core's usage row does not show yet (prompt-cache keep-alives), oldest first by rowid.
-    # ``expect``: the durable cache_warm total at which this charge has certainly landed.
+    # Live charges core's usage rows may not show yet (prompt-cache keep-alives), one per request id.
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS live_charges ("
-        "session_id TEXT NOT NULL, api_request_id TEXT NOT NULL, "
-        "amount_usd REAL NOT NULL, expect_usd REAL NOT NULL, "
+        "CREATE TABLE IF NOT EXISTS live_pending ("
+        "session_id TEXT NOT NULL, api_request_id TEXT NOT NULL, amount_usd REAL NOT NULL, "
         "UNIQUE (session_id, api_request_id))"
+    )
+    # Per session: the durable cache_warm total the pending charges sit on (``base_usd``), the last durable
+    # cache_warm total read (``seen_usd``), the largest reconciled spend read (``recon_usd``) and the pending
+    # amount the last settlement counted on top of it (``unlanded_usd``).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS live_landing ("
+        "session_id TEXT PRIMARY KEY, base_usd REAL, seen_usd REAL, recon_usd REAL, "
+        "unlanded_usd REAL NOT NULL DEFAULT 0)"
     )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS cap_state ("
@@ -247,19 +253,53 @@ def record_call(session_id: str, api_request_id: str, amount_usd: float, priced:
 _LANDED_EPS = 1e-9
 
 
-def _settle_live(conn, session_id: str, reconciled: float, durable_warm: Optional[float]) -> float:
-    """Retire the pending live charges the durable cache_warm total now shows, then raise effective spend to
-    ``max(previous, reconciled + still-pending)`` and return it (inside the caller's transaction).
+def _settle_live(conn, session_id: str, reconciled: Optional[float], durable_warm: Optional[float]) -> float:
+    """Count the pending live charges the durable cache_warm total does not show yet, then raise effective spend
+    to ``max(previous, reconciled + not yet landed)`` and return it (inside the caller's transaction).
 
-    Keep-alive rows land in the order they were charged, so a charge has landed once the durable total
-    reaches its ``expect``. ``durable_warm=None`` (unreadable) retires nothing: a charge stays counted
-    until its row is seen."""
-    if durable_warm is not None:
-        conn.execute("DELETE FROM live_charges WHERE session_id = ? AND expect_usd <= ?",
-                     (session_id, durable_warm + _LANDED_EPS))
-    pending = conn.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM live_charges WHERE session_id = ?",
-                           (session_id,)).fetchone()[0]
-    value = _sanitize(reconciled) + float(pending or 0.0)
+    The pending charges are one pool on the durable cache_warm total read when the first of them was booked
+    (``base``): whatever that total has grown by since is what of the pool has landed, in any order (one charge
+    never retires another), and the pool is retired once all of it has.
+
+    The reconciled spend and the durable cache_warm total are used as the pair read together: when either is
+    unreadable (``None``), the last pair read stands (a fresh total beside a stale one would count a landed
+    charge twice, or not at all), and a fresh reconciled total alone only sets a floor. Before any pair was
+    read, the effective spend less the pending amount it already counts stands in for the reconciled spend
+    (never the effective spend itself, which would count the pending charges twice). A reconciled spend lower
+    than one read before (a degraded read returns 0.0) never lowers it."""
+    row = conn.execute("SELECT base_usd, seen_usd, recon_usd, unlanded_usd FROM live_landing WHERE session_id = ?",
+                       (session_id,)).fetchone()
+    base, seen, recon, counted = row if row else (None, None, None, 0.0)
+    floor = 0.0
+    if reconciled is not None and durable_warm is not None:
+        seen = _sanitize(durable_warm)
+        recon = max(recon if recon is not None else 0.0, _sanitize(reconciled))
+    elif reconciled is not None:
+        floor = _sanitize(reconciled)
+    if recon is not None:
+        spent = recon
+    else:
+        prev = conn.execute("SELECT effective_usd FROM cap_state WHERE session_id = ?", (session_id,)).fetchone()
+        spent = max(0.0, (float(prev[0]) if prev else 0.0) - float(counted or 0.0))
+    pending = float(conn.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM live_pending WHERE session_id = ?",
+                                 (session_id,)).fetchone()[0] or 0.0)
+    if base is None and seen is not None:
+        # The pool starts on the last total read (booked before any was read: on the first one read, so a
+        # charge that landed meanwhile stays counted, never dropped).
+        base = seen
+    landed = max(0.0, seen - base) if seen is not None and base is not None else 0.0
+    if pending <= landed + _LANDED_EPS:
+        conn.execute("DELETE FROM live_pending WHERE session_id = ?", (session_id,))
+        base, unlanded = None, 0.0
+    else:
+        unlanded = pending - landed
+    conn.execute(
+        "INSERT INTO live_landing (session_id, base_usd, seen_usd, recon_usd, unlanded_usd) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_id) DO UPDATE SET base_usd = excluded.base_usd, seen_usd = excluded.seen_usd, "
+        "recon_usd = excluded.recon_usd, unlanded_usd = excluded.unlanded_usd",
+        (session_id, base, seen, recon, unlanded),
+    )
+    value = max(_sanitize(spent) + unlanded, floor)
     conn.execute(
         "INSERT INTO cap_state (session_id, effective_usd) VALUES (?, ?) "
         "ON CONFLICT(session_id) DO UPDATE SET effective_usd = MAX(cap_state.effective_usd, excluded.effective_usd)",
@@ -269,22 +309,21 @@ def _settle_live(conn, session_id: str, reconciled: float, durable_warm: Optiona
     return float(row[0]) if row else value
 
 
-def settle_effective(session_id: str, reconciled: float, durable_warm: Optional[float]) -> float:
+def settle_effective(session_id: str, reconciled: Optional[float], durable_warm: Optional[float]) -> float:
     """The reconcile's bump: effective spend is at least the reconciled total plus every live charge whose
     durable row has not landed yet (never only ``max(previous, reconciled)``, which drops a pending charge
     once unrelated durable spend overtakes it). Returns the effective spend."""
     return _in_tx(lambda conn: _settle_live(conn, session_id, reconciled, durable_warm))
 
 
-def record_live_charge(session_id: str, api_request_id: str, amount_usd: float, reconciled_usd: float,
+def record_live_charge(session_id: str, api_request_id: str, amount_usd: float, reconciled_usd: Optional[float],
                        durable_warm_usd: Optional[float]) -> float:
     """Book one priced live charge the reconcile cannot see yet (a prompt-cache keep-alive, whose usage row
     core queues only after the call) and return the effective spend.
 
-    One transaction: the call row under its request id and, only when that id is new, a pending entry whose
-    ``expect`` is the durable cache_warm total plus every amount pending then (its own included), so it is
-    retired only once its own row has landed; then the effective spend is settled as ``reconciled +
-    pending``. A re-delivered id changes nothing.
+    One transaction: the call row under its request id and, only when that id is new, a pending charge in
+    the session's pool (see :func:`_settle_live`); then the effective spend is settled as ``reconciled + not
+    yet landed``. A re-delivered id changes nothing. ``reconciled_usd=None``: the reconcile was unreadable.
     """
     amount = _sanitize(amount_usd)
 
@@ -294,18 +333,8 @@ def record_live_charge(session_id: str, api_request_id: str, amount_usd: float, 
             (session_id, api_request_id, amount),
         )
         if cur.rowcount == 1:
-            if durable_warm_usd is not None:
-                conn.execute("DELETE FROM live_charges WHERE session_id = ? AND expect_usd <= ?",
-                             (session_id, durable_warm_usd + _LANDED_EPS))
-            pending = conn.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM live_charges WHERE session_id = ?",
-                                   (session_id,)).fetchone()[0]
-            # Unreadable durable total: the charge is never retired by a guess (math.inf expect).
-            expect = (math.inf if durable_warm_usd is None
-                      else _sanitize(durable_warm_usd) + float(pending or 0.0) + amount)
-            conn.execute(
-                "INSERT INTO live_charges (session_id, api_request_id, amount_usd, expect_usd) VALUES (?, ?, ?, ?)",
-                (session_id, api_request_id, amount, expect),
-            )
+            conn.execute("INSERT OR IGNORE INTO live_pending (session_id, api_request_id, amount_usd) VALUES (?, ?, ?)",
+                         (session_id, api_request_id, amount))
         return _settle_live(conn, session_id, reconciled_usd, durable_warm_usd)
 
     return _in_tx(_tx)

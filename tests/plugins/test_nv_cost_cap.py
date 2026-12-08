@@ -684,3 +684,103 @@ def test_a_pending_keep_alive_charge_survives_later_unrelated_durable_spend(tmp_
             seed_usage(s, "s", estimated_cost_usd=landed, task="cache_warm", **route)
         loaded.module._session_stopped("s", today="2026-01-01")
         assert abs(loaded.module.session_spend("s") - (12.0 + a + b)) < 1e-9
+
+
+_ROUTE = {"model": "m", "billing_provider": "p", "api_call_count": 1, "input_tokens": 10}
+
+
+def _durable_session(tmp_path, monkeypatch, usd=10.0):
+    """nv-cost-cap on a state.db holding ``usd`` of session ``s``'s spend, none of it keep-alives."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session, seed_usage
+
+    hermes_home, _manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_session(s, "s", "cli")
+        seed_usage(s, "s", estimated_cost_usd=usd, **_ROUTE)
+    return hermes_home, loaded
+
+
+def _land(hermes_home, usd):
+    """Core's queued cache_warm usage row for one keep-alive lands in state.db."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_usage
+
+    with open_persistence(profile_scope(home=hermes_home)) as s:
+        seed_usage(s, "s", estimated_cost_usd=usd, task="cache_warm", **_ROUTE)
+
+
+def _keep_alive(loaded, request_id, usd):
+    return loaded.module._post_auxiliary_call(
+        session_id="s", aux_task="cache_warm", api_request_id=request_id, usage={"core_cost": usd})
+
+
+def _pending(loaded):
+    conn = loaded.module.store._conn()
+    try:
+        return conn.execute("SELECT api_request_id FROM live_pending WHERE session_id = 's'").fetchall()
+    finally:
+        conn.close()
+
+
+def test_keep_alive_rows_landing_out_of_order_count_each_charge_once(tmp_path, monkeypatch):
+    """$10 durable; keep-alives A ($2) and B ($3) are charged; B's row lands first, then A's. Effective spend is
+    $15 at every step: B's $3 landing never retires A's $2 (which left B counted twice and pinned $16)."""
+    home, loaded = _durable_session(tmp_path, monkeypatch)
+    assert loaded.module._refresh_effective("s") == 10.0
+    assert _keep_alive(loaded, "a", 2.0) == 12.0
+    assert _keep_alive(loaded, "b", 3.0) == 15.0
+    _land(home, 3.0)
+    assert loaded.module._refresh_effective("s") == 15.0
+    _land(home, 2.0)
+    assert loaded.module._refresh_effective("s") == 15.0
+    assert _pending(loaded) == []
+
+
+def test_a_failed_reconcile_during_a_keep_alive_charge_counts_the_pending_charges_once(tmp_path, monkeypatch):
+    """$10 durable and A's $1 pending; the reconcile raises while B's $1 is charged. B settles on the last
+    reconciled $10 plus both pending charges ($12), never on the effective $11 that already holds A plus both
+    again ($13), and stays $12 after the reconcile recovers and as both rows land."""
+    import sqlite3 as _sqlite3
+
+    home, loaded = _durable_session(tmp_path, monkeypatch)
+    assert loaded.module._refresh_effective("s") == 10.0
+    assert _keep_alive(loaded, "a", 1.0) == 11.0
+    real = loaded.module.policy.reconcile_session
+
+    def locked(*a, **k):
+        raise _sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(loaded.module.policy, "reconcile_session", locked)
+    assert _keep_alive(loaded, "b", 1.0) == 12.0
+    monkeypatch.setattr(loaded.module.policy, "reconcile_session", real)
+    assert loaded.module._refresh_effective("s") == 12.0
+    for usd in (1.0, 1.0):
+        _land(home, usd)
+        assert loaded.module._refresh_effective("s") == 12.0
+    assert _pending(loaded) == []
+
+
+def test_a_keep_alive_charged_while_the_durable_total_is_unreadable_retires_once_its_row_lands(tmp_path, monkeypatch):
+    """The durable cache_warm total cannot be read while A's $1 is charged (the gate before the send read it):
+    A stays pending, and once its row lands and the total reads again it is retired, so spend is $11 once, not
+    the $12 a charge that never retires pins."""
+    home, loaded = _durable_session(tmp_path, monkeypatch)
+    assert loaded.module._refresh_effective("s") == 10.0  # the llm_execution gate right before the send
+    real = loaded.module.policy.durable_warm_spend
+    monkeypatch.setattr(loaded.module.policy, "durable_warm_spend", lambda *a, **k: None)
+    assert _keep_alive(loaded, "a", 1.0) == 11.0
+    _land(home, 1.0)
+    assert loaded.module._refresh_effective("s") == 11.0  # still unreadable: A stays counted, once
+    monkeypatch.setattr(loaded.module.policy, "durable_warm_spend", real)
+    assert loaded.module._refresh_effective("s") == 11.0
+    assert _pending(loaded) == []
+
+
+def test_a_degraded_reconcile_read_never_hides_a_new_keep_alive_charge(tmp_path, monkeypatch):
+    """The reconcile reads $10, then a degraded read returns 0.0 while A's $1 is charged: A is counted on the
+    $10 already read ($11), not lost under it."""
+    _home, loaded = _durable_session(tmp_path, monkeypatch)
+    assert loaded.module._refresh_effective("s") == 10.0
+    monkeypatch.setattr(loaded.module.policy, "reconcile_session", lambda *a, **k: 0.0)
+    assert _keep_alive(loaded, "a", 1.0) == 11.0

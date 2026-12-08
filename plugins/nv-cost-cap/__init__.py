@@ -506,8 +506,9 @@ def _post_auxiliary_call(session_id=None, aux_task=None, api_request_id=None, us
         try:
             reconciled = policy.reconcile_session(session_id, state_db_path=_state_db_path())
         except Exception:
+            # Settled on the last reconciled spend, never on the effective spend (it holds the pending charges).
             logger.warning("nv-cost-cap reconcile failed for %s", session_id, exc_info=True)
-            reconciled = float(store.get_state(session_id)["effective_usd"])
+            reconciled = None
         return store.record_live_charge(session_id, api_request_id, core, reconciled, _durable_warm(session_id))
     except Exception:
         logger.warning("nv-cost-cap post_auxiliary_call failed", exc_info=True)
