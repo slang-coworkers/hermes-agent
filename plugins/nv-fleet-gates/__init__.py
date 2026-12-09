@@ -367,6 +367,78 @@ def _managed_expected_ssh_host():
     return hosts
 
 
+# The two safety pins nv-coworker-compose renders into the managed fragment (its _SAFETY_PINS_MANAGED) and the
+# marker its fleet installer writes into the Hermes root once that fragment is in force (its MANAGED_FLOOR_MARKER).
+# Stated here because the plugins load apart; a test keeps the copies equal.
+_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250}
+_FLOOR_MARKER = ".nv-fleet-managed-floor"
+
+
+def _dig(mapping, dotted: str):
+    """(found, value) for a dotted path; a non-mapping node on the way reads as not found."""
+    node = mapping
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _delegation_floor_refusal():
+    """Why a subagent may not be spawned under the managed fragment, or None.
+
+    Core reads the managed fragment fail-open, so an unreadable, malformed or deleted fragment leaves
+    every subagent with the profile's own step cap. A fleet is expected when the Hermes root carries the
+    installer's marker or the fragment names this plugin's role map (read from the document itself,
+    before the config backend is asked); then the fragment must exist, be applied by the config
+    backend, read strictly as a mapping, and pin both safety pins exactly. An unreadable or malformed
+    document is refused. No fleet expected (no marker, a fragment that names no fleet): None.
+    """
+    from hermes_cli import managed_scope
+    from hermes_cli.config_backend import get_config_backend
+    from hermes_constants import get_default_hermes_root
+
+    marker = Path(get_default_hermes_root()) / _FLOOR_MARKER
+    expected = marker.is_file() or marker.is_symlink()
+    managed_dir = managed_scope.get_managed_dir()
+    path = Path(managed_dir) / "config.yaml" if managed_dir is not None else None
+    present = False
+    if path is not None:
+        try:
+            path.stat()  # config-reader: ok — the managed scope file (not a profile's user layer), as managed_scope stats it
+            present = True
+        except FileNotFoundError:
+            present = False
+    if not present:
+        return f"the fleet's managed fragment is missing ({path or 'no managed dir'})" if expected else None
+    # The document itself first: whether it names the fleet decides whether the backend and the
+    # pins matter, so a leftover fragment that names no fleet never blocks delegation.
+    try:
+        from utils import fast_safe_load
+        raw = fast_safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — the managed scope file, parsed to see whether it names the fleet before any backend read
+    except Exception as exc:  # health: allow BLE001 -- an unreadable or malformed fragment is a refusal, logged
+        logger.warning("nv-fleet-gates: managed fragment read failed", exc_info=True)
+        return f"the managed fragment {path} cannot be read or parsed ({type(exc).__name__})"
+    if raw is not None and not isinstance(raw, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if not (expected or _dig(raw or {}, f"plugins.entries.{PLUGIN_KEY}.settings.profile_roles")[0]):
+        return None
+    if not get_config_backend().honors_managed_config():
+        return f"the config backend does not apply the managed fragment {path}"
+    try:
+        loaded = managed_scope.load_managed_config(strict=True)
+    except Exception as exc:  # health: allow BLE001 -- an unreadable or malformed fragment is a refusal, logged
+        logger.warning("nv-fleet-gates: managed fragment strict read failed", exc_info=True)
+        return f"the managed fragment {path} cannot be read or parsed ({type(exc).__name__})"
+    if not isinstance(loaded, dict):
+        return f"the managed fragment {path} is not a mapping"
+    for dotted, want in _SAFETY_PINS.items():
+        found, value = _dig(loaded, dotted)
+        if not found or type(value) is not type(want) or value != want:
+            return f"the managed fragment {path} does not pin {dotted}: {want!r} (it reads {value if found else None!r})"
+    return None
+
+
 def _str_list(value, key: str) -> list:
     """A list-of-strings setting; anything else is ignored with a warning (never a raise in register())."""
     if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
@@ -905,6 +977,12 @@ def register(ctx) -> None:
             blocked = _approval_block(canon, args)
             if blocked:
                 return blocked
+            if canon == "delegate_task":
+                # The subagent step cap is the managed pin; core reads the fragment fail-open.
+                reason = _delegation_floor_refusal()
+                if reason:
+                    return _block(f"delegation gate: {reason}. A subagent's step cap is not pinned; re-run the "
+                                  "fleet install to restore the managed fragment")
             blocked = _veto("early_veto", canon, args, session_id, task_id)
             if blocked:
                 return blocked
