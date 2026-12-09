@@ -576,3 +576,44 @@ def test_obs_f46_post_install_capture_failure_finishes_onboarding(tmp_path, monk
     assert any(first in w for w in result.get("capture_warnings", []))
     assert not any(e.startswith(f"install {first}") for e in result.get("warnings", []) if not e.startswith("capture "))
 
+
+
+def test_obs_f46_a_managed_refusal_also_refuses_the_capture_opt_in(tmp_path, monkeypatch, capsys):
+    """The fail-closed managed-fragment check runs first in onboarding, in capture mode too: with a
+    refusing managed policy, `_run_onboard(..., capture_requests=True)` returns ok=False with the
+    "managed fragment:" error and installs nothing, and the parsed `--capture-requests` CLI path
+    reports that refusal as JSON with exit 1 (no KeyError on capture-only keys, no crash)."""
+    import argparse
+    import json
+    from importlib import import_module
+    from hermes_cli.profiles import get_profile_dir
+
+    _, loaded = _load(tmp_path, monkeypatch)
+    module = loaded.module
+    _stub_gateway(module, monkeypatch)
+    why = "the managed config.yaml cannot be read or parsed"
+    monkeypatch.setattr(module, "managed_policy_refusal", lambda **_kw: why)
+    touched = []
+    monkeypatch.setattr(module, "load_spec", lambda spec: touched.append(("load_spec", spec)) or {})
+    monkeypatch.setattr(module, "_install", lambda *a, **k: touched.append(("install", a, k)))
+    types = list((yaml.safe_load(SPEC.read_text(encoding="utf-8")) or {}).get("types") or {})
+    assert types
+
+    result = module._run_onboard(str(SPEC), capture_requests=True)
+    assert result["ok"] is False, result
+    assert result["error"] == f"managed fragment: {why}"
+    assert "capture_warnings" not in result
+    assert touched == []
+
+    cli = import_module(module.__name__ + ".cli")
+    root = argparse.ArgumentParser()
+    cli.setup_onboard(root)
+    capsys.readouterr()
+    args = root.parse_args(["coworker", str(SPEC), "--gateway-url", "ws://127.0.0.1:1/api/ws?token=x",
+                            "--capture-requests"])
+    assert module._cli_onboard(args) == 1
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["ok"] is False and printed["error"] == f"managed fragment: {why}", printed
+    assert touched == []
+    assert all(not (Path(get_profile_dir(name)) / ".env").exists() for name in types)
+    assert all(not (Path(get_profile_dir(name)) / "config.yaml").exists() for name in types)

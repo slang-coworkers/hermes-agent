@@ -1245,7 +1245,9 @@ def apply(spec_path: Any, ref: str, cfg: dict[str, Any], *, room_creator=None, r
         present = [rid for rid in spec_rooms if room_exists(rid)]
         state["rooms"] = "all" if spec_rooms and len(present) == len(spec_rooms) else present
     ctx = _ctx(inst, spec, spec_path, cfg, room_creator, parker)
-    for step in build_plan(state, spec_path, ref, cfg, inst=inst):
+    steps = build_plan(state, spec_path, ref, cfg, inst=inst)
+    inst._preflight_managed_floor(steps, ctx)
+    for step in steps:
         execute_step(step, ctx, inst=inst)
 
 

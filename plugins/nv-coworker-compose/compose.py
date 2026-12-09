@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import shlex
@@ -40,6 +41,7 @@ def _load_yaml_compat():
 
 
 yaml = _load_yaml_compat()
+_logger = logging.getLogger(__name__)
 
 # Spec-controlled names become directory/file components and profile names.
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -176,6 +178,23 @@ _GOV_APPROVALS_MANAGED: dict[str, Any] = {
     # path stays fail-closed.
     "security.approval.transport": "builtin",
     "security.approval.transport_fallback": "deny",
+}
+
+# Two safety pins, written into the same managed fragment, so managed-wins makes them
+# hold on every profile. Both only tighten.
+#  - security.allow_lazy_installs: false. Since v0.23.2 the default-plugin pass
+#    installs the catalog's `default: true` plugins (read from the live upstream
+#    catalog) into every profile, and pm installs on demand. Nothing is fetched while
+#    this is off (hermes_cli/default_plugins.py fetch_policy, pm/install.py
+#    lazy_installs_allowed).
+#  - delegation.max_iterations: 250. The step cap of every subagent
+#    (agent/subagents/spawn.py takes only the config value, never a caller's).
+#    Hermes' default is 250 now; upstream v1.0.0 removes it. A profile that declares
+#    a lower cap is refused (_refuse_raised_delegation_cap): the managed 250 would
+#    raise it.
+_SAFETY_PINS_MANAGED: dict[str, Any] = {
+    "security.allow_lazy_installs": False,
+    "delegation.max_iterations": 250,
 }
 
 # Reserved sibling directory under out_root for the managed fragment. A coworker
@@ -3536,11 +3555,148 @@ def _enforce_deny_floor(config: dict[str, Any]) -> None:
     approvals["deny"] = list(_GOV_APPROVALS_DENY_FLOOR)
 
 
+def _refuse_raised_delegation_cap(config: dict[str, Any], profile: str) -> None:
+    """Refuse a profile whose declared ``delegation.max_iterations`` is not null and not an
+    integer of at least the managed cap. The managed fragment wins at load, so a lower cap
+    would be raised. A non-integer cap (float, bool, string) is refused too: Hermes passes
+    the value through as it is (10.0 runs 10 steps, true runs 1), so the managed 250 would
+    change it silently. A null or absent cap is left as it is."""
+    cap = _get_dotted(config, "delegation.max_iterations")
+    pinned = _SAFETY_PINS_MANAGED["delegation.max_iterations"]
+    if cap is None:
+        return
+    if type(cap) is not int:
+        raise CompositionError(
+            f"{profile}: delegation.max_iterations {cap!r} is not an integer; declare an integer "
+            f"of at least the managed cap {pinned}, or no cap (the managed cap wins at load)")
+    if cap < pinned:
+        raise CompositionError(
+            f"{profile}: delegation.max_iterations {cap} is below the managed cap {pinned}, "
+            f"which wins at load and would raise it; drop the per-profile cap")
+
+
+def refuse_raised_caps_on_target(hermes_root: Path, replaced: Iterable[str] = ()) -> None:
+    """Run the cap refusal on the profiles already on the target. The managed fragment
+    applies to every profile on the machine, not only to the ones a render writes: the
+    root ``config.yaml`` (the default profile) and each ``profiles/<name>/config.yaml``
+    are checked, except the profiles named in ``replaced`` (the install overwrites them
+    with a render that already passed the refusal). A named profile is what core resolves
+    as one (hermes_cli/profiles.py ``_iter_named_profile_dirs``): a valid profile id other
+    than ``default`` (that name is always the root) whose dir is live (it has an identity
+    marker and no tombstone); a symlinked profile dir counts. A config that cannot be read,
+    does not parse or is not a mapping is refused: its cap cannot be checked."""
+    from hermes_constants import PROFILE_ID_RE, named_profile_is_live
+
+    skip = set(replaced)
+    targets = [("default", hermes_root / "config.yaml")]
+    profiles = hermes_root / "profiles"
+    if profiles.is_dir():
+        for entry in sorted(profiles.iterdir()):
+            if (entry.name == "default" or entry.name in skip or not PROFILE_ID_RE.match(entry.name)
+                    or not named_profile_is_live(entry)):
+                continue
+            targets.append((entry.name, entry / "config.yaml"))
+    for name, path in targets:
+        label = f"existing profile {name!r} ({path})"
+        try:
+            path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CompositionError(f"{label}: config cannot be read ({exc}); "
+                                   "its delegation cap cannot be checked") from exc
+        try:
+            config = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise CompositionError(f"{label}: config cannot be read or parsed ({exc}); "
+                                   "its delegation cap cannot be checked") from exc
+        if config is None:
+            continue
+        if not isinstance(config, dict):
+            raise CompositionError(f"{label}: config is not a mapping; its delegation cap cannot be checked")
+        _refuse_raised_delegation_cap(config, label)
+
+
+# The fleet installer writes this file into the Hermes root after the managed fragment is in force
+# (openshell/installer.py ``_write_floor_marker``). It lives outside the fragment, so a fragment that
+# is later deleted or truncated still reads as an installed fleet that lost its floor.
+# nv-fleet-gates and the installer keep their own copy of the name (the plugins load apart).
+MANAGED_FLOOR_MARKER = ".nv-fleet-managed-floor"
+
+
+def floor_marker_present(hermes_root: Optional[Path] = None) -> bool:
+    """True when the Hermes root carries the fleet installer's managed-floor marker."""
+    if hermes_root is None:
+        from hermes_constants import get_default_hermes_root
+        hermes_root = get_default_hermes_root()
+    marker = Path(hermes_root) / MANAGED_FLOOR_MARKER
+    return marker.is_file() or marker.is_symlink()
+
+
+def refuse_lower_managed_cap(managed: Any, label: str) -> None:
+    """The cap refusal on an existing managed mapping: the merge would replace a lower (or
+    non-integer) managed cap with the pin, raising every profile's cap."""
+    if isinstance(managed, dict):
+        _refuse_raised_delegation_cap(managed, label)
+
+
+def managed_policy_refusal(*, require_pins: bool = False, hermes_root: Optional[Path] = None) -> Optional[str]:
+    """Why this process cannot rely on the managed fragment, or None.
+
+    Core reads the managed ``config.yaml`` fail-open: an unreadable or malformed file, or a
+    config backend that does not apply the managed scope, leaves every profile without the
+    fleet floor (the safety pins, the approval keys, the fleet role map). This check is
+    fail-closed, as the user that runs it. A fleet is expected when ``require_pins`` is set or
+    the Hermes root carries the installer's marker (``MANAGED_FLOOR_MARKER``):
+
+    - no managed dir, or no ``config.yaml`` in it: a refusal when a fleet is expected, else None;
+    - the file exists but the active config backend does not apply the managed scope;
+    - the file cannot be read, does not parse, or is not a mapping;
+    - a fleet is expected, or the fragment names one (the nv-fleet-gates ``profile_roles`` map),
+      and the parsed fragment does not carry both safety pins with their exact type and value.
+    """
+    from hermes_cli import managed_scope
+    from hermes_cli.config_backend import get_config_backend
+
+    try:
+        expected = require_pins or floor_marker_present(hermes_root)
+        managed_dir = managed_scope.get_managed_dir()
+        if managed_dir is None:
+            return "no managed dir resolves, but the fleet's managed fragment is expected" if expected else None
+        path = managed_dir / "config.yaml"
+        try:
+            path.stat()  # config-reader: ok — the managed scope file (not a profile's user layer), as managed_scope stats it
+        except FileNotFoundError:
+            return f"no managed fragment at {path}, but the fleet's managed fragment is expected" if expected else None
+        backend = get_config_backend()
+        if not backend.honors_managed_config():
+            return (f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not "
+                    f"apply the managed fragment {path}")
+        loaded = managed_scope.load_managed_config(strict=True)
+        # Core reads a non-mapping document as an empty fragment; the raw parse tells the two apart.
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — the managed scope file, re-read only to see a non-mapping document core drops
+    except Exception as exc:  # fail closed: any failure to read the fragment is a refusal, with the traceback logged
+        _logger.warning("managed fragment check failed", exc_info=True)
+        return f"the managed fragment cannot be read or parsed by this user ({type(exc).__name__}: {exc})"
+    if raw is not None and not isinstance(raw, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if not isinstance(loaded, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if expected or _get_dotted(raw or {}, f"{_FLEET_GATES_SETTINGS}.profile_roles") is not None:
+        for dotted, value in _SAFETY_PINS_MANAGED.items():
+            got = _get_dotted(loaded, dotted)
+            if type(got) is not type(value) or got != value:
+                return (f"the managed fragment {path} does not pin {dotted}: {value!r} (it reads {got!r}); "
+                        "re-run the fleet install to write it")
+    return None
+
+
 def _build_managed_fragment(profile_roles: dict[str, str],
                             expected_ssh_host: Optional[dict[str, str]] = None,
                             *, disable_install_scan: bool = False) -> dict[str, Any]:
     """Build the machine-wide managed-scope fragment: the eight fleet-uniform
-    approval keys (GOV-F23) plus the FLEET-F62 fleet role map. The operator installs
+    approval keys (GOV-F23), the two safety pins (_SAFETY_PINS_MANAGED) and the
+    FLEET-F62 fleet role map. The operator installs
     this one file to ``$HERMES_MANAGED_DIR/config.yaml`` (else
     ``/etc/hermes/config.yaml``); native ``_load_config_impl`` deep-merges it
     (managed-wins) onto every profile.
@@ -3564,7 +3720,7 @@ def _build_managed_fragment(profile_roles: dict[str, str],
     fleet (plain-host/container, and an openshell fleet outside that lane) leaves the flag
     unset so scanning stays ON."""
     fragment: dict[str, Any] = {}
-    for dotted, value in _GOV_APPROVALS_MANAGED.items():
+    for dotted, value in (*_GOV_APPROVALS_MANAGED.items(), *_SAFETY_PINS_MANAGED.items()):
         _set_dotted(fragment, dotted, value)
     _set_dotted(fragment, f"{_FLEET_GATES_SETTINGS}.profile_roles", dict(profile_roles))
     if expected_ssh_host:
@@ -5604,6 +5760,12 @@ def compose(spec: str, out: str) -> dict[str, str]:
             _forbid_bridge_no_proxy(presolved["config"], pname)
             if openshell_trust is not None:
                 _validate_openshell_trust_profile(presolved["config"], pname)
+
+    # Safety pins: a declared subagent cap the managed one would raise is refused here,
+    # before Phase B writes anything.
+    for pname, pconfig in [*((t, r["config"]) for t, r in resolved_by_type.items()),
+                           (default_profile, default_config)]:
+        _refuse_raised_delegation_cap(pconfig, pname)
 
     # Shared-learnings clone (MEM-F43) — enforced per coworker type below, never on
     # the DEFAULT/multiplexer gateway root. Mount composition (ISO-F13) owns each
