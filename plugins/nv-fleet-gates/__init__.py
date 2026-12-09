@@ -823,10 +823,18 @@ def register(ctx) -> None:
                 "/codex-critique on it, then post that file. Inline text is not what was critiqued."
             )
         if marked or gh_egress or any(outbound.critique_egress(w) for w in writes):
-            if not stores.critique_fresh(session_id, required_stages):
+            state = stores.critique_state(session_id, required_stages)
+            if state.stale:
                 return _block(
                     f"critique gate: run /codex-critique for stages {required_stages} before this "
                     "delivery"
+                )
+            if state.open:  # LOOP-F37: the newest PLAN_REVIEW / OUTPUT_REVIEW critique must approve
+                stage, verdict = state.open[0]
+                said = f"says {verdict!r}" if verdict else "recorded no verdict (fail closed)"
+                return _block(
+                    f"critique gate: the newest {stage} critique {said}; it must approve. Fix every must-fix "
+                    f"finding and run /codex-critique {stage} again before this delivery"
                 )
             # every gh pr comment (any segment) needs its own human invitation;
             # an unparseable target has repo/pr None, which has_invitation denies.
@@ -1047,8 +1055,9 @@ def register(ctx) -> None:
             if valid:
                 verdict, findings = valid
                 if session_id:
-                    # A well-formed critique HAVING RUN (not its verdict) is what the
-                    # gate requires, porting NanoClaw's edits_since_critique==0 invariant.
+                    # The gate needs a well-formed critique newer than the last mutation
+                    # (NanoClaw's edits_since_critique==0) and, for PLAN_REVIEW and
+                    # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                     try:
                         stores.record_critique(session_id, stage, verdict,
                                                [a["content"] for a in artifacts])
@@ -1104,7 +1113,8 @@ def register(ctx) -> None:
             "Run an independent critique of inline artifacts for the current session and record "
             "the critique row the delivery/egress gate consumes. Pass the diff or file text itself "
             "as artifacts (the reviewer cannot read paths in your sandbox). Returns the verdict "
-            "with findings, or ok:false with a reason (no row recorded)."
+            "with findings, or ok:false with a reason (no row recorded). A must-fix PLAN_REVIEW or "
+            "OUTPUT_REVIEW keeps the delivery gate shut until a later critique of that stage approves."
         ),
         "parameters": {
             "type": "object",
