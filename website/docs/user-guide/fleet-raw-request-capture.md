@@ -116,8 +116,12 @@ lock capture off machine-wide, set a literal `HERMES_DUMP_REQUESTS=false` in the
 managed environment (`/etc/hermes/.env`), which wins over a profile `.env` at load.
 
 A profile `.env` that is a symlink or a hard link belongs to the owner of the file
-it points to (for example a shared secrets file): the default cleanup leaves it
-alone, and the opt-in refuses to rewrite it — set the value in that file yourself.
+it points to (for example a shared secrets file): the default cleanup never
+rewrites it, and the opt-in refuses to rewrite it — set the value in that file
+yourself. A hard-linked `.env` can still be an old installer file (for example a
+backup made with `ln`): if it holds the `HERMES_DUMP_REQUESTS=true` line, the
+default install refuses with an error, because capture would stay on. Remove that
+line by hand and re-run onboarding.
 
 To turn capture on for these surfaces, opt in explicitly for one run:
 `hermes onboard coworker <coworker-types.yaml> --gateway-url <url> --capture-requests`.

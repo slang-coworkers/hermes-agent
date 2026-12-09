@@ -228,6 +228,8 @@ def test_default_cleanup_turns_capture_off_for_the_shipped_loader(tmp_path, monk
         "utf-8 bom crlf": codecs.BOM_UTF8 + f"KEEP_A=1\r\n{legacy}\r\n".encode(),
         "utf-8 no final newline": f"KEEP_A=1\n{legacy}".encode(),
         "utf-16 le bom": codecs.BOM_UTF16_LE + f"KEEP_A=1\n{legacy}\n".encode("utf-16-le"),
+        # No BOM: the loader reads NUL-padded text and strips the NULs before it parses.
+        "utf-16 le no bom": f"KEEP_A=1\n{legacy}\n".encode("utf-16-le"),
         "latin-1": b"# caf\xe9\nKEEP_A=1\n" + legacy.encode() + b"\n",
     }
     monkeypatch.delenv(CAPTURE_KEY, raising=False)
@@ -269,10 +271,11 @@ def test_default_removes_only_top_level_legacy_bindings(tmp_path, monkeypatch):
     assert env.read_bytes() == codecs.BOM_UTF8 + f'Q="x\n{CAPTURE_KEY}=true\ny"\r\nB=2\r\n'.encode()
 
 
-def test_default_leaves_linked_env_files_alone(tmp_path, monkeypatch):
-    """Earlier installers replaced <profile>/.env with a regular file of their own, so a symlink
-    (e.g. an alias of the managed or launch .env) or a hard link cannot hold their line: such a
-    file belongs to another scope and is never rewritten."""
+def test_default_leaves_a_symlink_alone_and_refuses_a_hard_link_holding_the_line(tmp_path, monkeypatch):
+    """A symlinked .env (e.g. an alias of the managed or launch .env) belongs to another scope and is
+    never rewritten. A hard link is never rewritten either (that would split the link), but it can
+    be the installer's own old file linked elsewhere (a backup): if it still holds the line, the
+    default refuses, so capture never stays on silently. Without the line it is left alone."""
     module = _load(tmp_path, monkeypatch)
     secrets = tmp_path / "secrets"
     secrets.mkdir()
@@ -288,8 +291,13 @@ def test_default_leaves_linked_env_files_alone(tmp_path, monkeypatch):
 
     (profile / ".env").unlink()
     os.link(target, profile / ".env")
-    module.apply_capture_env(str(profile))
+    with pytest.raises(module.CaptureEnvManagedError, match="hard-linked"):
+        module.capture_preflight(str(profile))
     assert target.read_text(encoding="utf-8") == body and os.stat(profile / ".env").st_nlink == 2
+
+    target.write_text("TOKEN_REF=x\n", encoding="utf-8")
+    module.capture_preflight(str(profile))
+    assert target.read_text(encoding="utf-8") == "TOKEN_REF=x\n" and os.stat(profile / ".env").st_nlink == 2
 
 
 @pytest.mark.parametrize("nl", ["\n", "\r\n"])
@@ -359,9 +367,11 @@ def test_default_refuses_when_the_legacy_line_cannot_be_removed(tmp_path, monkey
     def busy(*_a, **_k):  # the publish fails (a bind-mounted .env answers EBUSY); root or not
         raise OSError(errno.EBUSY, "Device or resource busy")
     monkeypatch.setattr(module, "_atomic_rewrite_preserving", busy)
-    with pytest.raises(module.CaptureEnvManagedError):
+    with pytest.raises(module.CaptureEnvManagedError) as refused:
         module.capture_preflight(str(profile))
     assert (profile / ".env").read_text(encoding="utf-8") == body
+    # The line is still there, so capture is ON: the message must not say it stays off.
+    assert "stays off" not in str(refused.value) and "capture is on" in str(refused.value)
 
 
 def test_opt_in_reads_the_managed_file_like_startup(tmp_path, monkeypatch):
@@ -560,3 +570,133 @@ def test_opt_in_writes_utf16_and_latin1_files_in_their_encoding(tmp_path, monkey
     with pytest.raises(module.CaptureEnvManagedError):
         module.capture_preflight(str(profile), enable=True)
     assert (profile / ".env").read_bytes() == body
+
+
+# ---- review round 2 (v0.23.6): the NUL-stripped parse, one managed read inside the lock, hard links,
+# ---- an honest write-failure message --------------------------------------------------------------
+
+def test_capture_bindings_are_found_in_the_text_the_loader_parses(tmp_path, monkeypatch):
+    """The loader strips NULs before it parses. A NUL before a quote makes one multi-line value of
+    what the raw text shows as separate lines: the lookalike line inside the value is data and
+    stays, and only the real binding after the value goes (default and opt-in alike)."""
+    from hermes_cli.env_loader import load_hermes_dotenv
+
+    module = _load(tmp_path, monkeypatch)
+    prompt = f'PROMPT=\x00"first\n{CAPTURE_KEY}=true\nlast"\n'
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    env = profile / ".env"
+    env.write_bytes(f"{prompt}{CAPTURE_KEY}=true\n".encode())
+    module.capture_preflight(str(profile))
+    assert env.read_bytes() == prompt.encode()
+
+    env.write_bytes(f"{prompt}{CAPTURE_KEY}=false\nB=2\n".encode())
+    module.apply_capture_env(str(profile), enable=True)
+    assert env.read_bytes() == f"{prompt}B=2\n{CAPTURE_KEY}=true\n".encode()
+
+    loaded = tmp_path / "loaded"
+    loaded.mkdir()
+    (loaded / ".env").write_bytes(f"{prompt}{CAPTURE_KEY}=true\n".encode())
+    module.capture_preflight(str(loaded))
+    monkeypatch.delenv(CAPTURE_KEY, raising=False)
+    monkeypatch.delenv("PROMPT", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(loaded))
+    try:
+        load_hermes_dotenv(hermes_home=str(loaded), load_external_secrets=False)
+        assert os.environ.get("PROMPT") == f"first\n{CAPTURE_KEY}=true\nlast"
+        assert os.environ.get(CAPTURE_KEY) is None
+    finally:
+        os.environ.pop(CAPTURE_KEY, None)
+        os.environ.pop("PROMPT", None)
+
+
+def _pin_during_lock(monkeypatch, managed_env, body):
+    """Stand in for core's .env write lock: an administrator publishes *body* as the managed .env
+    while the opt-in waits for the lock."""
+    import contextlib
+
+    from hermes_cli import config
+
+    entered = []
+
+    @contextlib.contextmanager
+    def lock(path):
+        managed_env.write_text(body, encoding="utf-8")
+        managed_scope.invalidate_managed_cache()
+        entered.append(path)
+        yield
+
+    monkeypatch.setattr(config, "_env_write_lock", lock)
+    return entered
+
+
+def test_opt_in_decides_managed_policy_inside_the_core_env_lock(tmp_path, monkeypatch):
+    """A falsy managed pin published while the opt-in waited for the lock refuses the write."""
+    module = _load(tmp_path, monkeypatch)
+    managed = _managed_dir_with(tmp_path, monkeypatch, "OTHER=1\n")
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    module.capture_preflight(str(profile), enable=True)  # no pin yet
+    entered = _pin_during_lock(monkeypatch, managed / ".env", f"{CAPTURE_KEY}=false\n")
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.apply_capture_env(str(profile), enable=True)
+    assert entered
+    assert not (profile / ".env").exists()
+
+
+def test_opt_in_refuses_a_dangling_managed_env_link(tmp_path, monkeypatch):
+    """A managed .env link whose target is missing is policy that cannot be read, not an absent
+    policy file: the opt-in refuses."""
+    module = _load(tmp_path, monkeypatch)
+    managed = _managed_dir_with(tmp_path, monkeypatch, "")
+    (managed / ".env").unlink()
+    (managed / ".env").symlink_to(tmp_path / "not-mounted" / "policy.env")
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.capture_preflight(str(profile), enable=True)
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.apply_capture_env(str(profile), enable=True)
+    assert not (profile / ".env").exists()
+
+
+def test_opt_in_reads_the_managed_file_once_per_decision(tmp_path, monkeypatch):
+    """Each policy decision validates and parses ONE read of the managed .env, so a file replaced
+    between two reads can never be validated in one form and applied in another."""
+    module = _load(tmp_path, monkeypatch)
+    managed = _managed_dir_with(tmp_path, monkeypatch, "OTHER=1\n")
+    managed_env = managed / ".env"
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    reads = []
+    real_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        if self == managed_env:
+            reads.append(self)
+        return real_read_bytes(self)
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    module.capture_preflight(str(profile), enable=True)
+    assert len(reads) == 1
+    reads.clear()
+    module.apply_capture_env(str(profile), enable=True)
+    assert len(reads) == 1
+    assert (profile / ".env").read_text(encoding="utf-8") == f"{CAPTURE_KEY}=true\n"
+
+
+def test_opt_in_write_failure_says_the_env_is_unchanged(tmp_path, monkeypatch):
+    """A failed write cannot turn capture off: with capture already on, the file keeps its value
+    and the error says so instead of claiming capture stays off."""
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    body = f"{CAPTURE_KEY}=true\nKEEP=1\n".encode()
+    (profile / ".env").write_bytes(body)
+
+    def busy(*_a, **_k):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+    monkeypatch.setattr(module, "_atomic_rewrite_preserving", busy)
+    with pytest.raises(module.CaptureWriteError) as failed:
+        module.apply_capture_env(str(profile), enable=True)
+    assert (profile / ".env").read_bytes() == body
+    assert "stays off" not in str(failed.value) and "unchanged" in str(failed.value)

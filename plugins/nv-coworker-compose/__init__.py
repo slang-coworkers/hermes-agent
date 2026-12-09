@@ -558,9 +558,10 @@ class CaptureEnvManagedError(Exception):
 
 
 class CaptureWriteError(CaptureEnvManagedError):
-    """The opt-in's write failed AFTER the profile was installed: the profile is complete,
-    only the debug toggle is missing (capture stays OFF). Onboarding finishes normally for
-    that profile and reports this as a warning."""
+    """The opt-in did not change the profile's ``.env`` AFTER the profile was installed (the
+    write failed, or managed policy refused it under the lock): the profile is complete and its
+    ``.env`` is as it was, so capture is whatever that file already said. Onboarding finishes
+    normally for that profile and reports this as a warning."""
 
 
 def _upsert_env_var(env_path: str | Path, key: str, value: str) -> None:
@@ -609,12 +610,13 @@ def _capture_opt_in_policy(profile_home: str | Path) -> bool:
     truthy value (nothing to write); True when the profile may be written; raises
     CaptureEnvManagedError for an explicit operator action. Package management counts for the
     launch home and for the target profile home. It also refuses an active ``.env`` that is a
-    link or that Hermes cannot load (``_decode_env_bytes``). Writes nothing."""
+    link or that Hermes cannot load (``_decode_env_bytes``). Writes nothing. ``apply_capture_env``
+    runs it inside core's ``.env`` lock, right before its write."""
     env_path = Path(profile_home) / ".env"
     try:
         from hermes_cli import managed_scope
         from hermes_cli.config import get_managed_system
-        from hermes_cli.env_loader import _dotenv_assignments
+        from hermes_cli.env_loader import parse_dotenv_text
 
         managed_dir = managed_scope.get_managed_dir()
         # The target home's own .managed marker counts too: onboarding often runs from another home.
@@ -625,25 +627,30 @@ def _capture_opt_in_policy(profile_home: str | Path) -> bool:
         ) from exc
 
     # load_managed_env() fails OPEN, so the managed .env is read here directly and fails CLOSED
-    # when it cannot be read, is in an encoding the loader does not load, or has a statement the
-    # dotenv parser cannot parse (the unparsed line may be the pin). Its values are read as startup
-    # sees them after its sanitizer (_dotenv_assignments: UTF-16 and latin-1 decoded, NULs
-    # stripped; a quoted key counts). An absent managed .env is the normal no-scope case. Only an
-    # unambiguous literal truthy value makes the local write unnecessary.
+    # when it cannot be read (a link to a missing file included), is in an encoding the loader
+    # does not load, or has a statement the dotenv parser cannot parse (the unparsed line may be
+    # the pin). It is read ONCE: that one snapshot is validated and parsed, as startup parses it
+    # after its sanitizer (_loader_text; a quoted key counts). An absent managed .env is the normal
+    # no-scope case. Only an unambiguous literal truthy value makes the local write unnecessary.
     managed_values: dict[str, str] = {}
     if managed_dir is not None:
         managed_env_path = managed_dir / ".env"
         unreadable = CaptureEnvManagedError(
             f"cannot read managed policy {managed_env_path}; refusing to modify {env_path}")
         try:
-            decoded = _decode_env_bytes(managed_env_path.read_bytes())
-            if decoded is None or _has_unparsable_statement(decoded[2].replace("\x00", "")):
-                raise unreadable
-            assignments = _dotenv_assignments(managed_env_path)
+            snapshot: Optional[bytes] = managed_env_path.read_bytes()
         except FileNotFoundError:
-            assignments = []
-        except (OSError, UnicodeError) as exc:
+            if os.path.lexists(managed_env_path):  # a dangling link: policy that cannot be read
+                raise unreadable from None
+            snapshot = None
+        except OSError as exc:
             raise unreadable from exc
+        assignments: list = []
+        if snapshot is not None:
+            text = _loader_text(snapshot)
+            if text is None or _has_unparsable_statement(text):
+                raise unreadable
+            assignments = parse_dotenv_text(text)
         for name, value in assignments:
             if name == CAPTURE_KEY:
                 if value is None:
@@ -720,33 +727,59 @@ def _decode_env_bytes(raw: bytes) -> Optional[tuple[bytes, str, str]]:
         return None
 
 
+def _loader_text(raw: bytes) -> Optional[str]:
+    """The text Hermes' loader parses for a ``.env`` holding *raw*, once its sanitizer has run
+    (``hermes_cli.env_loader._dotenv_assignments``): UTF-16 read with universal newlines, else
+    UTF-8 or latin-1, NULs stripped. None for a file the loader never loads (``_decode_env_bytes``)."""
+    decoded = _decode_env_bytes(raw)
+    if decoded is None:
+        return None
+    _bom, encoding, text = decoded
+    if encoding.startswith("utf-16"):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\x00", "")
+
+
 def _without_capture_bindings(text: str, *, legacy_only: bool) -> tuple[str, bool]:
-    """*text* without the TOP-LEVEL dotenv bindings of the capture key, as the dotenv parser
-    itself splits the file (a lookalike line inside a quoted multi-line value is data and stays;
-    a multi-line binding goes whole). The blank lines the parser attaches before a binding are
-    kept. With *legacy_only*, only a binding that is exactly the line earlier installers wrote
-    (``HERMES_DUMP_REQUESTS=true`` on its own physical line, any line ending; indentation is
-    significant) goes. Returns the text and whether anything was removed."""
+    """*text* without the TOP-LEVEL dotenv bindings of the capture key. The bindings are found in
+    the text the loader parses, NULs stripped (its sanitizer strips them first), and cut from
+    *text* at the same characters, so a lookalike line inside a quoted multi-line value is data
+    and stays, a multi-line binding goes whole, and every other character (NULs included) stays.
+    The blank lines the parser attaches before a binding are kept. With *legacy_only*, only a
+    binding that reads as exactly the line earlier installers wrote (``HERMES_DUMP_REQUESTS=true``
+    on its own line, any line ending; indentation is significant) goes. Returns the text and
+    whether anything was removed."""
     import io
 
     from dotenv.parser import parse_stream
 
-    out: list[str] = []
-    removed = False
-    for binding in parse_stream(io.StringIO(text)):
+    clean = text.replace("\x00", "")
+    where = [i for i, ch in enumerate(text) if ch != "\x00"]  # index in clean -> index in text
+    cuts: list[tuple[int, int]] = []
+    pos = 0
+    for binding in parse_stream(io.StringIO(clean)):
         original = binding.original.string
-        if binding.key == CAPTURE_KEY:
-            lines = original.splitlines(keepends=True)
-            blank = 0
-            while blank < len(lines) and not lines[blank].strip():
-                blank += 1
-            if not legacy_only or (len(lines) == blank + 1
-                                   and lines[blank].rstrip("\r\n") == _LEGACY_CAPTURE_LINE):
-                out.append("".join(lines[:blank]))
-                removed = True
-                continue
-        out.append(original)
-    return "".join(out), removed
+        start, pos = pos, pos + len(original)
+        if binding.key != CAPTURE_KEY:
+            continue
+        lines = original.splitlines(keepends=True)
+        blank = 0
+        while blank < len(lines) and not lines[blank].strip():
+            blank += 1
+        if legacy_only and not (len(lines) == blank + 1
+                                and lines[blank].rstrip("\r\n") == _LEGACY_CAPTURE_LINE):
+            continue
+        first = start + sum(len(line) for line in lines[:blank])
+        cuts.append((where[first], where[pos - 1] + 1))
+    if pos != len(clean):  # the parser always covers the whole text; refuse rather than guess
+        raise CaptureEnvManagedError("cannot map the dotenv parse back onto the .env; refusing to modify it")
+    out: list[str] = []
+    last = 0
+    for lo, hi in cuts:
+        out.append(text[last:lo])
+        last = hi
+    out.append(text[last:])
+    return "".join(out), bool(cuts)
 
 
 def _legacy_cleanup_bytes(env_path: Path) -> Optional[bytes]:
@@ -823,34 +856,46 @@ def _atomic_rewrite_preserving(env_path: Path, data: bytes) -> None:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _legacy_cleanup_plan(env_path: Path) -> Optional[bytes]:
+    """``_legacy_cleanup_bytes`` of the profile's active ``.env``, or None when there is nothing
+    to rewrite: no file, no line, or a symlink (an alias of another scope's file, e.g. the
+    managed or launch ``.env``: left alone). A hard link is never rewritten (that would split the
+    link), but it can be this installer's own old file linked elsewhere (a backup), so one that
+    still holds the line raises CaptureEnvManagedError: leaving it would keep capture on."""
+    if not os.path.lexists(env_path) or os.path.islink(env_path):
+        return None
+    data = _legacy_cleanup_bytes(env_path)
+    if data is not None and os.stat(env_path).st_nlink > 1:
+        raise CaptureEnvManagedError(
+            f"{env_path} is hard-linked to another file and holds the line {_LEGACY_CAPTURE_LINE}, "
+            "so raw request capture is on for this profile; remove that line by hand and re-run onboarding"
+        )
+    return data
+
+
 def _remove_legacy_capture(profile_home: str | Path) -> None:
     """Remove the capture earlier versions of this installer wrote (see
     ``_legacy_cleanup_bytes``) from the profile's active ``.env``, keeping every other byte and
     the file's mode, owner and ACL; write only when there is something to remove, and then
     under core's ``.env`` write lock (``_env_rewrite_lock``), reading the file again inside it.
-    Earlier installers always replaced ``<profile>/.env`` with a regular file of their own, so
-    a symlinked or hard-linked ``.env`` (an alias of another scope's file, e.g. the managed or
-    launch ``.env``) cannot hold their line: it is left alone. Raises CaptureEnvManagedError
-    (capture would stay on) when the line is there but cannot be removed."""
+    A symlinked ``.env`` is left alone; a hard-linked one that holds the line is refused
+    (``_legacy_cleanup_plan``). Raises CaptureEnvManagedError (capture would stay on) when the
+    line is there but cannot be removed."""
     env_path = Path(profile_home) / ".env"
-    if not os.path.lexists(env_path):
-        return
     try:
-        if _env_is_aliased(env_path):
-            logger.info("%s is a link to another file; earlier installers never wrote it: left alone", env_path)
+        if os.path.islink(env_path):
+            logger.info("%s is a symlink to another file; earlier installers never wrote it: left alone", env_path)
             return
-        if _legacy_cleanup_bytes(env_path) is None:
+        if _legacy_cleanup_plan(env_path) is None:
             return  # nothing to remove: no lock taken, nothing written
         with _env_rewrite_lock(env_path):
-            if not os.path.lexists(env_path) or _env_is_aliased(env_path):
-                return
-            data = _legacy_cleanup_bytes(env_path)
+            data = _legacy_cleanup_plan(env_path)
             if data is not None:
                 _atomic_rewrite_preserving(env_path, data)
     except OSError as exc:
         raise CaptureEnvManagedError(
-            f"cannot rewrite {env_path}; remove the line {_LEGACY_CAPTURE_LINE} "
-            "there by hand (raw request capture stays off unless opted in)"
+            f"cannot rewrite {env_path}; while it holds the line {_LEGACY_CAPTURE_LINE}, raw request "
+            "capture is on for this profile: remove that line by hand and re-run onboarding"
         ) from exc
 
 
@@ -859,7 +904,8 @@ def capture_preflight(profile_home: str | Path, *, enable: bool = False) -> None
     active ``.env``): the default removes the line earlier versions of this installer wrote;
     the opt-in checks its machine policy and the target file, so a refusal leaves the profile
     untouched. The opt-in's write itself comes after the install (``apply_capture_env``): if
-    it fails there, the profile is installed with capture OFF and the error is reported."""
+    it does not happen there, the profile is installed with its ``.env`` unchanged and the
+    error is reported."""
     if enable:
         _capture_opt_in_policy(profile_home)
     else:
@@ -892,29 +938,30 @@ def apply_capture_env(profile_home: str | Path, *, enable: bool = False) -> None
     respects machine-global managed policy: a managed value already truthy is a no-op success;
     a managed value pinned falsy, or a package-managed install, is surfaced as an explicit
     operator action instead of a silent local override; an unreadable managed policy fails
-    closed. The write holds core's ``.env`` write lock for its whole read-modify-write.
+    closed. The policy decision and the write both hold core's ``.env`` write lock, so a pin
+    published while this run waited for the lock counts. A failed write raises CaptureWriteError:
+    the file is unchanged.
     ``managed_scope.get_managed_dir()`` is ``None`` under pytest, so these guards are inert in
     the hermetic tests unless a test sets ``HERMES_MANAGED_DIR``.
     """
     if not enable:
         _remove_legacy_capture(profile_home)
         return
-    if not _capture_opt_in_policy(profile_home):
-        return
     env_path = Path(profile_home) / ".env"
     try:
         with _env_rewrite_lock(env_path):
+            if not _capture_opt_in_policy(profile_home):
+                return
             if os.path.lexists(env_path):
-                if _env_is_aliased(env_path):
-                    raise CaptureEnvManagedError(
-                        f"{env_path} became a link to a file another scope owns; refusing to replace it")
                 data = _capture_on_bytes(env_path)
                 if data != env_path.read_bytes():
                     _atomic_rewrite_preserving(env_path, data)
             else:
                 _upsert_env_var(env_path, CAPTURE_KEY, CAPTURE_VALUE)
     except OSError as exc:
-        raise CaptureWriteError(f"cannot write {env_path}; raw request capture stays off") from exc
+        raise CaptureWriteError(
+            f"cannot write {env_path}; the file is unchanged, so raw request capture is as it was before this run"
+        ) from exc
 
 WIKI_JOB_NAME = "shared-learnings-wiki-fold"
 _WIKI_FOLD_PROMPT = (
@@ -1200,15 +1247,21 @@ def _install(rendered_dir: str, name: str, *, capture: bool = False) -> str:
     """Install one rendered profile. Raw request capture stays OFF unless *capture* (the
     operator's explicit --capture-requests). The capture checks (and the default's removal of
     the earlier installer's line) run before anything is installed, on exactly the home the
-    install targets; the opt-in's write follows the install and, if it fails, leaves capture
-    OFF and raises."""
+    install targets; the opt-in's write follows the install and, if it does not happen (a failed
+    write, or managed policy that changed meanwhile), raises CaptureWriteError with the profile
+    installed and its .env unchanged."""
     from hermes_cli.profile_distribution import install_distribution
     from hermes_cli.profiles import _canon_valid
 
     capture_preflight(get_profile_dir(_canon_valid(name)), enable=capture)
     plan = install_distribution(str(rendered_dir), name=name, force=True)
     if capture:
-        apply_capture_env(plan.target_dir, enable=True)
+        try:
+            apply_capture_env(plan.target_dir, enable=True)
+        except CaptureWriteError:
+            raise
+        except CaptureEnvManagedError as exc:
+            raise CaptureWriteError(f"{exc} (the profile is installed; its .env is unchanged)") from exc
     return str(plan.target_dir)
 
 

@@ -373,9 +373,62 @@ def test_ac_obs_f46_3(tmp_path, monkeypatch):
             os.environ[CAPTURE_KEY] = prior
 
 
-def test_obs_f46_opt_in_write_failure_leaves_capture_off(tmp_path, monkeypatch):
-    """The opt-in's write follows the install: if it fails (e.g. a bind-mounted .env answers
-    EBUSY), onboarding reports the error and capture stays OFF."""
+def _stub_gateway(module, monkeypatch):
+    """Stub only the gateway I/O of onboarding (preflight, RPCs, Bot-Mode metadata, bot chat,
+    fleet activation); render, install and the capture step run for real. Returns the list of
+    profiles whose metadata onboarding configured."""
+    meta = []
+    monkeypatch.setattr(module, "_gateway_preflight", lambda url: (True, ""))
+    monkeypatch.setattr(module, "_close_standalone", lambda token: None)
+    monkeypatch.setattr(module, "_profile_revisions", dict)
+    monkeypatch.setattr(module, "_configure_bot_meta", lambda name, ui, rev: meta.append(name) or True)
+    monkeypatch.setattr(module, "_ensure_canonical_bot_chat", lambda name: True)
+    monkeypatch.setattr(module, "_dispatch_rpc", lambda method, params: {"exists": True})
+    monkeypatch.setattr(module, "_room_exists", lambda state: True)
+    monkeypatch.setattr(module, "activate_shared_learnings", lambda **kw: None)
+    monkeypatch.setattr(module, "park_non_fleet_profiles", lambda names: None)
+    monkeypatch.setattr(module, "_resume_onboarded_cron", lambda new_jobs: {})
+    return meta
+
+
+def test_obs_f46_cli_flag_reaches_the_installed_env(tmp_path, monkeypatch):
+    """End to end through the parsed CLI, _cli_onboard, _run_onboard, _install and the real
+    install_distribution (gateway I/O stubbed): every coworker's installed active .env gets
+    HERMES_DUMP_REQUESTS=true only with --capture-requests, and a run without it turns it off."""
+    import argparse
+    from importlib import import_module
+    from hermes_cli.profiles import get_profile_dir
+
+    _, loaded = _load(tmp_path, monkeypatch)
+    module = loaded.module
+    _stub_gateway(module, monkeypatch)
+    types = list((yaml.safe_load(SPEC.read_text(encoding="utf-8")) or {}).get("types") or {})
+    assert types
+    cli = import_module(module.__name__ + ".cli")
+    root = argparse.ArgumentParser()
+    cli.setup_onboard(root)
+    base = ["coworker", str(SPEC), "--gateway-url", "ws://127.0.0.1:1/api/ws?token=x"]
+
+    def capture_values():
+        values = {}
+        for name in types:
+            env = Path(get_profile_dir(name)) / ".env"
+            values[name] = _env_assignments(env, CAPTURE_KEY) if env.exists() else []
+        return values
+
+    assert module._cli_onboard(root.parse_args(base)) == 0
+    assert all((Path(get_profile_dir(name)) / "config.yaml").exists() for name in types)
+    assert capture_values() == {name: [] for name in types}
+    assert module._cli_onboard(root.parse_args([*base, "--capture-requests"])) == 0
+    assert capture_values() == {name: [CAPTURE_VALUE] for name in types}
+    assert module._cli_onboard(root.parse_args(base)) == 0
+    assert capture_values() == {name: [] for name in types}
+
+
+def test_obs_f46_opt_in_write_failure_is_a_warning_on_an_installed_profile(tmp_path, monkeypatch):
+    """The opt-in's write follows the install. If it fails (e.g. a bind-mounted .env answers
+    EBUSY), _install raises CaptureWriteError with the profile installed and its .env unchanged,
+    and onboarding configures every profile and reports the failure as a capture warning."""
     import errno
     import pytest
     from hermes_cli.profiles import get_profile_dir
@@ -390,10 +443,79 @@ def test_obs_f46_opt_in_write_failure_leaves_capture_off(tmp_path, monkeypatch):
         raise OSError(errno.EBUSY, "Device or resource busy")
     monkeypatch.setattr(module, "_upsert_env_var", busy)
     monkeypatch.setattr(module, "_atomic_rewrite_preserving", busy)
-    with pytest.raises(module.CaptureEnvManagedError):
+    with pytest.raises(module.CaptureWriteError):
         module._install(str(rendered[coworker]), coworker, capture=True)
-    env = Path(get_profile_dir(coworker)) / ".env"
-    assert not env.exists() or _env_assignments(env, CAPTURE_KEY) == []
+    home = Path(get_profile_dir(coworker))
+    assert (home / "config.yaml").exists(), "the profile is installed before the capture write"
+    assert not (home / ".env").exists()
+
+    meta = _stub_gateway(module, monkeypatch)
+    types = list((yaml.safe_load(SPEC.read_text(encoding="utf-8")) or {}).get("types") or {})
+    result = module._run_onboard(str(SPEC), capture_requests=True)
+    assert result["ok"] is True, result
+    assert sorted(meta) == sorted(types)
+    warnings = result.get("capture_warnings", [])
+    assert sorted(w.split(":", 1)[0] for w in warnings) == sorted(f"capture {name}" for name in types)
+    assert not any("stays off" in w for w in warnings)
+    assert all(not (Path(get_profile_dir(name)) / ".env").exists() for name in types)
+
+
+def test_obs_f46_managed_pin_published_during_install_is_a_warning(tmp_path, monkeypatch):
+    """The opt-in decides managed policy inside core's .env lock, after the install. A falsy pin
+    published meanwhile refuses the write: the profile stays installed, its .env unchanged, and
+    _install raises CaptureWriteError (a warning for onboarding)."""
+    import contextlib
+    import pytest
+    from hermes_cli import config, managed_scope
+    from hermes_cli.profiles import get_profile_dir
+
+    _, loaded = _load(tmp_path, monkeypatch)
+    module = loaded.module
+    rendered = _render(loaded, SPEC, tmp_path / "out")
+    default_name = _default_profile_name(rendered)
+    coworker = next(n for n in rendered if n != default_name)
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / ".env").write_text("OTHER=1\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+
+    @contextlib.contextmanager
+    def lock(path):
+        (managed / ".env").write_text(f"{CAPTURE_KEY}=false\n", encoding="utf-8")
+        managed_scope.invalidate_managed_cache()
+        yield
+    monkeypatch.setattr(config, "_env_write_lock", lock)
+    with pytest.raises(module.CaptureWriteError, match="managed off"):
+        module._install(str(rendered[coworker]), coworker, capture=True)
+    home = Path(get_profile_dir(coworker))
+    assert (home / "config.yaml").exists()
+    assert not (home / ".env").exists()
+
+
+def test_obs_f46_default_refuses_a_hard_linked_env_that_holds_the_line(tmp_path, monkeypatch):
+    """A hard-linked .env that still holds the line earlier installers wrote keeps capture on and
+    cannot be rewritten without splitting the link: the default install refuses before anything
+    is installed and leaves both names as they are."""
+    import os
+    import pytest
+    from hermes_cli.profiles import get_profile_dir
+
+    _, loaded = _load(tmp_path, monkeypatch)
+    module = loaded.module
+    rendered = _render(loaded, SPEC, tmp_path / "out")
+    default_name = _default_profile_name(rendered)
+    coworker = next(n for n in rendered if n != default_name)
+    home = Path(get_profile_dir(coworker))
+    home.mkdir(parents=True)
+    backup = tmp_path / "backup.env"
+    body = f"KEEP=1\n{CAPTURE_KEY}={CAPTURE_VALUE}\n"
+    backup.write_text(body, encoding="utf-8")
+    os.link(backup, home / ".env")
+    with pytest.raises(module.CaptureEnvManagedError, match="hard-linked"):
+        module._install(str(rendered[coworker]), coworker)
+    assert backup.read_text(encoding="utf-8") == body and os.stat(backup).st_nlink == 2
+    assert not (home / "config.yaml").exists(), "install_distribution must not run after a refused preflight"
 
 
 def test_obs_f46_failed_install_skips_that_types_metadata(tmp_path, monkeypatch):
@@ -406,6 +528,7 @@ def test_obs_f46_failed_install_skips_that_types_metadata(tmp_path, monkeypatch)
     failing = types[0]
 
     def fake_install(rendered_dir, name, **kw):
+        assert kw == {}, "the default passes no capture flag"
         if name == failing:
             raise module.CaptureEnvManagedError("refused")
         return str(tmp_path / "homes" / name)
@@ -433,8 +556,9 @@ def test_obs_f46_post_install_capture_failure_finishes_onboarding(tmp_path, monk
     first = types[0]
 
     def fake_install(rendered_dir, name, **kw):
+        assert kw == {"capture": True}, "the opt-in reaches every install"
         if name == first:
-            raise module.CaptureWriteError("cannot write .env; raw request capture stays off")
+            raise module.CaptureWriteError("cannot write .env; the file is unchanged")
         return str(tmp_path / "homes" / name)
     meta = []
     monkeypatch.setattr(module, "_install", fake_install)
