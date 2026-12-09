@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import sys
 import threading
 from pathlib import Path
@@ -271,6 +272,46 @@ def _waits(hooks, monkeypatch) -> threading.Event:
     return waiting
 
 
+def _interrupting(hooks, fire):
+    """register_product_hook that raises KeyboardInterrupt at its first traced line where ``fire(frame)`` is true,
+    as an interrupt delivered at that exact line would; returns the wrapper and the line it fired at."""
+    code, fired = hooks.register_product_hook.__code__, []
+
+    def interrupt(frame, event, arg):
+        if event == "line" and not fired and fire(frame):
+            fired.append(frame.f_lineno)
+            raise KeyboardInterrupt
+        return interrupt
+
+    def register(*args):
+        sys.settrace(lambda frame, event, arg: interrupt if frame.f_code is code else None)
+        try:
+            return hooks.register_product_hook(*args)
+        finally:
+            sys.settrace(None)
+
+    return register, fired
+
+
+def _finally_line(fn) -> int:
+    """The first line inside the ``finally:`` of fn (register_product_hook has exactly one)."""
+    lines, start = inspect.getsourcelines(fn)
+    return start + next(i for i, line in enumerate(lines) if line.strip() == "finally:") + 1
+
+
+class _KeptCtx(_Ctx):
+    """A ctx that sets ``kept`` once the host has kept an unload callback."""
+
+    def __init__(self, plugin_id: str):
+        super().__init__(plugin_id)
+        self.kept = threading.Event()
+
+    def on_unload(self, callback):
+        result = super().on_unload(callback)
+        self.kept.set()
+        return result
+
+
 def test_a_concurrent_registration_publishes_only_once_the_ctx_is_bound(hooks, tmp_path, monkeypatch):
     waiting = _waits(hooks, monkeypatch)
     ctx = _HeldCtx("owner", fail=True)
@@ -390,7 +431,7 @@ def test_a_ctx_unloaded_while_it_binds_in_another_home_stores_nothing(hooks, tmp
 def test_an_interrupted_binder_still_wakes_the_registration_waiting_for_it(hooks, tmp_path, monkeypatch):
     waiting = _waits(hooks, monkeypatch)
     ctx = _HeldCtx("owner")
-    bound, fired = threading.Event(), []
+    bound = threading.Event()
     held_on_unload = ctx.on_unload
 
     def on_unload(callback):
@@ -399,22 +440,9 @@ def test_an_interrupted_binder_still_wakes_the_registration_waiting_for_it(hooks
         return result
 
     ctx.on_unload = on_unload
-    code = hooks.register_product_hook.__code__
-
-    def interrupt(frame, event, arg):  # the binder's first line after on_unload returned raises KeyboardInterrupt
-        if event == "line" and bound.is_set() and not fired:
-            fired.append(True)
-            raise KeyboardInterrupt
-        return interrupt
-
-    def binder():
-        sys.settrace(lambda frame, event, arg: interrupt if frame.f_code is code else None)
-        try:
-            hooks.register_product_hook(ctx, "early_veto", lambda **_: "a")
-        finally:
-            sys.settrace(None)
-
-    first, first_out = _in_thread(binder)
+    # the binder's first line after on_unload returned raises KeyboardInterrupt
+    binder, fired = _interrupting(hooks, lambda frame: bound.is_set())
+    first, first_out = _in_thread(binder, ctx, "early_veto", lambda **_: "a")
     second, second_out = None, {}
     try:
         assert ctx.entered.wait(10)
@@ -428,6 +456,45 @@ def test_an_interrupted_binder_still_wakes_the_registration_waiting_for_it(hooks
     assert fired and isinstance(first_out.get("error"), KeyboardInterrupt)
     assert not second.is_alive() and "error" not in second_out             # woken, it bound the ctx itself
     assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.call("policy_veto", home=_home(tmp_path), default=None) == "b"
+
+
+def test_a_callback_the_host_kept_from_an_interrupted_bind_still_bars_the_ctx(hooks, tmp_path):
+    old = _KeptCtx("owner")
+    # the interrupt lands on the binder's first line after the host kept the callback
+    binder, fired = _interrupting(hooks, lambda frame: old.kept.is_set())
+    first, first_out = _in_thread(binder, old, "early_veto", lambda **_: "old")
+    first.join(10)
+    assert fired and isinstance(first_out.get("error"), KeyboardInterrupt)
+    assert hooks.registered(_home(tmp_path), "early_veto") is None and len(old.unloads) == 1
+    old.unload()                                                           # the host unloads that load
+    hooks.register_product_hook(_Ctx("owner"), "policy_veto", lambda **_: "new")   # the reload
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(old, "early_veto", lambda **_: "stale")       # a retained old ctx
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.call("policy_veto", home=_home(tmp_path), default=None) == "new"
+
+
+def test_a_binder_interrupted_after_its_store_has_already_woken_the_waiter(hooks, tmp_path, monkeypatch):
+    waiting = _waits(hooks, monkeypatch)
+    ctx = _HeldCtx("owner")
+    target = _finally_line(hooks.register_product_hook)
+    # the interrupt lands on the finally's first line, after the store and before the finally takes the lock
+    binder, fired = _interrupting(hooks, lambda frame: frame.f_lineno == target)
+    first, first_out = _in_thread(binder, ctx, "early_veto", lambda **_: "a")
+    second, second_out = None, {}
+    try:
+        assert ctx.entered.wait(10)
+        second, second_out = _in_thread(hooks.register_product_hook, ctx, "policy_veto", lambda **_: "b")
+        assert waiting.wait(10)
+    finally:
+        ctx.release.set()
+        first.join(10)
+        if second is not None:
+            second.join(10)
+    assert fired == [target] and isinstance(first_out.get("error"), KeyboardInterrupt)
+    assert not second.is_alive() and "error" not in second_out             # it was woken when the bind succeeded
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "a"     # stored before the interrupt
     assert hooks.call("policy_veto", home=_home(tmp_path), default=None) == "b"
 
 

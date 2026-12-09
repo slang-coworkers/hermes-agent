@@ -63,7 +63,7 @@ ROOM_KINDS = frozenset({"room", "unknown", "no"})
 class _Binding:
     """One bind attempt: one ctx's unload callback for one home. The entries that ctx stores point at it; unload
     drops exactly those. Each attempt is its own object, so a callback left behind by a failed attempt retires
-    nothing that a later attempt stored.
+    nothing that a later attempt stored (it still bars the ctx when no bound attempt of it remains, see _unload).
 
     state: "pending" while ``ctx.on_unload`` runs, "bound" once it returned, "dead" after unload or a failed bind.
     seq orders the bindings by when their ctx first tried to register in the home (a retry after a failed bind
@@ -205,10 +205,12 @@ def register_product_hook(ctx, point: str, fn: Callable[..., Any]) -> None:
         if attempt is not None:
             # Bound before anything is stored, and outside the lock (the host runs unload callbacks under its own
             # locks). A ctx that cannot take the callback leaves no registration behind and may try again.
-            ctx.on_unload(lambda: _unload(key, attempt))
+            ctx_ref = _ref(ctx)
+            ctx.on_unload(lambda: _unload(key, attempt, ctx_ref))
             with _changed:
                 if attempt.state == "pending":
                     attempt.state = "bound"
+                _changed.notify_all()  # waiters wake now, not only in the finally an interrupt may skip
         with _changed:
             _refuse_if_gone(key, ctx, refused)  # it may have unloaded, here or in another home, meanwhile
             if binding.state != "bound" or _bound.get(key) is not binding:
@@ -255,9 +257,21 @@ def _end(key: tuple[str, int], binding: _Binding, *, unloaded: bool) -> int:
     return len(keys)
 
 
-def _unload(key: tuple[str, int], binding: _Binding) -> int:
-    """The unload callback of one ctx for one home: drops only the entries that ctx stored and still holds."""
-    return _end(key, binding, unloaded=True)
+def _unload(key: tuple[str, int], binding: _Binding, ctx_ref: Callable[[], Any] | None = None) -> int:
+    """The unload callback of one bind attempt: drops only the entries that attempt stored and still holds.
+
+    The host runs it when it unloads the ctx. An attempt already retired (a failed or interrupted bind whose callback
+    the host kept) stores nothing and drops nothing, but its ctx is unloading: it is barred from registering again
+    unless a bound attempt of the same ctx and home remains, whose own callback bars it.
+    """
+    with _changed:
+        if binding.state == "dead":
+            ctx = ctx_ref() if ctx_ref is not None else None
+            current = _bound.get(key)
+            if ctx is not None and (current is None or current.state != "bound"):
+                _remember_unloaded(ctx)
+            return 0
+        return _end(key, binding, unloaded=True)
 
 
 def registered(home: str | os.PathLike, point: str) -> str | None:
