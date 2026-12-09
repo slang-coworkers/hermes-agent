@@ -1419,22 +1419,10 @@ def _managed_floor_refusal() -> Optional[str]:
     if reason is None:
         return None
     os.environ[_LAZY_INSTALLS_OFF_ENV] = "1"
-    return (f"nv-coworker-compose: refusing: {reason}. The fleet's managed floor (safety pins, approval "
-            "keys, role map) does not hold. Make the managed config.yaml readable by this user and a valid "
-            "mapping, under a config backend that applies it, then restart.")
-
-
-def _refuse_tool_call(**_kwargs) -> Optional[dict[str, Any]]:
-    """pre_tool_call: block every tool (delegate_task included) while the managed floor is not
-    readable."""
-    message = _managed_floor_refusal()
-    return {"action": "block", "message": message} if message else None
-
-
-def _refuse_gateway_dispatch(**_kwargs) -> Optional[dict[str, Any]]:
-    """pre_gateway_dispatch: drop every inbound message while the managed floor is not readable."""
-    message = _managed_floor_refusal()
-    return {"action": "skip", "reason": message} if message else None
+    return (f"nv-coworker-compose: the fleet's managed floor (safety pins, approval keys, role map) "
+            f"does not hold: {reason}. On-demand installs are off for this process and onboarding is "
+            "refused. Make the managed config.yaml readable by this user and a valid mapping, under a "
+            "config backend that applies it, then restart.")
 
 
 def register(ctx) -> None:
@@ -1443,13 +1431,12 @@ def register(ctx) -> None:
 
     ctx.register_secret_source(OpenShellTrustSource())
     _strip_fleet_no_proxy()
-    # Start-time check of the managed fragment (core reads it fail-open). The hooks re-check on
-    # every tool call and inbound message, so a fragment that breaks later is refused too.
+    # Start-time check of the managed fragment (core reads it fail-open). No hook re-checks it
+    # per call: the fleet keeps a single pre_tool_call veto (nv-fleet-gates, AC-FLEET-F62-3) and
+    # this plugin registers no pre_gateway_dispatch hook (AC-RT-F02-4).
     refusal = _managed_floor_refusal()
     if refusal:
         logger.error("%s", refusal)
-    ctx.register_hook("pre_tool_call", _refuse_tool_call)
-    ctx.register_hook("pre_gateway_dispatch", _refuse_gateway_dispatch)
 
     # Plugin-relative key: get_config reads plugins.entries.nv-coworker-compose.settings.<key>.
     orchestrator_profile = ctx.get_config("orchestrator_profile", "orchestrator")

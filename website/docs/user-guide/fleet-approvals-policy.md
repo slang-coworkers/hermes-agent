@@ -113,11 +113,13 @@ no fragment). So the plugin also checks it:
   profile) declares a cap the pin would raise or replace. A fragment from before the pins
   does not count as installed, so a re-run writes them. After the write, Hermes' strict
   reader must read both pins back as the installing user, or the install fails.
-- **Runtime** (`pre_tool_call` and `pre_gateway_dispatch`, on every profile that enables
-  the plugin): while the managed `config.yaml` exists but cannot be read, does not parse,
-  is not a mapping, or the config backend does not apply it, every tool call is blocked
-  (`delegate_task` included), every inbound message is dropped, and
-  `HERMES_DISABLE_LAZY_INSTALLS=1` is set for the process, so no on-demand install runs.
+- **Start** (when a process that enables the plugin loads it, the gateway included): if
+  the managed `config.yaml` exists but cannot be read, does not parse, is not a mapping,
+  or the config backend does not apply it, the plugin logs an error and sets
+  `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no on-demand install runs. It adds
+  no hook: the fleet keeps one `pre_tool_call` veto (nv-fleet-gates), and this plugin
+  routes nothing. So in that state the delegation cap is not enforced at runtime; the
+  start error is the signal to repair the fragment and restart.
 - **Onboard** (`hermes onboard coworker`): refused before any install in the same cases.
 
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)

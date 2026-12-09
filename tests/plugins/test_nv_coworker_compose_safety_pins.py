@@ -16,6 +16,7 @@ readers then run in a fresh process against each rendered profile and the render
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -47,8 +48,8 @@ def _compose_of(loaded):
     return sys.modules[f"{loaded.module.__name__}.compose"]
 
 
-def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """``_load``, also returning the PluginManager that holds the plugin's hooks."""
+def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_dir: Path | None = None):
+    """``_load``, also returning the PluginManager. ``managed_dir`` is HERMES_MANAGED_DIR while register() runs."""
     home = tmp_path / "hermes-home"
     (home / "plugins").mkdir(parents=True)
     shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
@@ -59,6 +60,8 @@ def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
     monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    if managed_dir is not None:
+        monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
     manager = PluginManager()
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]
@@ -474,91 +477,106 @@ def test_a_reinstall_of_a_box_installed_before_the_pins_writes_them(box):
     assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is True
 
 
-# --- the runtime gate: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ----------------------
+# --- the start-time check: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ------------------
 
 
 @pytest.fixture
 def gate(tmp_path, monkeypatch):
-    """The plugin loaded through Hermes' PluginManager, HERMES_MANAGED_DIR at a dir holding a valid rendered fragment,
-    the lazy-install env switch unset (setenv first, so the teardown restores the suite's own value)."""
+    """A managed dir holding a valid rendered fragment, the lazy-install env switch unset (setenv first, so the
+    teardown restores the suite's own value), and ``start``: load the plugin through Hermes' PluginManager with
+    HERMES_MANAGED_DIR at that dir, so register() runs the start-time check."""
     from hermes_cli.managed_scope import invalidate_managed_cache
-    manager, _loaded = _load_with_manager(tmp_path, monkeypatch)
     managed = tmp_path / "managed-dir"
     managed.mkdir()
     (managed / "config.yaml").write_text(yaml.safe_dump(_rendered_fragment()), encoding="utf-8")
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
     invalidate_managed_cache()
-    yield manager, managed
+
+    def start():
+        invalidate_managed_cache()
+        return _load_with_manager(tmp_path, monkeypatch, managed_dir=managed)[0]
+
+    yield managed, start
     invalidate_managed_cache()
 
 
-def _verdicts(manager, direct: bool = False) -> tuple:
-    """What the manager's own hook dispatch returns for a delegate_task call and an inbound message. ``direct`` calls
-    the two registered callbacks instead: core's dispatch itself reads config, which an unconfigured Remote Config
-    backend refuses before any callback runs."""
-    if direct:
-        module = manager._plugins[PLUGIN_KEY].module
-        return (module._refuse_tool_call(tool_name="delegate_task", args={"goal": "x"}),
-                module._refuse_gateway_dispatch(event=None, gateway=None, session_store=None))
-    tool = manager.invoke_hook("pre_tool_call", tool_name="delegate_task", args={"goal": "x"})
-    dispatch = manager.invoke_hook("pre_gateway_dispatch", event=None, gateway=None, session_store=None)
-    return (tool[0] if tool else None), (dispatch[0] if dispatch else None)
+_NOT_HOLDING = "managed floor (safety pins, approval keys, role map) does not hold"
 
 
-def test_a_readable_fragment_passes_and_no_fragment_passes(gate):
-    manager, managed = gate
-    assert _verdicts(manager) == (None, None)
-    (managed / "config.yaml").unlink()
-    assert _verdicts(manager) == (None, None)
+def _start_errors(caplog) -> list:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR and _NOT_HOLDING in r.getMessage()]
+
+
+def _assert_no_veto(manager) -> None:
+    """The fleet keeps one pre_tool_call veto (nv-fleet-gates, AC-FLEET-F62-3) and this plugin routes nothing
+    (AC-RT-F02-4): the start-time check adds no hook."""
+    hooks = manager._plugins[PLUGIN_KEY].hooks_registered
+    assert "pre_tool_call" not in hooks and "pre_gateway_dispatch" not in hooks, hooks
+
+
+@pytest.mark.parametrize("fragment", ["valid", "absent"])
+def test_a_readable_fragment_or_no_fragment_starts_clean(gate, caplog, fragment):
+    managed, start = gate
+    if fragment == "absent":
+        (managed / "config.yaml").unlink()
+    caplog.set_level(logging.ERROR)
+    manager = start()
+    assert _start_errors(caplog) == []
     assert "HERMES_DISABLE_LAZY_INSTALLS" not in os.environ
+    _assert_no_veto(manager)
 
 
-def _assert_refused(manager, why: str, direct: bool = False) -> None:
-    tool, dispatch = _verdicts(manager, direct)
-    assert tool["action"] == "block" and why in tool["message"], tool
-    assert dispatch["action"] == "skip" and why in dispatch["reason"], dispatch
-    # Every on-demand install is switched off in this process: the fragment's pin holds without the fragment.
+def _assert_refused(module, why: str, tmp_path: Path) -> None:
+    """Every on-demand install is off in this process (the fragment's pin holds without the fragment), and
+    onboarding refuses before it reads the spec."""
     assert os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") == "1"
+    from hermes_cli.default_plugins import fetch_policy
     from pm.install import lazy_installs_allowed
     assert lazy_installs_allowed() is False
+    assert fetch_policy(tmp_path) == "denied"
+    got = module._run_onboard(str(tmp_path / "never-read.yaml"))
+    assert got["ok"] is False and why in got["error"], got
 
 
 @pytest.mark.parametrize(("raw", "why"), [(b"security: [unclosed\n", "cannot be read or parsed"),
                                           (b"- a\n- list\n", "is not a mapping")])
-def test_a_malformed_fragment_is_refused(gate, raw, why):
-    """codex r1 #2: core ignores a malformed fragment (fail-open); the plugin blocks every tool and drops every
-    inbound message."""
-    manager, managed = gate
+def test_a_malformed_fragment_is_refused_at_start(gate, caplog, tmp_path, raw, why):
+    """codex r1 #2: core ignores a malformed fragment (fail-open); the plugin refuses at start."""
+    managed, start = gate
     (managed / "config.yaml").write_bytes(raw)
-    _assert_refused(manager, why)
+    caplog.set_level(logging.ERROR)
+    manager = start()
+    assert any(why in m for m in _start_errors(caplog)), caplog.text
+    _assert_no_veto(manager)
+    _assert_refused(manager._plugins[PLUGIN_KEY].module, why, tmp_path)
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
-def test_a_fragment_the_runtime_user_cannot_read_is_refused(gate):
+def test_a_fragment_the_runtime_user_cannot_read_is_refused_at_start(gate, caplog, tmp_path):
     """codex r1 #2: a root-owned 0600 fragment reads as absent in core; here the runtime user cannot read it."""
-    manager, managed = gate
+    managed, start = gate
     (managed / "config.yaml").chmod(0)
     try:
-        _assert_refused(manager, "cannot be read or parsed")
+        caplog.set_level(logging.ERROR)
+        manager = start()
+        assert any("cannot be read or parsed" in m for m in _start_errors(caplog)), caplog.text
+        _assert_refused(manager._plugins[PLUGIN_KEY].module, "cannot be read or parsed", tmp_path)
     finally:
         (managed / "config.yaml").chmod(0o600)
 
 
-def test_a_config_backend_that_ignores_the_fragment_is_refused(gate, monkeypatch):
-    """codex r1 #1: under Remote Config core reads the managed scope as empty; the plugin refuses."""
-    manager, _managed = gate
+def test_a_config_backend_that_ignores_the_fragment_is_refused(gate, monkeypatch, tmp_path):
+    """codex r1 #1: under Remote Config core reads the managed scope as empty; the plugin refuses. The check is the
+    one register() runs, called directly: plugin discovery itself reads config, which an unconfigured Remote Config
+    backend refuses."""
+    _managed, start = gate
+    module = start()._plugins[PLUGIN_KEY].module
     _remote_backend(monkeypatch)
     try:
-        _assert_refused(manager, "does not apply the managed fragment", direct=True)
+        message = module._managed_floor_refusal()
+        assert message and _NOT_HOLDING in message and "does not apply the managed fragment" in message, message
+        _assert_refused(module, "does not apply the managed fragment", tmp_path)
     finally:
         from plugins.config_backends import remote
         remote._reset_for_tests()
-
-
-def test_onboard_refuses_before_any_install_when_the_fragment_is_unreadable(gate, tmp_path):
-    manager, managed = gate
-    (managed / "config.yaml").write_bytes(b"- not a mapping\n")
-    got = manager._plugins[PLUGIN_KEY].module._run_onboard(str(tmp_path / "never-read.yaml"))
-    assert got["ok"] is False and "not a mapping" in got["error"]
