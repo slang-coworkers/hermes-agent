@@ -169,7 +169,7 @@ def test_default_removes_the_line_earlier_installers_wrote(tmp_path, monkeypatch
     profile = tmp_path / "prof"
     profile.mkdir()
     env = profile / ".env"
-    env.write_bytes(f"A=1\r\n{CAPTURE_KEY}=true\r\nB=2\r\n{CAPTURE_KEY}=true".encode("utf-8"))
+    env.write_bytes(f"A=1\r\n{CAPTURE_KEY}=true\r\nB=2\r\n{CAPTURE_KEY}=true".encode())
     env.chmod(0o640)
     module.capture_preflight(str(profile))
     assert env.read_bytes() == b"A=1\r\nB=2\r\n"
@@ -211,6 +211,49 @@ def test_default_cleans_the_way_the_loader_decodes(tmp_path, monkeypatch):
     assert env.read_bytes() == b"# caf\xe9 notes\nB=\xe9\n"
 
 
+def test_default_cleanup_turns_capture_off_for_the_shipped_loader(tmp_path, monkeypatch):
+    """Checked against the loader this release ships (``load_hermes_dotenv``: its sanitizer, then its
+    dotenv parser), not against bytes only. For every encoding and line ending a legacy line can sit
+    in, an untouched copy of the file turns capture ON at load, and after the default install's
+    cleanup the same file loads with capture OFF and its other keys still set."""
+    import codecs
+
+    from hermes_cli.env_loader import load_hermes_dotenv
+
+    module = _load(tmp_path, monkeypatch)
+    legacy = f"{CAPTURE_KEY}=true"
+    bodies = {
+        "utf-8": f"KEEP_A=1\n{legacy}\n".encode(),
+        "utf-8 bom crlf": codecs.BOM_UTF8 + f"KEEP_A=1\r\n{legacy}\r\n".encode(),
+        "utf-8 no final newline": f"KEEP_A=1\n{legacy}".encode(),
+        "utf-16 le bom": codecs.BOM_UTF16_LE + f"KEEP_A=1\n{legacy}\n".encode("utf-16-le"),
+        "latin-1": b"# caf\xe9\nKEEP_A=1\n" + legacy.encode() + b"\n",
+    }
+    monkeypatch.delenv(CAPTURE_KEY, raising=False)
+    monkeypatch.delenv("KEEP_A", raising=False)
+
+    def loaded(home):
+        os.environ.pop(CAPTURE_KEY, None)
+        os.environ.pop("KEEP_A", None)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        load_hermes_dotenv(hermes_home=str(home), load_external_secrets=False)
+        return os.environ.get(CAPTURE_KEY), os.environ.get("KEEP_A")
+
+    try:
+        for label, body in bodies.items():
+            untouched = tmp_path / f"untouched-{label}"
+            cleaned = tmp_path / f"cleaned-{label}"
+            for home in (untouched, cleaned):
+                home.mkdir()
+                (home / ".env").write_bytes(body)
+            assert loaded(untouched) == ("true", "1"), f"{label}: the legacy line must be live before cleanup"
+            module.capture_preflight(str(cleaned))
+            assert loaded(cleaned) == (None, "1"), f"{label}: capture must load OFF after cleanup"
+    finally:
+        os.environ.pop(CAPTURE_KEY, None)
+        os.environ.pop("KEEP_A", None)
+
+
 def test_default_removes_only_top_level_legacy_bindings(tmp_path, monkeypatch):
     """A lookalike line inside a quoted multi-line value is data and stays; the BOM and CRLF stay."""
     import codecs
@@ -222,7 +265,7 @@ def test_default_removes_only_top_level_legacy_bindings(tmp_path, monkeypatch):
     body = f'Q="x\n{CAPTURE_KEY}=true\ny"\r\n{CAPTURE_KEY}=true\r\nB=2\r\n'
     env.write_bytes(codecs.BOM_UTF8 + body.encode("utf-8"))
     module.apply_capture_env(str(profile))
-    assert env.read_bytes() == codecs.BOM_UTF8 + f'Q="x\n{CAPTURE_KEY}=true\ny"\r\nB=2\r\n'.encode("utf-8")
+    assert env.read_bytes() == codecs.BOM_UTF8 + f'Q="x\n{CAPTURE_KEY}=true\ny"\r\nB=2\r\n'.encode()
 
 
 def test_default_leaves_linked_env_files_alone(tmp_path, monkeypatch):
@@ -272,7 +315,8 @@ def test_default_clears_an_inherited_default_acl(tmp_path, monkeypatch):
     env = profile / ".env"
     env.write_text(f"{CAPTURE_KEY}=true\n", encoding="utf-8")
     env.chmod(0o600)
-    if subprocess.run(["setfacl", "-d", "-m", "u:nobody:rw", str(profile)], capture_output=True).returncode != 0:
+    if subprocess.run(["setfacl", "-d", "-m", "u:nobody:rw", str(profile)], capture_output=True,
+                      check=False).returncode != 0:
         pytest.skip("this filesystem does not take default ACLs")
     try:
         os.getxattr(env, "system.posix_acl_access")

@@ -238,8 +238,10 @@ def test_ac_obs_f46_2(tmp_path, monkeypatch):
 def test_obs_f46_opt_in_is_the_per_run_cli_flag_only(tmp_path, monkeypatch):
     """Only the parsed `hermes onboard coworker --capture-requests` flag reaches _run_onboard
     with capture on: caller-supplied settings to onboard_coworker (the importable entry point,
-    the gateway tool) never do, whatever they say."""
+    the gateway tool) never do, whatever they say. Neither do the gateway tool's own handler
+    nor the /onboard-coworker slash command, whatever their arguments carry."""
     import argparse
+    import asyncio
     from importlib import import_module
 
     _, loaded = _load(tmp_path, monkeypatch)
@@ -253,12 +255,14 @@ def test_obs_f46_opt_in_is_the_per_run_cli_flag_only(tmp_path, monkeypatch):
 
     module.onboard_coworker(str(SPEC), settings={"in_process": True, "capture_requests": True})
     module.onboard_coworker(str(SPEC), settings={"gateway_url": url, "capture_requests": True})
+    assert '"ok": true' in module._tool_onboard_coworker({"spec": str(SPEC), "capture_requests": True})
+    assert '"ok": true' in asyncio.run(module._slash_onboard_coworker(f"{SPEC} {url} --capture-requests"))
     cli = import_module(module.__name__ + ".cli")
     root = argparse.ArgumentParser()
     cli.setup_onboard(root)
     module._cli_onboard(root.parse_args(["coworker", str(SPEC), "--gateway-url", url]))
     module._cli_onboard(root.parse_args(["coworker", str(SPEC), "--gateway-url", url, "--capture-requests"]))
-    assert seen == [False, False, False, True]
+    assert seen == [False, False, False, False, False, True]
 
 
 def test_obs_f46_opt_in_refuses_aliased_env_files_before_install(tmp_path, monkeypatch):
@@ -391,7 +395,6 @@ def test_obs_f46_failed_install_skips_that_types_metadata(tmp_path, monkeypatch)
     Bot-Mode metadata or bot chat either."""
     _, loaded = _load(tmp_path, monkeypatch)
     module = loaded.module
-    rendered = _render(loaded, SPEC, tmp_path / "probe")
     types = list((yaml.safe_load(SPEC.read_text(encoding="utf-8")) or {}).get("types") or {})
     assert types
     failing = types[0]
@@ -404,7 +407,7 @@ def test_obs_f46_failed_install_skips_that_types_metadata(tmp_path, monkeypatch)
     monkeypatch.setattr(module, "_install", fake_install)
     monkeypatch.setattr(module, "_profile_cron_jobs", lambda home: {})
     monkeypatch.setattr(module, "_shipped_cron_jobs", lambda d: {})
-    monkeypatch.setattr(module, "_profile_revisions", lambda: {})
+    monkeypatch.setattr(module, "_profile_revisions", dict)
     monkeypatch.setattr(module, "_configure_bot_meta", lambda name, ui, rev: meta.append(name) or True)
     monkeypatch.setattr(module, "_ensure_canonical_bot_chat", lambda name: chats.append(name) or True)
     monkeypatch.setattr(module, "_dispatch_rpc", lambda method, params: {"exists": True})
@@ -431,7 +434,7 @@ def test_obs_f46_post_install_capture_failure_finishes_onboarding(tmp_path, monk
     monkeypatch.setattr(module, "_install", fake_install)
     monkeypatch.setattr(module, "_profile_cron_jobs", lambda home: {})
     monkeypatch.setattr(module, "_shipped_cron_jobs", lambda d: {})
-    monkeypatch.setattr(module, "_profile_revisions", lambda: {})
+    monkeypatch.setattr(module, "_profile_revisions", dict)
     monkeypatch.setattr(module, "_configure_bot_meta", lambda name, ui, rev: meta.append(name) or True)
     monkeypatch.setattr(module, "_ensure_canonical_bot_chat", lambda name: True)
     monkeypatch.setattr(module, "_dispatch_rpc", lambda method, params: {"exists": True})
