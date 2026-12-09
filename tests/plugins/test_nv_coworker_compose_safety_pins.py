@@ -147,7 +147,7 @@ def _no_fetch(*_a, **_k):
     raise RuntimeError("fetch")
 pm_install._install = _no_fetch  # an on-demand install that got past the policy would fetch here
 try:
-    pm_install.ensure("ripgrep", base_env={})  # missing from this fresh home's store
+    pm_install.ensure("ripgrep", base_env={})  # missing from the empty store (HERMES_RUNTIME_DIR)
     ensure = "already installed"
 except pm_install.InstallError as e:
     ensure = "refused" if "lazy installs are disabled" in str(e) else str(e)
@@ -181,10 +181,11 @@ print(json.dumps({"lazy": lazy_installs_allowed(), "fetch": default_plugins.fetc
 def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False, managed_cap=None,
          **env_extra) -> dict:
     """Hermes' own readers in a fresh process. HERMES_MANAGED_DIR is a copy of the rendered managed dir; HERMES_HOME
-    holds the identity's rendered config.yaml (the root for the default profile, profiles/<name> for a role); no
-    other HERMES_* env; the env switch is explicitly off (HERMES_DISABLE_LAZY_INSTALLS=0, else the suite's child
+    holds the identity's rendered config.yaml (the root for the default profile, profiles/<name> for a role); besides
+    HERMES_RUNTIME_DIR (below), no other HERMES_* env; the env switch is explicitly off (HERMES_DISABLE_LAZY_INSTALLS=0, else the suite's child
     fence re-adds the parent's 1), so only config decides. Nothing is fetched: the default-plugin pass stops at the
-    catalog read, and pm.ensure of a package missing from the fresh store stops at the fetch. delegate_task builds a
+    catalog read, and pm.ensure of a package missing from the store stops at the fetch (HERMES_RUNTIME_DIR points
+    PM at an empty store, so a stamped install's populated store cannot answer first). delegate_task builds a
     subagent through its real path, with a caller cap of 100000, up to the child's AIAgent constructor (a mock that
     records its max_iterations and stops the spawn)."""
     managed = tmp_path / "managed-copy"
@@ -195,7 +196,7 @@ def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False
             frag.get("security", {}).pop("allow_lazy_installs", None)
             frag.pop("delegation", None)
         if managed_cap is not None:
-            frag["delegation"]["max_iterations"] = managed_cap
+            frag.setdefault("delegation", {})["max_iterations"] = managed_cap
         (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
     home = tmp_path / "hermes"
     if identity != "default":
@@ -204,7 +205,7 @@ def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False
     shutil.copy2(out_root / identity / "config.yaml", home / "config.yaml")
     env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
     env.update(HERMES_HOME=str(home), HERMES_MANAGED_DIR=str(managed), HOME=str(tmp_path),
-               HERMES_DISABLE_LAZY_INSTALLS="0", **env_extra)
+               HERMES_RUNTIME_DIR=str(tmp_path / "pm-store"), HERMES_DISABLE_LAZY_INSTALLS="0", **env_extra)
     run = subprocess.run([sys.executable, "-c", _PROBE], cwd=ROOT, env=env, capture_output=True, text=True,
                          timeout=180, check=False)
     assert run.returncode == 0, run.stderr[-3000:]
@@ -317,6 +318,28 @@ def test_profiles_the_install_replaces_are_not_checked_and_valid_caps_pass(tmp_p
     (root / "profiles" / ".deleted" / "old" / "config.yaml").write_text("delegation: {max_iterations: 1}\n")
     module.refuse_raised_caps_on_target(root, replaced=["builder"])
     with pytest.raises(module.CompositionError, match="existing profile 'builder'"):
+        module.refuse_raised_caps_on_target(root)
+
+
+def test_dirs_core_does_not_resolve_as_named_profiles_are_not_checked(tmp_path, monkeypatch):
+    """codex r2 #7: core always resolves ``default`` to the root config and lists only live dirs with a valid profile
+    id (hermes_cli/profiles.py _iter_named_profile_dirs). A cap in profiles/default, under a name that is not a profile
+    id, or in a tombstoned profile never loads, so it is not refused. A live profile reached through a symlink is
+    still checked."""
+    from hermes_constants import profile_tombstone_path
+    module = _compose_of(_load(tmp_path, monkeypatch))
+    root = _target(tmp_path, {"default": CAP, "Upper": 25, "gone": 25})
+    (root / "profiles" / "default").mkdir()
+    (root / "profiles" / "default" / "config.yaml").write_text("delegation: {max_iterations: 25}\n", encoding="utf-8")
+    tomb = profile_tombstone_path(root / "profiles" / "gone")
+    tomb.parent.mkdir(parents=True, exist_ok=True)
+    tomb.write_bytes(b"incomplete\n")
+    module.refuse_raised_caps_on_target(root)
+    real = tmp_path / "elsewhere" / "linked"
+    real.mkdir(parents=True)
+    (real / "config.yaml").write_text("delegation: {max_iterations: 25}\n", encoding="utf-8")
+    (root / "profiles" / "linked").symlink_to(real, target_is_directory=True)
+    with pytest.raises(module.CompositionError, match="existing profile 'linked'"):
         module.refuse_raised_caps_on_target(root)
 
 

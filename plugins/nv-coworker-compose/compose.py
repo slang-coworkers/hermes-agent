@@ -3578,14 +3578,20 @@ def refuse_raised_caps_on_target(hermes_root: Path, replaced: Iterable[str] = ()
     applies to every profile on the machine, not only to the ones a render writes: the
     root ``config.yaml`` (the default profile) and each ``profiles/<name>/config.yaml``
     are checked, except the profiles named in ``replaced`` (the install overwrites them
-    with a render that already passed the refusal). A config that cannot be read, does
-    not parse or is not a mapping is refused: its cap cannot be checked."""
+    with a render that already passed the refusal). A named profile is what core resolves
+    as one (hermes_cli/profiles.py ``_iter_named_profile_dirs``): a valid profile id other
+    than ``default`` (that name is always the root) whose dir is live (it has an identity
+    marker and no tombstone); a symlinked profile dir counts. A config that cannot be read,
+    does not parse or is not a mapping is refused: its cap cannot be checked."""
+    from hermes_constants import PROFILE_ID_RE, named_profile_is_live
+
     skip = set(replaced)
     targets = [("default", hermes_root / "config.yaml")]
     profiles = hermes_root / "profiles"
     if profiles.is_dir():
         for entry in sorted(profiles.iterdir()):
-            if entry.name.startswith(".") or entry.name in skip or not entry.is_dir():
+            if (entry.name == "default" or entry.name in skip or not PROFILE_ID_RE.match(entry.name)
+                    or not named_profile_is_live(entry)):
                 continue
             targets.append((entry.name, entry / "config.yaml"))
     for name, path in targets:
