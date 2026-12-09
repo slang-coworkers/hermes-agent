@@ -143,8 +143,9 @@ def _relink(target, link):
     os.symlink(target, link)
 
 
-def _run_critique(monkeypatch, session_id, verdict="approve"):
-    """Run the real codex_critique tool with a stubbed plugin-LLM lane."""
+def _run_critique(monkeypatch, session_id, verdict="approve", stage="OUTPUT_REVIEW", expect_ok=True):
+    """Run the real codex_critique tool with a stubbed plugin-LLM lane (and check that it answered ok with the
+    stubbed verdict, unless ``expect_ok`` is False)."""
     from agent import plugin_llm
     calls = {"n": 0}
 
@@ -152,14 +153,16 @@ def _run_critique(monkeypatch, session_id, verdict="approve"):
         calls["n"] += 1
         return plugin_llm.PluginLlmStructuredResult(
             text="{}", provider="test", model="test", agent_id="test",
-            parsed={"verdict": verdict, "stage": "OUTPUT_REVIEW",
+            parsed={"verdict": verdict, "stage": stage,
                     "findings": [{"location": "x.py:1", "problem": "p", "fix": "f"}]},
             content_type="json")
 
     monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _fake, raising=False)
-    registry.dispatch("codex_critique",
-                      {"stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]},
-                      session_id=session_id)
+    out = json.loads(registry.dispatch("codex_critique",
+                                       {"stage": stage, "artifacts": [{"name": "diff", "content": "x"}]},
+                                       session_id=session_id))
+    if expect_ok:
+        assert out.get("ok") is True and out.get("verdict") == verdict, out
     return calls
 
 
@@ -320,6 +323,53 @@ def test_ac_loop_f37_7(tmp_path, monkeypatch):
     _relink(home_o / "shared-learnings", home_o / "memories")
     assert _act(_gate(orch, "skill_manage", skill_op("write_file", outside))) != "block"
     assert _act(_gate(orch, "memory", mem_add)) != "block"   # orchestrator exempt even when the store path escapes
+
+
+def test_ac_loop_f37_8(tmp_path, monkeypatch):
+    """A must-fix OUTPUT_REVIEW keeps every critique-gated delivery shut; the NEWEST critique of the stage decides:
+    a later approve opens it and a must-fix after that shuts it again (NanoClaw gate-critique-on-deliver.sh:376-387)."""
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    _wire(manager, "add", "worker-a", "orch")
+    deliveries = [("message_agent", {"target": "orch", "message": "[Fix Report] done"}),
+                  ("kanban_complete", {"task_id": "t1", "summary": "done"}),
+                  ("terminal", {"command": "gh pr create --title x --body y"})]
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        d = _gate(manager, tool, args)
+        assert _act(d) == "block" and "must-fix" in d.get("message", "") and "OUTPUT_REVIEW" in d["message"], tool
+    _run_critique(monkeypatch, "sess-1", verdict="approve")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) != "block", tool
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) == "block", tool
+
+
+def test_ac_loop_f37_9(tmp_path, monkeypatch):
+    """With PLAN_REVIEW, CODE_REVIEW and OUTPUT_REVIEW required: a must-fix PLAN_REVIEW blocks, a must-fix
+    CODE_REVIEW does not (presence only, as in NanoClaw), a critique row with no verdict fails closed, and another
+    session's approve never clears this one."""
+    stages = ["PLAN_REVIEW", "CODE_REVIEW", "OUTPUT_REVIEW"]
+    manager, _, _ = _load(tmp_path, monkeypatch, required_stages=stages)
+    loaded = _loaded(manager)
+    done = ("kanban_complete", {"task_id": "t1", "summary": "done"})
+    for stage in stages:
+        _run_critique(monkeypatch, "s-ok", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # control: all approve
+    _run_critique(monkeypatch, "s-ok", stage="CODE_REVIEW", verdict="must-fix")
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # CODE_REVIEW: presence only
+    _run_critique(monkeypatch, "s-ok", stage="PLAN_REVIEW", verdict="must-fix")
+    d = _gate(manager, *done, session_id="s-ok")
+    assert _act(d) == "block" and "PLAN_REVIEW" in d["message"] and "must-fix" in d["message"]
+    for stage in stages:                                                    # another session approves everything
+        _run_critique(monkeypatch, "s-other", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) == "block"
+    for stage in ("PLAN_REVIEW", "CODE_REVIEW"):
+        _run_critique(monkeypatch, "s-none", stage=stage)
+    loaded.module.stores.record_critique("s-none", "OUTPUT_REVIEW")           # a row with no verdict recorded
+    d = _gate(manager, *done, session_id="s-none")
+    assert _act(d) == "block" and "no verdict" in d["message"] and "OUTPUT_REVIEW" in d["message"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1271,7 +1321,7 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(loaded.module.stores, "record_critique", _raise)
-    _run_critique(monkeypatch, "sR")                     # installs the stubbed backend
+    _run_critique(monkeypatch, "sR", expect_ok=False)    # installs the stubbed backend (its record fails here)
     if path == "tool":
         out = json.loads(registry.dispatch("codex_critique", {
             "stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]}, session_id="sR"))

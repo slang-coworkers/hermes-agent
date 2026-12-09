@@ -103,7 +103,7 @@ def _dispatch(stores, scope, handle, pass_name: str, tool: str, text: str, *, pl
     key = "code" if tool == "execute_code" else "command"
     with scope():
         for stage in STAGES:
-            stores.record_critique(sid, stage)
+            stores.record_critique(sid, stage, "approve", [text])  # an approving critique of the command
         if plan:
             stores.record_plan(sid)
         return _parse(handle(tool, {key: text}, task_id=sid, session_id=sid))
