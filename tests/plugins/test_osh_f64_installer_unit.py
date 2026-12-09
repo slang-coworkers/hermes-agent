@@ -204,7 +204,8 @@ def test_default_diff_seeds_fleet_gates_edges_db_path():
 def test_managed_installed_requires_ssh_host_and_approvals():
     """A managed fragment is 'installed' only with profile_roles AND expected_ssh_host AND
     the machine-wide GOV-F23 approval floor AND the §D6 plugins.scan_on_install: false guard
-    (F64-P2). A FLEET-F62 fragment (profile_roles only), an openshell fragment still missing the
+    (F64-P2) AND both safety pins (security.allow_lazy_installs false, delegation.max_iterations
+    250), so a re-run on a box installed before the pins writes them. A FLEET-F62 fragment (profile_roles only), an openshell fragment still missing the
     approval keys, and one still missing the scan guard each leave managed_installed False so the
     write backfills them — neither the ssh veto, the approval floor, nor the install-scan guard is
     left fail-open (a re-run without the guard hits the DANGEROUS verdict --force cannot override)."""
@@ -230,7 +231,13 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     base["security"] = {"approval": {"transport": "builtin"}}
     assert _installed(base) is False                               # roles+host+approvals but no §D6 scan guard (F64-P2)
     base["plugins"]["scan_on_install"] = False
-    assert _installed(base) is True                                # roles + host + approval floor + scan guard
+    assert _installed(base) is False                               # no safety pins (a pre-pin fragment)
+    base["security"]["allow_lazy_installs"] = False
+    assert _installed(base) is False                               # one pin only
+    base["delegation"] = {"max_iterations": "250"}
+    assert _installed(base) is False                               # a pin of the wrong type
+    base["delegation"] = {"max_iterations": 250}
+    assert _installed(base) is True                                # roles + host + approval floor + scan guard + pins
 
 
 def test_room_steps_carry_payload_and_execute_via_creator():

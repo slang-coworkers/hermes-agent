@@ -49,6 +49,7 @@ from .compose import (
     build_provision_plan,
     compose,
     load_spec,
+    managed_policy_refusal,
     park_non_fleet_profiles,
 )
 from .tools import CREATE_AGENT_SCHEMA, ONBOARD_COWORKER_SCHEMA, ONBOARD_PROJECT_SCHEMA
@@ -1053,6 +1054,12 @@ def _configure_bot_meta(profile: str, ui_meta: dict[str, Any], revisions: dict[s
 
 
 def _run_onboard(spec: str) -> dict[str, Any]:
+    # A gateway whose managed fragment is ignored (a config backend without the managed scope)
+    # or unreadable runs without the fleet floor: refuse before anything is installed.
+    refusal = managed_policy_refusal()
+    if refusal:
+        return {"ok": False, "error": f"managed fragment: {refusal}", "warnings": [refusal],
+                "resumed_cron_jobs": [], "kept_paused_cron_jobs": []}
     data = load_spec(spec)
     types = data.get("types") or {}
     failures: list[str] = []
@@ -1394,12 +1401,54 @@ def _strip_fleet_no_proxy() -> None:
         logger.warning("nv-coworker-compose: inherited NO_PROXY strip skipped", exc_info=True)
 
 
+# Core's opt-out of every on-demand install (pm/install.py lazy_installs_allowed and
+# hermes_cli/default_plugins.py fetch_policy read it before any config).
+_LAZY_INSTALLS_OFF_ENV = "HERMES_DISABLE_LAZY_INSTALLS"
+
+
+def _managed_floor_refusal() -> Optional[str]:
+    """The fail-closed managed-fragment check (``compose.managed_policy_refusal``) as a refusal
+    message, or None. On a refusal the process also switches every on-demand install off, so
+    the fragment's ``security.allow_lazy_installs: false`` holds without it; the switch stays
+    until the process restarts."""
+    try:
+        reason = managed_policy_refusal()
+    except Exception as exc:  # the check itself failed: refuse, never fail open
+        reason = f"the managed fragment check failed ({type(exc).__name__}: {exc})"
+    if reason is None:
+        return None
+    os.environ[_LAZY_INSTALLS_OFF_ENV] = "1"
+    return (f"nv-coworker-compose: refusing: {reason}. The fleet's managed floor (safety pins, approval "
+            "keys, role map) does not hold. Make the managed config.yaml readable by this user and a valid "
+            "mapping, under a config backend that applies it, then restart.")
+
+
+def _refuse_tool_call(**_kwargs) -> Optional[dict[str, Any]]:
+    """pre_tool_call: block every tool (delegate_task included) while the managed floor is not
+    readable."""
+    message = _managed_floor_refusal()
+    return {"action": "block", "message": message} if message else None
+
+
+def _refuse_gateway_dispatch(**_kwargs) -> Optional[dict[str, Any]]:
+    """pre_gateway_dispatch: drop every inbound message while the managed floor is not readable."""
+    message = _managed_floor_refusal()
+    return {"action": "skip", "reason": message} if message else None
+
+
 def register(ctx) -> None:
     from .cli import setup_coworker, setup_onboard
     from .openshell.trust_source import OpenShellTrustSource
 
     ctx.register_secret_source(OpenShellTrustSource())
     _strip_fleet_no_proxy()
+    # Start-time check of the managed fragment (core reads it fail-open). The hooks re-check on
+    # every tool call and inbound message, so a fragment that breaks later is refused too.
+    refusal = _managed_floor_refusal()
+    if refusal:
+        logger.error("%s", refusal)
+    ctx.register_hook("pre_tool_call", _refuse_tool_call)
+    ctx.register_hook("pre_gateway_dispatch", _refuse_gateway_dispatch)
 
     # Plugin-relative key: get_config reads plugins.entries.nv-coworker-compose.settings.<key>.
     orchestrator_profile = ctx.get_config("orchestrator_profile", "orchestrator")

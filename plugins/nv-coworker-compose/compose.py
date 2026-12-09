@@ -3552,15 +3552,102 @@ def _enforce_deny_floor(config: dict[str, Any]) -> None:
 
 
 def _refuse_raised_delegation_cap(config: dict[str, Any], profile: str) -> None:
-    """Refuse a profile whose ``delegation.max_iterations`` is an int below the managed
-    cap: the managed fragment wins at load, so it would raise that profile's cap. A
-    higher, null or absent cap is left as it is; the managed cap keeps or lowers it."""
+    """Refuse a profile whose declared ``delegation.max_iterations`` is not null and not an
+    integer of at least the managed cap. The managed fragment wins at load, so a lower cap
+    would be raised. A non-integer cap (float, bool, string) is refused too: Hermes passes
+    the value through as it is (10.0 runs 10 steps, true runs 1), so the managed 250 would
+    change it silently. A null or absent cap is left as it is."""
     cap = _get_dotted(config, "delegation.max_iterations")
     pinned = _SAFETY_PINS_MANAGED["delegation.max_iterations"]
-    if isinstance(cap, int) and not isinstance(cap, bool) and cap < pinned:
+    if cap is None:
+        return
+    if type(cap) is not int:
+        raise CompositionError(
+            f"{profile}: delegation.max_iterations {cap!r} is not an integer; declare an integer "
+            f"of at least the managed cap {pinned}, or no cap (the managed cap wins at load)")
+    if cap < pinned:
         raise CompositionError(
             f"{profile}: delegation.max_iterations {cap} is below the managed cap {pinned}, "
             f"which wins at load and would raise it; drop the per-profile cap")
+
+
+def refuse_raised_caps_on_target(hermes_root: Path, replaced: Iterable[str] = ()) -> None:
+    """Run the cap refusal on the profiles already on the target. The managed fragment
+    applies to every profile on the machine, not only to the ones a render writes: the
+    root ``config.yaml`` (the default profile) and each ``profiles/<name>/config.yaml``
+    are checked, except the profiles named in ``replaced`` (the install overwrites them
+    with a render that already passed the refusal). A config that cannot be read, does
+    not parse or is not a mapping is refused: its cap cannot be checked."""
+    skip = set(replaced)
+    targets = [("default", hermes_root / "config.yaml")]
+    profiles = hermes_root / "profiles"
+    if profiles.is_dir():
+        for entry in sorted(profiles.iterdir()):
+            if entry.name.startswith(".") or entry.name in skip or not entry.is_dir():
+                continue
+            targets.append((entry.name, entry / "config.yaml"))
+    for name, path in targets:
+        label = f"existing profile {name!r} ({path})"
+        try:
+            path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CompositionError(f"{label}: config cannot be read ({exc}); "
+                                   "its delegation cap cannot be checked") from exc
+        try:
+            config = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise CompositionError(f"{label}: config cannot be read or parsed ({exc}); "
+                                   "its delegation cap cannot be checked") from exc
+        if config is None:
+            continue
+        if not isinstance(config, dict):
+            raise CompositionError(f"{label}: config is not a mapping; its delegation cap cannot be checked")
+        _refuse_raised_delegation_cap(config, label)
+
+
+def managed_policy_refusal(*, require_pins: bool = False) -> Optional[str]:
+    """Why this process cannot rely on the managed fragment, or None.
+
+    Core reads the managed ``config.yaml`` fail-open: an unreadable or malformed file, or a
+    config backend that does not apply the managed scope, leaves every profile without the
+    fleet floor (the safety pins, the approval keys, the fleet role map). This check is
+    fail-closed, as the user that runs it:
+
+    - no managed dir, or no ``config.yaml`` in it: None (no fragment is installed);
+    - the file exists but the active config backend does not apply the managed scope;
+    - the file cannot be read, does not parse, or is not a mapping;
+    - with ``require_pins``, the parsed fragment does not carry both safety pins.
+    """
+    from hermes_cli import managed_scope
+    from hermes_cli.config_backend import get_config_backend
+
+    try:
+        managed_dir = managed_scope.get_managed_dir()
+        if managed_dir is None:
+            return "no managed dir resolves" if require_pins else None
+        path = managed_dir / "config.yaml"
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return f"no managed fragment at {path}" if require_pins else None
+        backend = get_config_backend()
+        if not backend.honors_managed_config():
+            return (f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not "
+                    f"apply the managed fragment {path}")
+        loaded = managed_scope.load_managed_config(strict=True)
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return f"the managed fragment cannot be read or parsed by this user ({type(exc).__name__}: {exc})"
+    if raw is not None and not isinstance(raw, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if require_pins:
+        for dotted, value in _SAFETY_PINS_MANAGED.items():
+            got = _get_dotted(loaded, dotted)
+            if type(got) is not type(value) or got != value:
+                return f"the managed fragment {path} does not pin {dotted}: {value!r} (it reads {got!r})"
+    return None
 
 
 def _build_managed_fragment(profile_roles: dict[str, str],

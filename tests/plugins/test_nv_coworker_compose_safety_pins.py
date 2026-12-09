@@ -39,6 +39,16 @@ SKIPPED = {"installed": [], "owed": [], "skipped": "lazy-installs-disabled"}
 
 def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A tmp HERMES_HOME with the plugin copied in and enabled (empty bundled dir); return the loaded plugin."""
+    return _load_with_manager(tmp_path, monkeypatch)[1]
+
+
+def _compose_of(loaded):
+    """The plugin's compose submodule, as the loader imported it."""
+    return sys.modules[f"{loaded.module.__name__}.compose"]
+
+
+def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """``_load``, also returning the PluginManager that holds the plugin's hooks."""
     home = tmp_path / "hermes-home"
     (home / "plugins").mkdir(parents=True)
     shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
@@ -53,7 +63,7 @@ def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]
     assert loaded.enabled is True and loaded.module is not None, getattr(loaded, "error", None)
-    return loaded
+    return manager, loaded
 
 
 def _spec(tmp_path: Path, mutate) -> Path:
@@ -114,11 +124,14 @@ def test_every_rendered_profile_still_carries_the_hostile_values(rendered):
 
 
 _PROBE = r"""
-import json, os
+import json, os, threading
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+import pm.install as pm_install
 from pm.install import lazy_installs_allowed
 from hermes_cli import default_plugins
 from agent.subagents import config as delegation
+from agent.subagents.spawn import delegate_task
 home = Path(os.environ["HERMES_HOME"])
 def _no_catalog():
     raise RuntimeError("catalog read")
@@ -127,8 +140,38 @@ try:
     install = default_plugins.install_defaults(home)
 except RuntimeError as e:
     install = str(e)
+def _no_fetch(*_a, **_k):
+    raise RuntimeError("fetch")
+pm_install._install = _no_fetch  # an on-demand install that got past the policy would fetch here
+try:
+    pm_install.ensure("ripgrep", base_env={})  # missing from this fresh home's store
+    ensure = "already installed"
+except pm_install.InstallError as e:
+    ensure = "refused" if "lazy installs are disabled" in str(e) else str(e)
+except RuntimeError as e:
+    ensure = str(e)
+parent = MagicMock()
+parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "probe", "openrouter"
+parent.api_mode, parent.model, parent.platform = "chat_completions", "probe/model", "cli"
+parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
+parent._session_db, parent._delegate_depth, parent._active_children = None, 0, []
+parent._active_children_lock = threading.Lock()
+parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
+class _Built(Exception):
+    pass
+seen = {}
+def _child(*_a, **kwargs):  # the real spawn path reaches the child's constructor; nothing runs after it
+    seen["max_iterations"] = kwargs.get("max_iterations", "no max_iterations kwarg")
+    raise _Built()
+with patch("run_agent.AIAgent", side_effect=_child):
+    try:
+        delegate_task(goal="probe", parent_agent=parent, max_iterations=100000)  # a caller's cap is ignored
+    except _Built:
+        pass
+child_cap = seen.get("max_iterations", "no child built")
 print(json.dumps({"lazy": lazy_installs_allowed(), "fetch": default_plugins.fetch_policy(home), "install": install,
-                  "max_iterations": delegation._load_config().get("max_iterations", "unset")}))
+                  "ensure": ensure, "max_iterations": delegation._load_config().get("max_iterations", "unset"),
+                  "child_max_iterations": child_cap}))
 """
 
 
@@ -137,15 +180,17 @@ def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False
     """Hermes' own readers in a fresh process. HERMES_MANAGED_DIR is a copy of the rendered managed dir; HERMES_HOME
     holds the identity's rendered config.yaml (the root for the default profile, profiles/<name> for a role); no
     other HERMES_* env; the env switch is explicitly off (HERMES_DISABLE_LAZY_INSTALLS=0, else the suite's child
-    fence re-adds the parent's 1), so only config decides. Nothing is fetched: the probe reads the policy, and the
-    default-plugin pass stops at the catalog read."""
+    fence re-adds the parent's 1), so only config decides. Nothing is fetched: the default-plugin pass stops at the
+    catalog read, and pm.ensure of a package missing from the fresh store stops at the fetch. delegate_task builds a
+    subagent through its real path, with a caller cap of 100000, up to the child's AIAgent constructor (a mock that
+    records its max_iterations and stops the spawn)."""
     managed = tmp_path / "managed-copy"
     shutil.copytree(out_root / "managed", managed)
     if strip_pins or managed_cap is not None:
         frag = _read(managed / "config.yaml")
-        if strip_pins:
-            frag["security"].pop("allow_lazy_installs")
-            frag.pop("delegation")
+        if strip_pins:  # idempotent: a fragment without the pins (the base) is left as it is
+            frag.get("security", {}).pop("allow_lazy_installs", None)
+            frag.pop("delegation", None)
         if managed_cap is not None:
             frag["delegation"]["max_iterations"] = managed_cap
         (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
@@ -166,16 +211,19 @@ def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False
 @pytest.mark.parametrize("identity", ["builder", "reviewer", "default"])
 def test_the_real_loader_applies_both_pins(tmp_path, rendered, identity):
     """Two roles and the default profile, each switching lazy installs on and lifting the cap: pm refuses on-demand
-    installs, the default-plugin pass fetches nothing, and every subagent gets 250."""
+    installs (pm.ensure of a missing package never reaches the fetch), the default-plugin pass fetches nothing, and
+    the subagent delegate_task builds gets 250."""
     got = _run(tmp_path, rendered, identity)
-    assert got == {"lazy": False, "fetch": "denied", "install": SKIPPED, "max_iterations": CAP}
+    assert got == {"lazy": False, "fetch": "denied", "install": SKIPPED, "ensure": "refused", "max_iterations": CAP,
+                   "child_max_iterations": CAP}
 
 
 def test_the_loader_check_can_fail(tmp_path, rendered):
     """The same run with both pins taken out of the managed copy: the hostile profile wins, so the test above is not
     green by construction."""
     got = _run(tmp_path, rendered, "builder", strip_pins=True)
-    assert got == {"lazy": True, "fetch": "allowed", "install": "catalog read", "max_iterations": 100000}
+    assert got == {"lazy": True, "fetch": "allowed", "install": "catalog read", "ensure": "fetch",
+                   "max_iterations": 100000, "child_max_iterations": 100000}
 
 
 @pytest.mark.parametrize(("managed_cap", "want"), [(None, CAP), (123, 123)])
@@ -197,15 +245,21 @@ def _declare_cap(where: str, cap):
     return mutate
 
 
-@pytest.mark.parametrize("where", ["type", "default", "spine"])
-def test_a_lower_declared_cap_is_refused_before_any_write(tmp_path, monkeypatch, where):
-    """A cap below 250 declared on a type, the default profile or a spine would be raised by the managed pin, so the
-    render refuses it, and writes nothing."""
+# A cap the managed 250 would raise (below it), or one that is not an integer: Hermes passes the declared value through
+# as it is (10.0 runs 10 steps, true runs 1), so the managed int would change its meaning silently.
+_REFUSED_CAPS = [CAP - 1, 0, -1, 10.0, True, False, "10", "300", 300.0, [300], {"n": 300}]
+
+
+@pytest.mark.parametrize(("where", "cap"), [(w, CAP - 1) for w in ("type", "default", "spine")]
+                         + [("type", c) for c in _REFUSED_CAPS[1:]] + [("default", 10.0), ("spine", True)])
+def test_a_lower_declared_cap_is_refused_before_any_write(tmp_path, monkeypatch, where, cap):
+    """A cap below 250, or a non-integer cap (float, bool, string, list, mapping), declared on a type, the default
+    profile or a spine is refused at render, and nothing is written."""
     loaded = _load(tmp_path, monkeypatch)
     out = tmp_path / "out"
     out.mkdir()
     with pytest.raises(loaded.module.CompositionError) as exc:
-        loaded.module.compose(str(_spec(tmp_path, _declare_cap(where, CAP - 1))), str(out))
+        loaded.module.compose(str(_spec(tmp_path, _declare_cap(where, cap))), str(out))
     assert "delegation.max_iterations" in str(exc.value)
     assert list(out.iterdir()) == []
 
@@ -218,3 +272,293 @@ def test_a_cap_the_pin_does_not_raise_renders(tmp_path, monkeypatch, cap):
     out.mkdir()
     loaded.module.compose(str(_spec(tmp_path, _declare_cap("type", cap))), str(out))
     assert _read(out / "managed" / "config.yaml")["delegation"]["max_iterations"] == CAP
+
+
+# --- profiles already on the target (codex r1 #4) -----------------------------------------------------------------
+
+
+def _target(tmp_path: Path, caps: dict) -> Path:
+    """A Hermes root: ``caps['default']`` goes in the root config.yaml, every other key in profiles/<key>/config.yaml.
+    A value of ``...`` writes no delegation key; a ``bytes`` value is written as the raw file."""
+    root = tmp_path / "target"
+    for name, cap in caps.items():
+        path = root / "config.yaml" if name == "default" else root / "profiles" / name / "config.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(cap, bytes):
+            path.write_bytes(cap)
+            continue
+        cfg = {"model": {"default": "x"}} if cap is ... else {"delegation": {"max_iterations": cap}}
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("name", ["default", "stray"])
+@pytest.mark.parametrize("cap", [25, 10.0, True, "10"])
+def test_a_profile_already_on_the_target_is_refused(tmp_path, monkeypatch, name, cap):
+    """The managed fragment applies to every profile on the machine. A profile the render does not write (the root
+    default, or a stray named one) with a cap the pin would raise or replace is refused, by name."""
+    module = _compose_of(_load(tmp_path, monkeypatch))
+    root = _target(tmp_path, {"default": ..., "fine": CAP + 1, name: cap})
+    with pytest.raises(module.CompositionError) as exc:
+        module.refuse_raised_caps_on_target(root)
+    assert f"existing profile {name!r}" in str(exc.value) and "delegation.max_iterations" in str(exc.value)
+
+
+def test_profiles_the_install_replaces_are_not_checked_and_valid_caps_pass(tmp_path, monkeypatch):
+    """A profile the install overwrites with the render is skipped; absent, null, 250 and higher caps, an empty
+    config and a profile dir without a config pass."""
+    module = _compose_of(_load(tmp_path, monkeypatch))
+    root = _target(tmp_path, {"default": None, "a": CAP, "b": CAP + 1, "c": ..., "d": b"", "builder": 25})
+    (root / "profiles" / "no-config").mkdir()
+    (root / "profiles" / ".deleted" / "old").mkdir(parents=True)
+    (root / "profiles" / ".deleted" / "old" / "config.yaml").write_text("delegation: {max_iterations: 1}\n")
+    module.refuse_raised_caps_on_target(root, replaced=["builder"])
+    with pytest.raises(module.CompositionError, match="existing profile 'builder'"):
+        module.refuse_raised_caps_on_target(root)
+
+
+@pytest.mark.parametrize("raw", [b"delegation: [unclosed\n", b"- a list\n"])
+def test_a_target_config_that_cannot_be_checked_is_refused(tmp_path, monkeypatch, raw):
+    """A malformed or non-mapping profile config cannot be checked, so it is refused."""
+    module = _compose_of(_load(tmp_path, monkeypatch))
+    root = _target(tmp_path, {"stray": raw})
+    with pytest.raises(module.CompositionError, match="existing profile 'stray'"):
+        module.refuse_raised_caps_on_target(root)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_an_unreadable_target_config_is_refused(tmp_path, monkeypatch):
+    module = _compose_of(_load(tmp_path, monkeypatch))
+    root = _target(tmp_path, {"stray": CAP})
+    cfg = root / "profiles" / "stray" / "config.yaml"
+    cfg.chmod(0)
+    try:
+        with pytest.raises(module.CompositionError, match="existing profile 'stray'.*cannot be read"):
+            module.refuse_raised_caps_on_target(root)
+    finally:
+        cfg.chmod(0o600)
+
+
+# --- the OpenShell installer (codex r1 #1, #2, #4; the pins reach an installed box) ---------------------------------
+
+
+def _installer():
+    import importlib.util
+    path = PLUGIN_SRC / "openshell" / "installer.py"
+    spec = importlib.util.spec_from_file_location("nv_compose_safety_pins_installer", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rendered_fragment() -> dict:
+    return {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": CAP},
+            "plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": {"builder": "worker"}}}}}}
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    """An installer context: HERMES_HOME (the target root) and HERMES_MANAGED_DIR, a render out dir with a managed
+    fragment, the file config backend."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    home, managed, out = tmp_path / "home", tmp_path / "managed", tmp_path / "render"
+    for d in (home, managed, out / "managed"):
+        d.mkdir(parents=True)
+    (out / "managed" / "config.yaml").write_text(yaml.safe_dump(_rendered_fragment()), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.delenv("HERMES_CONFIG_BACKEND", raising=False)
+    invalidate_managed_cache()
+    inst = _installer()
+    ctx = {"home": str(home), "managed_dir": str(managed), "out": str(out), "spec": {}}
+    yield inst, ctx, home, managed
+    invalidate_managed_cache()
+
+
+def _remote_backend(monkeypatch):
+    """Select Hermes' real Remote Config backend, which does not apply the managed scope."""
+    from hermes_cli import config_backend
+    from plugins.config_backends import remote
+    monkeypatch.setenv(config_backend.BACKEND_ENV, "remote")
+    monkeypatch.delenv("HERMES_CONFIG_INSTANCE_ID", raising=False)
+    monkeypatch.setattr(config_backend, "_BOOTSTRAPPED", True)
+    remote._reset_for_tests()
+    assert config_backend.get_config_backend().honors_managed_config() is False
+
+
+def test_the_installer_mirror_of_the_pins_matches_compose(tmp_path, monkeypatch):
+    """collect_home_state reads the home without importing compose, so it states the pins itself."""
+    assert _installer()._SAFETY_PINS == _compose_of(_load(tmp_path, monkeypatch))._SAFETY_PINS_MANAGED
+
+
+def test_the_managed_write_installs_the_pins_and_reads_them_back(box):
+    """The write lands both pins, and Hermes' strict reader (as this user) reads them back."""
+    inst, ctx, _home, managed = box
+    inst._execute_step(inst.Step("# write managed", "managed_write"), ctx)
+    written = _read(managed / "config.yaml")
+    assert written["security"]["allow_lazy_installs"] is False and written["delegation"]["max_iterations"] == CAP
+
+
+def test_a_managed_write_whose_result_lacks_the_pins_is_refused(box):
+    """A render without the pins (an old compose) is written but reported as not in force: the install fails."""
+    inst, ctx, _home, _managed = box
+    (Path(ctx["out"]) / "managed" / "config.yaml").write_text(
+        yaml.safe_dump({"plugins": {"entries": {}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not in force.*does not pin"):
+        inst._execute_step(inst.Step("# write managed", "managed_write"), ctx)
+
+
+@pytest.mark.parametrize("name", ["default", "stray"])
+def test_the_install_refuses_a_lower_cap_already_on_the_box_before_any_write(box, name):
+    """codex r1 #4: a profile on the box that the render does not replace, with a cap the fragment would raise, stops
+    the install in the preflight (before any step) and again at the managed write."""
+    inst, ctx, home, managed = box
+    path = home / "config.yaml" if name == "default" else home / "profiles" / name / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"delegation": {"max_iterations": 25}}), encoding="utf-8")
+    steps = [inst.Step(["hermes", "profile", "install", "out/builder", "--name", "builder", "-y"], "profile_install"),
+             inst.Step("# write managed", "managed_write")]
+    with pytest.raises(ValueError, match=f"existing profile {name!r}"):
+        inst._preflight_managed_floor(steps, ctx)
+    with pytest.raises(ValueError, match=f"existing profile {name!r}"):
+        inst._execute_step(steps[1], ctx)
+    assert not (managed / "config.yaml").exists()
+
+
+def test_the_install_skips_the_profiles_it_replaces(box):
+    """A spec role the plan (re)installs is overwritten by the render, so its old cap does not stop the install."""
+    inst, ctx, home, managed = box
+    old = home / "profiles" / "builder" / "config.yaml"
+    old.parent.mkdir(parents=True)
+    old.write_text(yaml.safe_dump({"delegation": {"max_iterations": 25}}), encoding="utf-8")
+    steps = [inst.Step(["hermes", "profile", "install", "out/builder", "--name", "builder", "--force", "-y"],
+                       "profile_force"),
+             inst.Step("# write managed", "managed_write")]
+    inst._preflight_managed_floor(steps, ctx)
+    assert ctx["replaced_profiles"] == ["builder"]
+    inst._execute_step(steps[1], ctx)
+    assert _read(managed / "config.yaml")["delegation"]["max_iterations"] == CAP
+
+
+def test_the_install_refuses_a_config_backend_that_ignores_the_fragment(box, monkeypatch):
+    """codex r1 #1: under a backend that does not apply the managed scope (Remote Config) the install is refused."""
+    inst, ctx, _home, managed = box
+    _remote_backend(monkeypatch)
+    try:
+        with pytest.raises(ValueError, match="does not apply the managed fragment"):
+            inst._preflight_managed_floor([inst.Step("# write managed", "managed_write")], ctx)
+    finally:
+        from plugins.config_backends import remote
+        remote._reset_for_tests()
+    assert not (managed / "config.yaml").exists()
+
+
+def test_a_reinstall_of_a_box_installed_before_the_pins_writes_them(box):
+    """An earlier install's fragment (roles, ssh hosts, approval floor, scan guard, no pins) is not 'installed', so a
+    re-run plans the managed write that carries the pins to the box."""
+    inst, _ctx, home, managed = box
+    (home / "plugins").mkdir()
+    spec_path = ROOT / "tests" / "e2e-scenarios" / "OSH-F64" / "spec" / "coworker-types.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    roles, hosts = inst._managed_fleet_maps(spec)
+    old = {"approvals": {"mode": "smart"}, "security": {"approval": {"transport": "builtin"}},
+           "plugins": {"scan_on_install": False,
+                       "entries": {"nv-fleet-gates": {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}
+    (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
+    state = inst.collect_home_state(spec, str(spec_path))
+    assert state["managed_installed"] is False
+    assert any(step.tag == "managed_write" for step in inst.build_plan(state, str(spec_path), "a" * 40))
+    old["security"]["allow_lazy_installs"] = False
+    old["delegation"] = {"max_iterations": CAP}
+    (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
+    assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is True
+
+
+# --- the runtime gate: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ----------------------
+
+
+@pytest.fixture
+def gate(tmp_path, monkeypatch):
+    """The plugin loaded through Hermes' PluginManager, HERMES_MANAGED_DIR at a dir holding a valid rendered fragment,
+    the lazy-install env switch unset (setenv first, so the teardown restores the suite's own value)."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    manager, _loaded = _load_with_manager(tmp_path, monkeypatch)
+    managed = tmp_path / "managed-dir"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(yaml.safe_dump(_rendered_fragment()), encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
+    invalidate_managed_cache()
+    yield manager, managed
+    invalidate_managed_cache()
+
+
+def _verdicts(manager, direct: bool = False) -> tuple:
+    """What the manager's own hook dispatch returns for a delegate_task call and an inbound message. ``direct`` calls
+    the two registered callbacks instead: core's dispatch itself reads config, which an unconfigured Remote Config
+    backend refuses before any callback runs."""
+    if direct:
+        module = manager._plugins[PLUGIN_KEY].module
+        return (module._refuse_tool_call(tool_name="delegate_task", args={"goal": "x"}),
+                module._refuse_gateway_dispatch(event=None, gateway=None, session_store=None))
+    tool = manager.invoke_hook("pre_tool_call", tool_name="delegate_task", args={"goal": "x"})
+    dispatch = manager.invoke_hook("pre_gateway_dispatch", event=None, gateway=None, session_store=None)
+    return (tool[0] if tool else None), (dispatch[0] if dispatch else None)
+
+
+def test_a_readable_fragment_passes_and_no_fragment_passes(gate):
+    manager, managed = gate
+    assert _verdicts(manager) == (None, None)
+    (managed / "config.yaml").unlink()
+    assert _verdicts(manager) == (None, None)
+    assert "HERMES_DISABLE_LAZY_INSTALLS" not in os.environ
+
+
+def _assert_refused(manager, why: str, direct: bool = False) -> None:
+    tool, dispatch = _verdicts(manager, direct)
+    assert tool["action"] == "block" and why in tool["message"], tool
+    assert dispatch["action"] == "skip" and why in dispatch["reason"], dispatch
+    # Every on-demand install is switched off in this process: the fragment's pin holds without the fragment.
+    assert os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") == "1"
+    from pm.install import lazy_installs_allowed
+    assert lazy_installs_allowed() is False
+
+
+@pytest.mark.parametrize(("raw", "why"), [(b"security: [unclosed\n", "cannot be read or parsed"),
+                                          (b"- a\n- list\n", "is not a mapping")])
+def test_a_malformed_fragment_is_refused(gate, raw, why):
+    """codex r1 #2: core ignores a malformed fragment (fail-open); the plugin blocks every tool and drops every
+    inbound message."""
+    manager, managed = gate
+    (managed / "config.yaml").write_bytes(raw)
+    _assert_refused(manager, why)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_a_fragment_the_runtime_user_cannot_read_is_refused(gate):
+    """codex r1 #2: a root-owned 0600 fragment reads as absent in core; here the runtime user cannot read it."""
+    manager, managed = gate
+    (managed / "config.yaml").chmod(0)
+    try:
+        _assert_refused(manager, "cannot be read or parsed")
+    finally:
+        (managed / "config.yaml").chmod(0o600)
+
+
+def test_a_config_backend_that_ignores_the_fragment_is_refused(gate, monkeypatch):
+    """codex r1 #1: under Remote Config core reads the managed scope as empty; the plugin refuses."""
+    manager, _managed = gate
+    _remote_backend(monkeypatch)
+    try:
+        _assert_refused(manager, "does not apply the managed fragment", direct=True)
+    finally:
+        from plugins.config_backends import remote
+        remote._reset_for_tests()
+
+
+def test_onboard_refuses_before_any_install_when_the_fragment_is_unreadable(gate, tmp_path):
+    manager, managed = gate
+    (managed / "config.yaml").write_bytes(b"- not a mapping\n")
+    got = manager._plugins[PLUGIN_KEY].module._run_onboard(str(tmp_path / "never-read.yaml"))
+    assert got["ok"] is False and "not a mapping" in got["error"]

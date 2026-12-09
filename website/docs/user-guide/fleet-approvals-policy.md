@@ -98,10 +98,27 @@ stripped from profile configs; the managed value wins at load:
 | key | rendered value | why |
 |---|---|---|
 | `security.allow_lazy_installs` | `false` | Since v0.23.2 the default-plugin pass installs the catalog's `default: true` plugins (read from the live upstream catalog) into every profile, and pm installs on demand. Nothing is fetched while this is off. |
-| `delegation.max_iterations` | `250` | The step cap of every subagent. It is Hermes' default now; upstream v1.0.0 removes it. A profile that declares a lower cap is refused at render, because the managed 250 would raise it. |
+| `delegation.max_iterations` | `250` | The step cap of every subagent. It is Hermes' default now; upstream v1.0.0 removes it. A profile that declares a lower cap, or a cap that is not an integer (a float, bool or string), is refused at render, because the managed 250 would raise or replace it. |
 
 Unlike the eight keys, `allow_lazy_installs: false` is not the stock default, so it
 holds only where the fragment is installed.
+
+The fragment applies to every profile on the machine, and core reads it fail-open (an
+unreadable or malformed file, or a config backend without the managed scope, counts as
+no fragment). So the plugin also checks it:
+
+- **Install** (the OpenShell installer, local and remote): refused under a config backend
+  that does not apply the managed scope (Remote Config), and refused when a profile already
+  in the home that the install does not replace (the root default, or a stray named
+  profile) declares a cap the pin would raise or replace. A fragment from before the pins
+  does not count as installed, so a re-run writes them. After the write, Hermes' strict
+  reader must read both pins back as the installing user, or the install fails.
+- **Runtime** (`pre_tool_call` and `pre_gateway_dispatch`, on every profile that enables
+  the plugin): while the managed `config.yaml` exists but cannot be read, does not parse,
+  is not a mapping, or the config backend does not apply it, every tool call is blocked
+  (`delegate_task` included), every inbound message is dropped, and
+  `HERMES_DISABLE_LAZY_INSTALLS=1` is set for the process, so no on-demand install runs.
+- **Onboard** (`hermes onboard coworker`): refused before any install in the same cases.
 
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)
 

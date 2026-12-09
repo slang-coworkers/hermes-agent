@@ -59,6 +59,10 @@ FORK_REPO = "slang-coworkers/hermes-agent"
 _OSH_PLUGINS = ("nv-coworker-compose", "nv-fleet-gates", "podman-onecli")
 # OSH-owned managed paths: the veto's role map + the openshell ssh-host anchor.
 _FLEET_GATES = "nv-fleet-gates"
+# The two safety pins compose renders into the managed fragment (compose._SAFETY_PINS_MANAGED;
+# a test keeps the two equal). Stated here because collect_home_state reads the home without
+# importing compose: a fragment without them is not installed, so a re-run writes them.
+_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250}
 _BACKUP_SUFFIX = ".osh-f64.bak"
 # Plugin snapshots live in a sibling of the scanned plugins dir: a copy inside plugins/ keeps
 # its manifest name, so discovery would load it under the same key as the fresh install.
@@ -1364,10 +1368,16 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
     # A fragment from an older render (other roles, an old ssh host) is stale, not installed:
     # the fleet keys must EQUAL what this spec renders, else the veto checks the wrong map.
     want_roles, want_hosts = _managed_fleet_maps(spec)
+    # A fragment from before the safety pins is not installed either: the re-run writes them.
+    pins_present = all(
+        found and type(value) is type(want) and value == want
+        for dotted, want in _SAFETY_PINS.items()
+        for found, value in [_get_dotted(managed_config, dotted)])
     managed_installed = (fleet_settings.get("profile_roles") == want_roles
                          and fleet_settings.get("expected_ssh_host") == want_hosts
                          and approvals_present
-                         and scan_guarded)
+                         and scan_guarded
+                         and pins_present)
     backup_present = (home / ("config.yaml" + _BACKUP_SUFFIX)).exists()  # config-reader: ok — standalone installer edits the sandbox home's files by path
 
     return {
@@ -2099,8 +2109,11 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         if rhits:
             rendered = yaml.safe_load(rhits[0].read_text(encoding="utf-8-sig")) or {}
         existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
+        # Re-checked here, after the profile installs: the fragment raises any lower cap on the box.
+        _refuse_raised_caps_on_target(ctx)
         managed_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_yaml(managed_path, managed_config_diff(existing, rendered))
+        _verify_managed_floor()
     elif tag == "park":
         parker = ctx.get("parker")
         if parker is None:
@@ -2139,11 +2152,59 @@ def _apply_ctx(spec: dict[str, Any], spec_path: Any, room_creator=None, parker=N
     }
 
 
+def _refuse_raised_caps_on_target(ctx: dict[str, Any]) -> None:
+    """compose's cap refusal on the profiles already in the home: the managed fragment applies to
+    every one of them. The profiles the plan (re)installs are skipped: the render replaces them."""
+    try:
+        _load_compose().refuse_raised_caps_on_target(Path(ctx["home"]), ctx.get("replaced_profiles") or ())
+    except Exception as exc:
+        raise ValueError(f"managed fragment not installed: {exc}") from exc
+
+
+def _verify_managed_floor() -> None:
+    """After the managed write: Hermes' own strict reader, as this (the runtime) user, must read
+    the fragment and find both safety pins, under a config backend that applies it."""
+    try:
+        from hermes_cli.managed_scope import invalidate_managed_cache
+        invalidate_managed_cache()
+        reason = _load_compose().managed_policy_refusal(require_pins=True)
+    except Exception as exc:
+        reason = f"the check failed ({type(exc).__name__}: {exc})"
+    if reason:
+        raise ValueError(f"managed fragment written but not in force: {reason}")
+
+
+def _preflight_managed_floor(steps: list[Step], ctx: dict[str, Any]) -> None:
+    """The fleet relies on the managed fragment (safety pins, approval floor, role map). Refuse an
+    install under a config backend that does not apply the managed scope (core then reads it as
+    empty), and, when the plan writes the fragment, a profile already in the home whose cap the
+    managed one would raise."""
+    try:
+        from hermes_cli.config_backend import get_config_backend
+        backend = get_config_backend()
+        honored = backend.honors_managed_config()
+    except Exception as exc:
+        raise ValueError(f"cannot tell whether the config backend applies the managed fragment: {exc}") from exc
+    if not honored:
+        raise ValueError(
+            f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not apply the "
+            "managed fragment; the fleet's safety pins and approval floor would not hold. Install with the "
+            "file config backend")
+    ctx["replaced_profiles"] = [
+        step.command[step.command.index("--name") + 1] for step in steps
+        if step.tag in ("profile_install", "profile_force") and isinstance(step.command, list)
+        and "--name" in step.command]
+    if any(step.tag == "managed_write" for step in steps):
+        _refuse_raised_caps_on_target(ctx)
+
+
 def _preflight_install(steps: list[Step], ctx: dict[str, Any], ref: str,
                        fork_source: Optional[str]) -> Optional[dict[str, Any]]:
-    """Refusals that must precede every executed step: an incomplete lane bundle, and a ``--ref`` no plugin
-    source holds (checked only when a plugin is (re)installed). Sets the plugin steps' git dir and returns the
-    admitted lane."""
+    """Refusals that must precede every executed step: a config backend that ignores the managed
+    fragment or a profile cap it would raise (``_preflight_managed_floor``), an incomplete lane bundle,
+    and a ``--ref`` no plugin source holds (checked only when a plugin is (re)installed). Sets the plugin
+    steps' git dir and returns the admitted lane."""
+    _preflight_managed_floor(steps, ctx)
     lane = _ssh_lane(ctx["spec"])
     _preflight_ssh_lane(lane)
     if any(step.tag in _PLUGIN_GIT_TAGS for step in steps):
