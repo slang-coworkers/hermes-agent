@@ -490,8 +490,15 @@ def register(ctx) -> None:
     # Three checks that are OFF unless the fleet turns them on: OUTBOUND (outbound.py: no card, no outbound write),
     # the cron delivery guard (cron_delivery.py), and a critique for a push to a matching remote. chain.
     # card_creator_profiles names the PROFILES that may kanban_create from a hosted group room (default: none).
-    _chain_cfg = ctx.get_config("chain", {}) or {}
-    _chain_cfg = _chain_cfg if isinstance(_chain_cfg, dict) else {}
+    # Only a null or false chain (the outbound_policy rule: null, false, 0) means no chain. Any other value that is
+    # not a mapping is malformed and fails closed, as a malformed outbound_policy does: OUTBOUND stays on and no
+    # profile may create cards from a room.
+    _chain_cfg = ctx.get_config("chain", {})
+    if _chain_cfg in (None, False):
+        _chain_cfg = {}
+    elif not isinstance(_chain_cfg, dict):
+        logger.warning("nv-fleet-gates: chain is not a mapping; the outbound policy stays on")
+        _chain_cfg = {"outbound_policy": True}
     outbound_on = _chain_cfg.get("outbound_policy") not in (None, False)
     _creators = _chain_cfg.get("card_creator_profiles") or []
     card_creator_profiles = frozenset(
