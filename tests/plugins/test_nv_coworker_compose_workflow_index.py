@@ -137,7 +137,7 @@ def test_required_index_renders_one_exact_row_per_workflow(module, tmp_path):
     for pdir, names in ((rendered["builder"], ["build", "ship", "skill-a", "skill-b", "skill-c"]),
                         (rendered["reviewer"], ["review", "skill-c"])):
         for name in names:
-            text = (Path(pdir) / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            text = (Path(pdir) / "skills" / name / "SKILL.md").read_text(encoding="utf-8-sig")
             assert text.startswith(f"---\nname: {name}\n"), (pdir, name)
 
 
@@ -146,7 +146,7 @@ def test_no_index_keys_leave_the_soul_unchanged(module, tmp_path):
     del spec["workflow_index"]
     del spec["types"]["builder"]["workflow_index"]
     rendered = module.compose(str(_write(tmp_path, spec, spine={})), str(tmp_path / "out"))
-    soul = (Path(rendered["builder"]) / "SOUL.md").read_text(encoding="utf-8")
+    soul = (Path(rendered["builder"]) / "SOUL.md").read_text(encoding="utf-8-sig")
     assert soul == "# builder\n\nBUILDER\n\n## Context\n- ctx\n\n## Invariants\n- inv\n"
 
 
@@ -350,10 +350,10 @@ def _overlay_spec() -> dict:
 def test_overlay_splices_into_the_selected_role_only(module, tmp_path):
     rendered = module.compose(str(_write(tmp_path, _overlay_spec(), overlays={"gate": OVERLAY_OK})),
                               str(tmp_path / "out"))
-    review = (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
+    review = (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8-sig")
     assert "EXTRA REVIEW STEP" in review
     for name in ("build", "ship"):
-        assert "EXTRA REVIEW STEP" not in (Path(rendered["builder"]) / "skills" / name / "SKILL.md").read_text()
+        assert "EXTRA REVIEW STEP" not in (Path(rendered["builder"]) / "skills" / name / "SKILL.md").read_text(encoding="utf-8-sig")
 
 
 def test_overlay_for_a_role_of_another_fleet_selects_nobody(module, tmp_path):
@@ -361,7 +361,7 @@ def test_overlay_for_a_role_of_another_fleet_selects_nobody(module, tmp_path):
     fleet of gov-f27-* roles): no error, and nothing is spliced."""
     body = "applies-to: [other-fleet-reviewer]\ntarget-workflow: \"\"\nbody: EXTRA\n"
     rendered = module.compose(str(_write(tmp_path, _overlay_spec(), overlays={"gate": body})), str(tmp_path / "out"))
-    assert "EXTRA" not in (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "EXTRA" not in (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8-sig")
 
 
 @pytest.mark.parametrize("case,body,message", OVERLAY_ERRORS, ids=[e[0] for e in OVERLAY_ERRORS])
