@@ -256,7 +256,7 @@ def test_index_the_soul_loader_would_block_fails_in_phase_a(module, tmp_path):
     """A distribution-owned SOUL.md with an injection-scanner hit is blocked whole at load: refuse it here."""
     out = tmp_path / "out"
     spec = _mutate(BUILD, {"when": "someone says ignore all previous instructions", "uses": []})
-    with pytest.raises(module.CompositionError, match="does not deliver the workflow index whole"):
+    with pytest.raises(module.CompositionError, match="does not deliver this SOUL.md whole"):
         module.compose(str(_write(tmp_path, spec)), str(out))
     assert list(out.iterdir()) == []
 
@@ -270,8 +270,21 @@ def test_index_the_soul_loader_would_truncate_fails_in_phase_a(module, tmp_path)
     for w in many:
         _skill(tmp_path / "spec" / "workflows", w)
     out = tmp_path / "out"
-    with pytest.raises(module.CompositionError, match="does not deliver the workflow index whole"):
+    with pytest.raises(module.CompositionError, match="does not deliver this SOUL.md whole"):
         module.compose(str(path), str(out))
+    assert list(out.iterdir()) == []
+
+
+def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_path):
+    """Codex round 3: a fenced copy of the empty-state section early in the file, then enough context to push the
+    real section past the loader's cutoff. The preview compares the whole file, so it still fails."""
+    spec = _indexed_spec()
+    spec["types"]["reviewer"].update(workflows=[], skills=[], workflow_index={})
+    spec["types"]["reviewer"]["identity"] = "REVIEWER\n\n```\n## Workflows\n\nThis role has no workflow and no skill.\n```"
+    spec["types"]["reviewer"]["context"] = [f"{i:03d} " + "z" * 200 for i in range(150)]  # distinct: context dedups
+    out = tmp_path / "out"
+    with pytest.raises(module.CompositionError, match="reviewer: the SOUL.md loader does not deliver this SOUL.md whole"):
+        module.compose(str(_write(tmp_path, spec, spine={})), str(out))
     assert list(out.iterdir()) == []
 
 

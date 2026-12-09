@@ -4629,8 +4629,10 @@ def _workflow_index_lines(index: dict[str, Any]) -> list[str]:
 
 def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optional[str]) -> None:
     """Phase A: write this role's SOUL.md (with its distribution manifest) to a scratch dir and load it with the
-    runtime loader. Its injection scanner blocks a distribution-owned SOUL.md whole and it truncates a long one, so
-    an index the loader would not deliver whole is an error here, not a silent gap in the prompt."""
+    runtime loader. Its injection scanner blocks a distribution-owned SOUL.md whole, it truncates a long one and it
+    strips a legacy messaging section, so the loaded text must be the written file, whole and unchanged: anything
+    else is an error here, not a silent gap in the prompt. (An exact match, not a search for the index text: a copy
+    of that text elsewhere in the file must not stand in for a section the loader dropped.)"""
     index = resolved.get("workflow_index")
     if index is None:
         return
@@ -4641,10 +4643,11 @@ def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optiona
         _write_soul(home / "SOUL.md", tname, resolved["identity"], resolved["context"], resolved["invariants"],
                     messaging, index)
         _write_distribution(home, tname, "SOUL preview")
+        written = (home / "SOUL.md").read_text(encoding="utf-8").strip()
         loaded = load_soul_md(home_override=home)
-    if loaded is None or "\n".join(_workflow_index_lines(index)) not in loaded:
-        raise CompositionError(f"{tname}: the SOUL.md loader does not deliver the workflow index whole (its "
-                               f"injection scanner blocked the file or it was truncated); shorten or reword it")
+    if loaded != written:
+        raise CompositionError(f"{tname}: the SOUL.md loader does not deliver this SOUL.md whole (its injection "
+                               f"scanner blocked it, it was truncated or a section was stripped); shorten or reword it")
 
 
 def _installed_skill_name(ref: str) -> str:
