@@ -288,6 +288,7 @@ def cleanup_bot_dm_cache(max_age_hours: float = _DM_STALE_SECONDS / 3600, *, now
     with contextlib.suppress(OSError):
         dm_dir = _dm_dir()
         locations.append((dm_dir, "*.txt"))
+        locations += [(dm_dir, "*.signal"), (dm_dir, "*.signal.tmp")]
         # Live-delivery intents (``<dm file>.live.json``, message plaintext included) outlive
         # their runner on purpose — a retry replays the same delivery id from them — so the
         # orphans of runners that never settled are swept here too.
@@ -694,7 +695,8 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
         from hermes_cli._startup_fast import project_root_str
         raw = terminal_tool(command, background=True, notify_on_complete=wake != "none", task_id=task_id,
                             workdir=project_root_str(), _host_local=True,
-                            _completion_output_chars=completion_chars)
+                            _completion_output_chars=completion_chars,
+                            persist_on_release=True)
         try:
             parsed = json.loads(raw)
         except (ValueError, TypeError):
