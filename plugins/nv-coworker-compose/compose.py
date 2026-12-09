@@ -3615,31 +3615,57 @@ def refuse_raised_caps_on_target(hermes_root: Path, replaced: Iterable[str] = ()
         _refuse_raised_delegation_cap(config, label)
 
 
-def managed_policy_refusal(*, require_pins: bool = False) -> Optional[str]:
+# The fleet installer writes this file into the Hermes root after the managed fragment is in force
+# (openshell/installer.py ``_write_floor_marker``). It lives outside the fragment, so a fragment that
+# is later deleted or truncated still reads as an installed fleet that lost its floor.
+# nv-fleet-gates and the installer keep their own copy of the name (the plugins load apart).
+MANAGED_FLOOR_MARKER = ".nv-fleet-managed-floor"
+
+
+def floor_marker_present(hermes_root: Optional[Path] = None) -> bool:
+    """True when the Hermes root carries the fleet installer's managed-floor marker."""
+    if hermes_root is None:
+        from hermes_constants import get_default_hermes_root
+        hermes_root = get_default_hermes_root()
+    marker = Path(hermes_root) / MANAGED_FLOOR_MARKER
+    return marker.is_file() or marker.is_symlink()
+
+
+def refuse_lower_managed_cap(managed: Any, label: str) -> None:
+    """The cap refusal on an existing managed mapping: the merge would replace a lower (or
+    non-integer) managed cap with the pin, raising every profile's cap."""
+    if isinstance(managed, dict):
+        _refuse_raised_delegation_cap(managed, label)
+
+
+def managed_policy_refusal(*, require_pins: bool = False, hermes_root: Optional[Path] = None) -> Optional[str]:
     """Why this process cannot rely on the managed fragment, or None.
 
     Core reads the managed ``config.yaml`` fail-open: an unreadable or malformed file, or a
     config backend that does not apply the managed scope, leaves every profile without the
     fleet floor (the safety pins, the approval keys, the fleet role map). This check is
-    fail-closed, as the user that runs it:
+    fail-closed, as the user that runs it. A fleet is expected when ``require_pins`` is set or
+    the Hermes root carries the installer's marker (``MANAGED_FLOOR_MARKER``):
 
-    - no managed dir, or no ``config.yaml`` in it: None (no fragment is installed);
+    - no managed dir, or no ``config.yaml`` in it: a refusal when a fleet is expected, else None;
     - the file exists but the active config backend does not apply the managed scope;
     - the file cannot be read, does not parse, or is not a mapping;
-    - with ``require_pins``, the parsed fragment does not carry both safety pins.
+    - a fleet is expected, or the fragment names one (the nv-fleet-gates ``profile_roles`` map),
+      and the parsed fragment does not carry both safety pins with their exact type and value.
     """
     from hermes_cli import managed_scope
     from hermes_cli.config_backend import get_config_backend
 
     try:
+        expected = require_pins or floor_marker_present(hermes_root)
         managed_dir = managed_scope.get_managed_dir()
         if managed_dir is None:
-            return "no managed dir resolves" if require_pins else None
+            return "no managed dir resolves, but the fleet's managed fragment is expected" if expected else None
         path = managed_dir / "config.yaml"
         try:
             path.stat()  # config-reader: ok — the managed scope file (not a profile's user layer), as managed_scope stats it
         except FileNotFoundError:
-            return f"no managed fragment at {path}" if require_pins else None
+            return f"no managed fragment at {path}, but the fleet's managed fragment is expected" if expected else None
         backend = get_config_backend()
         if not backend.honors_managed_config():
             return (f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not "
@@ -3652,11 +3678,14 @@ def managed_policy_refusal(*, require_pins: bool = False) -> Optional[str]:
         return f"the managed fragment cannot be read or parsed by this user ({type(exc).__name__}: {exc})"
     if raw is not None and not isinstance(raw, dict):
         return f"the managed fragment {path} is not a mapping"
-    if require_pins:
+    if not isinstance(loaded, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if expected or _get_dotted(raw or {}, f"{_FLEET_GATES_SETTINGS}.profile_roles") is not None:
         for dotted, value in _SAFETY_PINS_MANAGED.items():
             got = _get_dotted(loaded, dotted)
             if type(got) is not type(value) or got != value:
-                return f"the managed fragment {path} does not pin {dotted}: {value!r} (it reads {got!r})"
+                return (f"the managed fragment {path} does not pin {dotted}: {value!r} (it reads {got!r}); "
+                        "re-run the fleet install to write it")
     return None
 
 

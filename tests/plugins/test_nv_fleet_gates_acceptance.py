@@ -445,6 +445,80 @@ def test_ac_a2a_f18_2(tmp_path, monkeypatch):
                       {"tasks": [{"goal": "g"}], "profile": "orch"})) != "block"
 
 
+# The two safety pins nv-coworker-compose renders into the managed fragment.
+_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250}}
+_FLEET = {"plugins": {"entries": {PLUGIN_KEY: {"settings": {"profile_roles": {"worker-a": "worker"}}}}}}
+
+
+def _managed_fragment(tmp_path, monkeypatch, data, *, raw: bytes | None = None) -> Path:
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    managed = tmp_path / "managed"
+    managed.mkdir(exist_ok=True)
+    if raw is not None:
+        (managed / "config.yaml").write_bytes(raw)
+    elif data is not None:
+        (managed / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    invalidate_managed_cache()
+    return managed
+
+
+def _delegation_refused(manager) -> bool:
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    return _act(got) == "block" and "delegation gate" in (got.get("message") or "")
+
+
+@pytest.mark.parametrize("hostile", [{"security": {"allow_lazy_installs": True}, "delegation": {"max_iterations": 100000}},
+                                     {"delegation": {"max_iterations": "250"}}, {}])
+def test_delegate_task_is_refused_under_a_fleet_fragment_without_the_pins(tmp_path, monkeypatch, hostile):
+    """codex r2 #2: the subagent step cap is the managed pin, and core reads the fragment fail-open. Under a fleet
+    fragment (it pins the role map) that lifts, retypes or drops the pins, the single veto refuses delegate_task;
+    with both pins it does not. No second hook is added."""
+    frag = {**_FLEET, **{k: v for k, v in _PINS.items()}, **hostile} if hostile else dict(_FLEET)
+    _managed_fragment(tmp_path, monkeypatch, frag)
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert len(manager._hooks.get("pre_tool_call", [])) == 1, "the fleet keeps a single pre_tool_call veto"
+    assert _delegation_refused(manager)
+    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    assert not _delegation_refused(manager)
+
+
+@pytest.mark.parametrize("raw", [b"security: [unclosed\n", b"- a\n- list\n"])
+def test_delegate_task_is_refused_under_an_unreadable_fragment(tmp_path, monkeypatch, raw):
+    _managed_fragment(tmp_path, monkeypatch, None, raw=raw)
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert _delegation_refused(manager)
+
+
+@pytest.mark.parametrize("state", ["deleted", "truncated"])
+def test_delegate_task_is_refused_when_an_installed_fleet_lost_its_fragment(tmp_path, monkeypatch, state):
+    """The fleet installer's marker in the Hermes root says the floor was installed; a deleted or truncated fragment
+    (core reads both as no fragment) then refuses delegate_task."""
+    managed = _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    manager, home, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert not _delegation_refused(manager)
+    (home / ".nv-fleet-managed-floor").write_text(json.dumps({"managed_config": str(managed / "config.yaml")}),
+                                                  encoding="utf-8")
+    if state == "deleted":
+        (managed / "config.yaml").unlink()
+    else:
+        (managed / "config.yaml").write_text("", encoding="utf-8")
+    assert _delegation_refused(manager)
+
+
+def test_delegate_task_needs_no_pins_where_no_fleet_is_installed(tmp_path, monkeypatch):
+    """An operator's own managed fragment (no role map) and no marker: no fleet floor is expected."""
+    _managed_fragment(tmp_path, monkeypatch, {"display": {"compact": True}})
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert not _delegation_refused(manager)
+
+
 # --------------------------------------------------------------------------- #
 # A2A-F19 — gated-edge approval
 # --------------------------------------------------------------------------- #

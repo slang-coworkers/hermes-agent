@@ -107,19 +107,33 @@ The fragment applies to every profile on the machine, and core reads it fail-ope
 unreadable or malformed file, or a config backend without the managed scope, counts as
 no fragment). So the plugin also checks it:
 
-- **Install** (the OpenShell installer, local and remote): refused under a config backend
-  that does not apply the managed scope (Remote Config), and refused when a profile already
-  in the home that the install does not replace (the root default, or a stray named
-  profile) declares a cap the pin would raise or replace. A fragment from before the pins
-  does not count as installed, so a re-run writes them. After the write, Hermes' strict
-  reader must read both pins back as the installing user, or the install fails.
-- **Start** (when a process that enables the plugin loads it, the gateway included): if
-  the managed `config.yaml` exists but cannot be read, does not parse, is not a mapping,
-  or the config backend does not apply it, the plugin logs an error and sets
-  `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no on-demand install runs. It adds
-  no hook: the fleet keeps one `pre_tool_call` veto (nv-fleet-gates), and this plugin
-  routes nothing. So in that state the delegation cap is not enforced at runtime; the
-  start error is the signal to repair the fragment and restart.
+- **Install** (the OpenShell installer, local and remote). Refused before any step:
+  - under a config backend that does not apply the managed scope (Remote Config);
+  - when `HERMES_HOME` is a named profile home, not the Hermes root;
+  - when a profile under the Hermes root that the install does not replace (the root
+    default, or a stray named profile) declares a cap the pin would raise or replace;
+  - when the installed fragment already pins a lower (or non-integer) cap.
+
+  Phase A (backup, scan guard, plugin bootstrap) runs these checks for the full plan
+  first, and renders the spec into a temp dir, so a refusal comes before it changes the
+  box. A fragment from before the pins does not count as installed, so a re-run writes
+  them.
+- **Managed write**. The render's fragment and the merged result must both carry the two
+  pins before the file changes, and every profile under the root is scanned again. The
+  write keeps the file's mode and owner. Then Hermes' strict reader must read both pins
+  back, and the gateway's user (the owner of the Hermes root) must be able to read the
+  file. If not, the prior file (or its absence) is restored and the install fails. On
+  success the install writes the marker `.nv-fleet-managed-floor` into the Hermes root.
+- **Start** (when a process that enables the plugin loads it, the gateway included). The
+  plugin logs an error and sets `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no
+  on-demand install runs, when:
+  - the managed `config.yaml` cannot be read, does not parse, is not a mapping, or the
+    config backend does not apply it;
+  - the fragment names a fleet (the nv-fleet-gates `profile_roles` map), or the marker
+    is present, and it does not pin both keys with their exact type and value;
+  - the marker is present and the fragment is gone.
+- **Delegation** (nv-fleet-gates' single `pre_tool_call` veto, no new hook). In the same
+  cases, `delegate_task` is refused.
 - **Onboard** (`hermes onboard coworker`): refused before any install in the same cases.
 
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)

@@ -63,6 +63,12 @@ _FLEET_GATES = "nv-fleet-gates"
 # a test keeps the two equal). Stated here because collect_home_state reads the home without
 # importing compose: a fragment without them is not installed, so a re-run writes them.
 _SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250}
+# The managed-floor marker the install writes into the Hermes root once the fragment is in force
+# (compose.MANAGED_FLOOR_MARKER; a test keeps the names equal). The start check, onboard and the
+# nv-fleet-gates delegation check then expect the fragment, so a deleted or truncated one refuses.
+_FLOOR_MARKER = ".nv-fleet-managed-floor"
+# The render's managed fragment: compose writes it to <out>/managed/config.yaml.
+_RENDERED_MANAGED = Path("managed") / "config.yaml"
 _BACKUP_SUFFIX = ".osh-f64.bak"
 # Plugin snapshots live in a sibling of the scanned plugins dir: a copy inside plugins/ keeps
 # its manifest name, so discovery would load it under the same key as the fresh install.
@@ -1572,11 +1578,35 @@ def _atomic_write_yaml(path: Path, data: dict[str, Any]) -> None:
     target = Path(os.path.realpath(path)) if path.is_symlink() else path
     tmp = target.with_suffix(target.suffix + ".osh-f64.tmp")
     tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    # Preserve the existing config's permission bits: os.replace adopts the temp file's
-    # umask default, which would silently widen a 0600 operator config to 0644.
+    # Preserve the existing config's permission bits and owner: os.replace adopts the temp
+    # file's umask default and owner, which would silently widen a 0600 operator config to 0644
+    # or hand a gateway-owned file to the installing user (root), so the gateway lost read access.
     if target.exists():
-        os.chmod(tmp, target.stat().st_mode & 0o777)
+        _keep_owner_and_mode(tmp, target)
     os.replace(tmp, target)
+
+
+def _keep_owner_and_mode(tmp: Path, target: Path, *, default_mode: Optional[int] = None) -> None:
+    """Give ``tmp`` the mode and owner of the ``target`` it replaces (``default_mode`` for a new
+    target). An owner this user cannot set refuses the write: the temp file is removed and the
+    target is left as it is."""
+    if not target.exists():
+        if default_mode is not None:
+            os.chmod(tmp, default_mode)
+        return
+    st = os.stat(target)
+    os.chmod(tmp, st.st_mode & 0o777)
+    if not hasattr(os, "chown"):
+        return
+    tst = os.stat(tmp)
+    if (tst.st_uid, tst.st_gid) == (st.st_uid, st.st_gid):
+        return
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"cannot keep the owner of {target} (uid {st.st_uid}, gid {st.st_gid}): {exc}; "
+                         "run the install as that user or as root") from exc
 
 
 def _digest(path: Path) -> Optional[str]:
@@ -1620,7 +1650,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     target = Path(os.path.realpath(path)) if path.is_symlink() else path
     tmp = target.with_name(target.name + ".osh-f64.tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, (target.stat().st_mode & 0o777) if target.exists() else 0o600)
+    _keep_owner_and_mode(tmp, target, default_mode=0o600)
     os.replace(tmp, target)
 
 
@@ -2103,17 +2133,7 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
                 "no managed-config dir resolved (HERMES_MANAGED_DIR unset and /etc/hermes "
                 "absent); refusing to write the fleet-veto fragment to the cwd"
             )
-        managed_path = Path(managed_dir, "config.yaml")
-        rendered = {}
-        rhits = sorted(Path(ctx["out"]).rglob("managed/config.yaml"))
-        if rhits:
-            rendered = yaml.safe_load(rhits[0].read_text(encoding="utf-8-sig")) or {}
-        existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
-        # Re-checked here, after the profile installs: the fragment raises any lower cap on the box.
-        _refuse_raised_caps_on_target(ctx)
-        managed_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_yaml(managed_path, managed_config_diff(existing, rendered))
-        _verify_managed_floor()
+        _publish_managed_fragment(Path(managed_dir, "config.yaml"), ctx)
     elif tag == "park":
         parker = ctx.get("parker")
         if parker is None:
@@ -2152,34 +2172,187 @@ def _apply_ctx(spec: dict[str, Any], spec_path: Any, room_creator=None, parker=N
     }
 
 
-def _refuse_raised_caps_on_target(ctx: dict[str, Any]) -> None:
-    """compose's cap refusal on the profiles already in the home: the managed fragment applies to
-    every one of them. The profiles the plan (re)installs are skipped: the render replaces them."""
+def _hermes_root(ctx: dict[str, Any]) -> Path:
+    """The Hermes root of the install's home (core's ``get_default_hermes_root``): the managed
+    fragment applies to every profile under it, the root's own config.yaml included."""
+    from hermes_constants import get_default_hermes_root
+    return Path(get_default_hermes_root(home=ctx["home"]))
+
+
+def _refuse_raised_caps_on_target(ctx: dict[str, Any], replaced: Optional[list[str]] = None) -> None:
+    """compose's cap refusal on the profiles already under the Hermes root: the managed fragment
+    applies to every one of them. ``replaced`` (default: the profiles the plan (re)installs) are
+    skipped, because the render replaces them; at publication they are installed, so it is empty."""
+    if replaced is None:
+        replaced = ctx.get("replaced_profiles") or []
     try:
-        _load_compose().refuse_raised_caps_on_target(Path(ctx["home"]), ctx.get("replaced_profiles") or ())
+        _load_compose().refuse_raised_caps_on_target(_hermes_root(ctx), replaced)
     except Exception as exc:
         raise ValueError(f"managed fragment not installed: {exc}") from exc
 
 
-def _verify_managed_floor() -> None:
-    """After the managed write: Hermes' own strict reader, as this (the runtime) user, must read
-    the fragment and find both safety pins, under a config backend that applies it."""
+def _read_managed(path: Path) -> dict[str, Any]:
+    """The installed managed fragment as a mapping ({} when absent). One that cannot be read,
+    does not parse or is not a mapping refuses the install: the merge would drop it or fail."""
+    if not path.exists():  # config-reader: ok — standalone installer edits the sandbox home's files by path
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — standalone installer edits the sandbox home's files by path
+    except Exception as exc:
+        raise ValueError(f"managed fragment not installed: the installed {path} cannot be read ({exc})") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"managed fragment not installed: the installed {path} is not a mapping")
+    return data
+
+
+def _refuse_lower_managed_cap(existing: dict[str, Any], path: Path) -> None:
+    """A lower (or non-integer) cap already in the installed fragment: the merge would raise it."""
+    try:
+        _load_compose().refuse_lower_managed_cap(existing, f"the installed managed fragment {path}")
+    except Exception as exc:
+        raise ValueError(f"managed fragment not installed: {exc}") from exc
+
+
+def _pins_mismatch(fragment: dict[str, Any], label: str) -> Optional[str]:
+    for dotted, want in _SAFETY_PINS.items():
+        found, value = _get_dotted(fragment, dotted)
+        if not found or type(value) is not type(want) or value != want:
+            return f"{label} does not pin {dotted}: {want!r} (it reads {value if found else None!r})"
+    return None
+
+
+def _gateway_uid(ctx: dict[str, Any]) -> Optional[int]:
+    """The user the gateway runs as: the owner of the Hermes root it serves."""
+    try:
+        return os.stat(_hermes_root(ctx)).st_uid
+    except (OSError, AttributeError):
+        return None
+
+
+def _readable_by(path: Path, uid: int) -> bool:
+    """Whether ``uid`` can read ``path`` by its mode bits: search on every parent dir, read on
+    the file (owner, then group membership, then other). ACLs are not consulted."""
+    import stat as _stat
+    if uid == 0:
+        return True
+    try:
+        import pwd
+        entry = pwd.getpwuid(uid)
+        groups = set(os.getgrouplist(entry.pw_name, entry.pw_gid))
+    except (ImportError, KeyError, OSError):
+        groups = set()
+
+    def _may(st: os.stat_result, user_bit: int, group_bit: int, other_bit: int) -> bool:
+        if st.st_uid == uid:
+            return bool(st.st_mode & user_bit)
+        if st.st_gid in groups:
+            return bool(st.st_mode & group_bit)
+        return bool(st.st_mode & other_bit)
+
+    real = Path(os.path.realpath(path))
+    for parent in reversed(real.parents):
+        if not _may(os.stat(parent), _stat.S_IXUSR, _stat.S_IXGRP, _stat.S_IXOTH):
+            return False
+    return _may(os.stat(real), _stat.S_IRUSR, _stat.S_IRGRP, _stat.S_IROTH)
+
+
+def _verify_managed_floor(ctx: dict[str, Any], managed_path: Path) -> None:
+    """After the managed write: Hermes' own strict reader, as this user, must read the fragment
+    and find both safety pins, under a config backend that applies it; and the gateway's user
+    (the owner of the Hermes root), when it is another user, must be able to read it too."""
     try:
         from hermes_cli.managed_scope import invalidate_managed_cache
         invalidate_managed_cache()
-        reason = _load_compose().managed_policy_refusal(require_pins=True)
+        reason = _load_compose().managed_policy_refusal(require_pins=True, hermes_root=_hermes_root(ctx))
     except Exception as exc:  # fail closed: a check that cannot run fails the install
         logger.warning("managed fragment read-back failed", exc_info=True)
         reason = f"the check failed ({type(exc).__name__}: {exc})"
+    if not reason and hasattr(os, "geteuid"):
+        uid = _gateway_uid(ctx)
+        if uid is None:
+            reason = "the gateway's user (the owner of the Hermes root) cannot be determined"
+        elif uid != os.geteuid():  # windows-footgun: ok — gated by hasattr(os, "geteuid") above
+            try:
+                readable = _readable_by(managed_path, uid)
+            except OSError as exc:
+                readable, reason = False, f"its permissions cannot be read ({exc})"
+            if not readable and not reason:
+                reason = f"the gateway's user (uid {uid}, the owner of the Hermes root) cannot read {managed_path}"
     if reason:
         raise ValueError(f"managed fragment written but not in force: {reason}")
+
+
+def _snapshot_file(path: Path) -> Optional[tuple[bytes, os.stat_result]]:
+    return (path.read_bytes(), os.stat(path)) if path.exists() else None  # config-reader: ok — standalone installer edits the sandbox home's files by path
+
+
+def _restore_file(path: Path, prior: Optional[tuple[bytes, os.stat_result]]) -> None:
+    """Put ``path`` back as it was before the write: its bytes, mode and owner, or no file."""
+    if prior is None:
+        path.unlink(missing_ok=True)
+        return
+    data, st = prior
+    tmp = path.with_name(path.name + ".osh-f64.restore")
+    tmp.write_bytes(data)
+    os.chmod(tmp, st.st_mode & 0o777)
+    if hasattr(os, "chown"):
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except OSError:
+            logger.warning("managed fragment restore: owner of %s not kept", path, exc_info=True)
+    os.replace(tmp, path)
+
+
+def _write_floor_marker(ctx: dict[str, Any], managed_path: Path) -> None:
+    """Record in the Hermes root that the fleet's managed fragment is installed, so a fragment
+    later deleted or truncated still reads as a fleet that lost its floor."""
+    import json
+    marker = _hermes_root(ctx) / _FLOOR_MARKER
+    _atomic_write_text(marker, json.dumps({"managed_config": str(managed_path)}, indent=2) + "\n")
+    os.chmod(marker, 0o644)
+
+
+def _publish_managed_fragment(managed_path: Path, ctx: dict[str, Any]) -> None:
+    """The managed write. Everything is checked before the file changes: the profiles under the
+    Hermes root (all of them, since the plan's installs have run), a lower cap in the installed
+    fragment, and both pins in the render and in the merged result. After the write Hermes'
+    strict reader and the gateway's user must read it back; if not, the prior file (or its
+    absence) is restored. Then the floor marker is written."""
+    render_path = Path(ctx["out"]) / _RENDERED_MANAGED
+    rendered = _read_managed(render_path)
+    existing = _read_managed(managed_path)
+    _refuse_raised_caps_on_target(ctx, replaced=[])
+    _refuse_lower_managed_cap(existing, managed_path)
+    candidate = managed_config_diff(existing, rendered)
+    for fragment, label in ((rendered, f"the render's managed fragment {render_path}"),
+                            (candidate, f"the merged managed fragment for {managed_path}")):
+        reason = _pins_mismatch(fragment, label)
+        if reason:
+            raise ValueError(f"managed fragment not installed: {reason}")
+    managed_path.parent.mkdir(parents=True, exist_ok=True)
+    prior = _snapshot_file(managed_path)
+    _atomic_write_yaml(managed_path, candidate)
+    try:
+        _verify_managed_floor(ctx, managed_path)
+    except BaseException:
+        _restore_file(managed_path, prior)
+        try:
+            from hermes_cli.managed_scope import invalidate_managed_cache
+            invalidate_managed_cache()
+        except Exception:
+            logger.debug("managed cache invalidate after restore failed", exc_info=True)
+        raise
+    _write_floor_marker(ctx, managed_path)
 
 
 def _preflight_managed_floor(steps: list[Step], ctx: dict[str, Any]) -> None:
     """The fleet relies on the managed fragment (safety pins, approval floor, role map). Refuse an
     install under a config backend that does not apply the managed scope (core then reads it as
-    empty), and, when the plan writes the fragment, a profile already in the home whose cap the
-    managed one would raise."""
+    empty), an install whose HERMES_HOME is a named profile home rather than the Hermes root, and,
+    when the plan writes the fragment, a profile under the root whose cap the managed one would
+    raise, or a lower cap already in the installed fragment."""
     try:
         from hermes_cli.config_backend import get_config_backend
         backend = get_config_backend()
@@ -2191,12 +2364,35 @@ def _preflight_managed_floor(steps: list[Step], ctx: dict[str, Any]) -> None:
             f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not apply the "
             "managed fragment; the fleet's safety pins and approval floor would not hold. Install with the "
             "file config backend")
+    root = _hermes_root(ctx)
+    if Path(ctx["home"]).resolve() != root.resolve():
+        raise ValueError(
+            f"HERMES_HOME {ctx['home']} is a named profile home; the fleet install edits the Hermes root "
+            f"{root} (its config, profiles and the machine-wide managed fragment). Set HERMES_HOME to {root}")
     ctx["replaced_profiles"] = [
         step.command[step.command.index("--name") + 1] for step in steps
         if step.tag in ("profile_install", "profile_force") and isinstance(step.command, list)
         and "--name" in step.command]
     if any(step.tag == "managed_write" for step in steps):
         _refuse_raised_caps_on_target(ctx)
+        managed_dir = ctx.get("managed_dir")
+        if managed_dir:
+            path = Path(managed_dir, "config.yaml")
+            _refuse_lower_managed_cap(_read_managed(path), path)
+
+
+def _dry_validate_phase_b(steps: list[Step], ctx: dict[str, Any]) -> None:
+    """Phase A changes the box (backup, scan guard, plugin installs) before Phase B composes and
+    installs. Run Phase B's refusals first: the full plan's managed-floor preflight (with the
+    profiles Phase B will replace), then a render of the spec into a temp dir with the staged
+    compose module, which refuses a declared cap the pin would raise."""
+    import tempfile
+    _preflight_managed_floor(steps, ctx)
+    with tempfile.TemporaryDirectory(prefix="osh-f64-dry-render-") as tmp:
+        try:
+            _load_compose().compose(str(ctx["spec_path"]), tmp)
+        except Exception as exc:
+            raise ValueError(f"the spec does not render, so Phase B would refuse it: {exc}") from exc
 
 
 def _preflight_install(steps: list[Step], ctx: dict[str, Any], ref: str,
@@ -2270,7 +2466,8 @@ def phase_a(spec_path: Any, ref: str, *, fork_source: Optional[str] = None,
     ctx = _apply_ctx(spec, spec_path)
     default_plugins_dir = Path(str(_require_home())) / "plugins"
     selected = []
-    for step in build_plan(state, spec_path, ref):
+    full = build_plan(state, spec_path, ref)
+    for step in full:
         is_bootstrap_plugin = (
             step.tag in ("plugin_install", "plugin_force", "plugin_enable")
             and isinstance(step.command, list) and "-p" not in step.command
@@ -2287,6 +2484,7 @@ def phase_a(spec_path: Any, ref: str, *, fork_source: Optional[str] = None,
         if (step.tag in ("legacy_snapshot_migrate", "backup", "scan_guard_write")
                 or is_bootstrap_plugin or is_bootstrap_snapshot):
             selected.append(step)
+    _dry_validate_phase_b(full, ctx)
     token = _ACTIVE_LANE.set(_preflight_install(selected, ctx, ref, fork_source))
     try:
         for step in selected:

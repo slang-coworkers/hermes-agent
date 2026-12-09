@@ -388,10 +388,12 @@ def test_default_apply_refuses_to_clobber_operator_null():
 def test_phase_a_snapshots_bootstrap_plugin_before_force(tmp_path, monkeypatch):
     """A drifted bootstrap plugin is snapshotted (default-home dir) before its --force
     reinstall in Phase A — the rollback snapshot is not filtered out, even when HERMES_HOME
-    itself sits under a directory named `profiles` (structural check, not a substring)."""
+    itself sits under a directory named `profiles` (structural check, not a substring).
+    The home is a root (core resolves ``<x>/profiles/<name>`` to the root ``<x>``, and the
+    install refuses a named-profile home), so it sits one level below ``profiles/gateway``."""
     import json
     inst = _installer()
-    home = tmp_path / "profiles" / "gateway"   # a valid home whose path contains /profiles/
+    home = tmp_path / "profiles" / "gateway" / "home"   # a valid root whose path contains /profiles/
     monkeypatch.setenv("HERMES_HOME", str(home))
     (home / "plugins").mkdir(parents=True, exist_ok=True)
     enabled = _spine_enabled()

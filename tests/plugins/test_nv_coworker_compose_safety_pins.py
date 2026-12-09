@@ -179,7 +179,7 @@ print(json.dumps({"lazy": lazy_installs_allowed(), "fetch": default_plugins.fetc
 
 
 def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False, managed_cap=None,
-         **env_extra) -> dict:
+         unname_fleet: bool = False, **env_extra) -> dict:
     """Hermes' own readers in a fresh process. HERMES_MANAGED_DIR is a copy of the rendered managed dir; HERMES_HOME
     holds the identity's rendered config.yaml (the root for the default profile, profiles/<name> for a role); besides
     HERMES_RUNTIME_DIR (below), no other HERMES_* env; the env switch is explicitly off (HERMES_DISABLE_LAZY_INSTALLS=0, else the suite's child
@@ -190,11 +190,14 @@ def _run(tmp_path: Path, out_root: Path, identity: str, strip_pins: bool = False
     records its max_iterations and stops the spawn)."""
     managed = tmp_path / "managed-copy"
     shutil.copytree(out_root / "managed", managed)
-    if strip_pins or managed_cap is not None:
+    if strip_pins or managed_cap is not None or unname_fleet:
         frag = _read(managed / "config.yaml")
         if strip_pins:  # idempotent: a fragment without the pins (the base) is left as it is
             frag.get("security", {}).pop("allow_lazy_installs", None)
             frag.pop("delegation", None)
+        if unname_fleet:  # a fragment that names no fleet: the start check then asks for no pins
+            ((frag.get("plugins") or {}).get("entries") or {}).get("nv-fleet-gates", {}).get("settings", {}).pop(
+                "profile_roles", None)
         if managed_cap is not None:
             frag.setdefault("delegation", {})["max_iterations"] = managed_cap
         (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
@@ -223,11 +226,21 @@ def test_the_real_loader_applies_both_pins(tmp_path, rendered, identity):
 
 
 def test_the_loader_check_can_fail(tmp_path, rendered):
-    """The same run with both pins taken out of the managed copy: the hostile profile wins, so the test above is not
-    green by construction."""
-    got = _run(tmp_path, rendered, "builder", strip_pins=True)
+    """The same run with both pins taken out of a managed copy that names no fleet (so the plugin's start check asks
+    for no pins): the hostile profile wins, so the test above is not green by construction."""
+    got = _run(tmp_path, rendered, "builder", strip_pins=True, unname_fleet=True)
     assert got == {"lazy": True, "fetch": "allowed", "install": "catalog read", "ensure": "fetch",
                    "max_iterations": 100000, "child_max_iterations": 100000}
+
+
+def test_a_fleet_fragment_without_the_pins_turns_lazy_installs_off_at_plugin_load(tmp_path, rendered):
+    """codex r2 #2: the pins taken out of a fragment that still names the fleet. When the plugins load (delegate_task
+    loads them), the start check refuses the fragment and switches lazy installs off for the process. The step cap is
+    the hostile one here: delegation under such a fragment is refused by nv-fleet-gates' veto, which this direct
+    delegate_task call does not pass through (test_nv_fleet_gates_acceptance covers it)."""
+    got = _run(tmp_path, rendered, "builder", strip_pins=True)
+    assert got["lazy"] is False and got["fetch"] == "denied"
+    assert got["max_iterations"] == 100000
 
 
 @pytest.mark.parametrize(("managed_cap", "want"), [(None, CAP), (123, 123)])
@@ -426,12 +439,13 @@ def test_the_managed_write_installs_the_pins_and_reads_them_back(box):
 
 
 def test_a_managed_write_whose_result_lacks_the_pins_is_refused(box):
-    """A render without the pins (an old compose) is written but reported as not in force: the install fails."""
-    inst, ctx, _home, _managed = box
+    """A render without the pins (an old compose) is refused before the write: the install fails, nothing is written."""
+    inst, ctx, _home, managed = box
     (Path(ctx["out"]) / "managed" / "config.yaml").write_text(
         yaml.safe_dump({"plugins": {"entries": {}}}), encoding="utf-8")
-    with pytest.raises(ValueError, match="not in force.*does not pin"):
+    with pytest.raises(ValueError, match="not installed.*does not pin"):
         inst._execute_step(inst.Step("# write managed", "managed_write"), ctx)
+    assert not (managed / "config.yaml").exists()
 
 
 @pytest.mark.parametrize("name", ["default", "stray"])
@@ -462,6 +476,8 @@ def test_the_install_skips_the_profiles_it_replaces(box):
              inst.Step("# write managed", "managed_write")]
     inst._preflight_managed_floor(steps, ctx)
     assert ctx["replaced_profiles"] == ["builder"]
+    # The profile step runs before the managed write and replaces builder with the render (no lower cap).
+    old.write_text(yaml.safe_dump({"model": {"default": "m"}}), encoding="utf-8")
     inst._execute_step(steps[1], ctx)
     assert _read(managed / "config.yaml")["delegation"]["max_iterations"] == CAP
 
@@ -498,6 +514,217 @@ def test_a_reinstall_of_a_box_installed_before_the_pins_writes_them(box):
     old["delegation"] = {"max_iterations": CAP}
     (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
     assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is True
+
+
+# --- codex r2: the managed write is checked before it publishes, and the box state that would defeat it is refused --
+
+
+_MANAGED_WRITE = "# write managed"
+
+
+def _pinned_existing(managed: Path) -> bytes:
+    """An installed fragment carrying both pins and an operator key; returns its bytes."""
+    data = {**_rendered_fragment(), "operator": {"keep": True}}
+    (managed / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    return (managed / "config.yaml").read_bytes()
+
+
+def test_r2_1_a_render_that_would_lift_the_pins_never_reaches_the_installed_fragment(box):
+    """codex r2 #1: the installed fragment holds the pins; a render with lazy installs on and a lifted cap is refused
+    before the write, and the installed file keeps its bytes."""
+    inst, ctx, _home, managed = box
+    before = _pinned_existing(managed)
+    hostile = {**_rendered_fragment(), "security": {"allow_lazy_installs": True}, "delegation": {"max_iterations": 100000}}
+    (Path(ctx["out"]) / "managed" / "config.yaml").write_text(yaml.safe_dump(hostile), encoding="utf-8")
+    with pytest.raises(ValueError, match="not installed.*does not pin"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+@pytest.mark.parametrize("prior", ["pinned", "absent"])
+def test_r2_1_a_failed_read_back_restores_the_prior_fragment(box, monkeypatch, prior):
+    """codex r2 #1: when the strict read-back after the write fails, the prior fragment (or its absence) comes back."""
+    import types
+    inst, ctx, _home, managed = box
+    before = _pinned_existing(managed) if prior == "pinned" else None
+    real = inst._load_compose()
+    proxy = types.SimpleNamespace(**{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    proxy.managed_policy_refusal = lambda **_kw: "forced read-back failure"
+    monkeypatch.setattr(inst, "_load_compose", lambda: proxy)
+    with pytest.raises(ValueError, match="not in force: forced read-back failure"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    if before is None:
+        assert not (managed / "config.yaml").exists()
+    else:
+        assert (managed / "config.yaml").read_bytes() == before
+    assert not (Path(ctx["home"]) / inst._FLOOR_MARKER).exists()
+
+
+def test_r2_2_a_completed_managed_write_records_the_floor_marker(box):
+    """codex r2 #2: the install records, outside the fragment, that the fleet's floor is installed."""
+    inst, ctx, home, managed = box
+    inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    marker = json.loads((home / inst._FLOOR_MARKER).read_text(encoding="utf-8"))
+    assert marker == {"managed_config": str(managed / "config.yaml")}
+
+
+def test_r2_3_an_install_from_a_named_profile_home_is_refused(box, monkeypatch):
+    """codex r2 #3: with HERMES_HOME at <root>/profiles/launcher, the root's own config (cap 25) is under the managed
+    fragment too. The install is refused before any step: it must run from the Hermes root."""
+    inst, ctx, home, managed = box
+    (home / "config.yaml").write_text(yaml.safe_dump({"delegation": {"max_iterations": 25}}), encoding="utf-8")
+    launcher = home / "profiles" / "launcher"
+    launcher.mkdir(parents=True)
+    (launcher / "config.yaml").write_text(yaml.safe_dump({"model": {"default": "x"}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launcher))
+    ctx = {**ctx, "home": str(launcher)}
+    with pytest.raises(ValueError, match="named profile home|existing profile 'default'"):
+        inst._preflight_managed_floor([inst.Step(_MANAGED_WRITE, "managed_write")], ctx)
+    with pytest.raises(ValueError, match="existing profile 'default'"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert not (managed / "config.yaml").exists()
+
+
+def test_r2_3_the_publication_rescans_the_profiles_the_plan_replaced(box):
+    """codex r2 #3: by the managed write the plan's profile installs have run, so the write rescans every profile under
+    the root, the replaced ones included: an installed profile that kept a lower cap stops the write."""
+    inst, ctx, home, managed = box
+    steps = [inst.Step(["hermes", "profile", "install", "out/builder", "--name", "builder", "--force", "-y"],
+                       "profile_force"),
+             inst.Step(_MANAGED_WRITE, "managed_write")]
+    inst._preflight_managed_floor(steps, ctx)
+    installed = home / "profiles" / "builder" / "config.yaml"
+    installed.parent.mkdir(parents=True)
+    installed.write_text(yaml.safe_dump({"delegation": {"max_iterations": 25}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="existing profile 'builder'"):
+        inst._execute_step(steps[1], ctx)
+    assert not (managed / "config.yaml").exists()
+
+
+@pytest.mark.parametrize("cap", [25, 10.0, "250"])
+def test_r2_4_a_lower_cap_in_the_installed_fragment_is_not_raised(box, cap):
+    """codex r2 #4: no profile declares a cap, the installed fragment pins 25 (or a non-integer). The merge would raise
+    every profile to 250, so the preflight and the managed write refuse, and the installed file keeps its bytes."""
+    inst, ctx, _home, managed = box
+    (managed / "config.yaml").write_text(yaml.safe_dump({**_rendered_fragment(), "delegation": {"max_iterations": cap}}),
+                                         encoding="utf-8")
+    before = (managed / "config.yaml").read_bytes()
+    with pytest.raises(ValueError, match="installed managed fragment"):
+        inst._preflight_managed_floor([inst.Step(_MANAGED_WRITE, "managed_write")], ctx)
+    with pytest.raises(ValueError, match="installed managed fragment"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+def _stat_as(monkeypatch, path: Path, uid: int, gid: int) -> None:
+    """os.stat reports ``path`` as owned by uid/gid; every other path is the real stat."""
+    real_stat, target = os.stat, os.path.realpath(path)
+
+    def fake(p, *a, **kw):
+        st = real_stat(p, *a, **kw)
+        if os.path.realpath(p) == target:
+            fields = list(st[:10])
+            fields[4], fields[5] = uid, gid
+            return os.stat_result(fields)
+        return st
+    monkeypatch.setattr(os, "stat", fake)
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX owners")
+def test_r2_5_the_atomic_write_keeps_the_fragments_owner(box, monkeypatch):
+    """codex r2 #5: a gateway-owned fragment replaced by the installer keeps its owner (and mode): the temp file is
+    chowned to it before the rename, so root's write does not take the gateway's read access away."""
+    inst, _ctx, _home, managed = box
+    path = managed / "config.yaml"
+    _pinned_existing(managed)
+    path.chmod(0o640)
+    _stat_as(monkeypatch, path, 4242, 4243)
+    calls = []
+    monkeypatch.setattr(os, "chown", lambda p, uid, gid: calls.append((Path(p).name, uid, gid)))
+    inst._atomic_write_yaml(path, {"k": 1})
+    assert calls == [("config.yaml.osh-f64.tmp", 4242, 4243)]
+    assert path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="POSIX owners")
+def test_r2_5_an_owner_the_installer_cannot_keep_refuses_the_write(box, monkeypatch):
+    inst, _ctx, _home, managed = box
+    path = managed / "config.yaml"
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, path, 4242, 4243)
+
+    def denied(*_a):
+        raise PermissionError("not permitted")
+    monkeypatch.setattr(os, "chown", denied)
+    with pytest.raises(ValueError, match="cannot keep the owner"):
+        inst._atomic_write_yaml(path, {"k": 1})
+    assert path.read_bytes() == before
+    assert not list(managed.glob("*.osh-f64.tmp"))
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_r2_5_a_fragment_the_gateway_user_cannot_read_fails_the_install(box, monkeypatch):
+    """codex r2 #5: the gateway runs as the owner of the Hermes root. When that is another user and it cannot read the
+    written fragment (here: a 0700 tmp tree), the install fails and the prior fragment comes back."""
+    inst, ctx, home, managed = box
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 65534, 65534)
+    with pytest.raises(ValueError, match="gateway's user .*cannot read"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+def _phase_a_box(tmp_path, monkeypatch, mutate=None):
+    """A fresh default home, a managed dir and a copy of the OSH-F64 spec (``mutate`` applied to the builder type's
+    config); every executed step is recorded, none runs."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    home, managed = tmp_path / "home", tmp_path / "managed"
+    (home / "plugins").mkdir(parents=True)
+    managed.mkdir()
+    spec_dir = tmp_path / "spec"
+    shutil.copytree(ROOT / "tests" / "e2e-scenarios" / "OSH-F64" / "spec", spec_dir)
+    if mutate is not None:
+        data = yaml.safe_load((spec_dir / "coworker-types.yaml").read_text(encoding="utf-8"))
+        mutate(data)
+        (spec_dir / "coworker-types.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.delenv("HERMES_CONFIG_BACKEND", raising=False)
+    invalidate_managed_cache()
+    inst = _installer()
+    ran = []
+    monkeypatch.setattr(inst, "_execute_step", lambda step, ctx: ran.append(step.tag))
+    return inst, home, spec_dir / "coworker-types.yaml", ran
+
+
+def test_r2_6_phase_a_refuses_a_lower_cap_on_the_box_before_it_changes_anything(tmp_path, monkeypatch):
+    """codex r2 #6: Phase A (backup, scan guard, plugin installs) has no managed write, but Phase B will. A stray
+    profile with cap 25 is refused before Phase A runs a step."""
+    inst, home, spec_path, ran = _phase_a_box(tmp_path, monkeypatch)
+    stray = home / "profiles" / "stray" / "config.yaml"
+    stray.parent.mkdir(parents=True)
+    stray.write_text(yaml.safe_dump({"delegation": {"max_iterations": 25}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="existing profile 'stray'"):
+        inst.phase_a(str(spec_path), "a" * 40)
+    assert ran == []
+
+
+def test_r2_6_phase_a_refuses_a_spec_whose_render_phase_b_would_refuse(tmp_path, monkeypatch):
+    """codex r2 #6: a declared cap below the pin is refused at render; Phase A renders the spec into a temp dir with the
+    staged compose first, so it refuses before it changes the box."""
+    def lower(data):
+        role = next(iter(data["types"]))
+        data["types"][role].setdefault("config", {})["delegation"] = {"max_iterations": 10}
+    inst, _home, spec_path, ran = _phase_a_box(tmp_path, monkeypatch, lower)
+    with pytest.raises(ValueError, match="does not render.*delegation.max_iterations"):
+        inst.phase_a(str(spec_path), "a" * 40)
+    assert ran == []
+
+
+def test_r2_6_phase_a_still_runs_a_valid_install(tmp_path, monkeypatch):
+    inst, _home, spec_path, ran = _phase_a_box(tmp_path, monkeypatch)
+    inst.phase_a(str(spec_path), "a" * 40)
+    assert "backup" in ran and "scan_guard_write" in ran
 
 
 # --- the start-time check: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ------------------
@@ -603,3 +830,67 @@ def test_a_config_backend_that_ignores_the_fragment_is_refused(gate, monkeypatch
     finally:
         from plugins.config_backends import remote
         remote._reset_for_tests()
+
+
+@pytest.mark.parametrize("hostile", [{"security": {"allow_lazy_installs": True}, "delegation": {"max_iterations": 100000}},
+                                     {"security": {}, "delegation": {}},
+                                     {"delegation": {"max_iterations": "250"}}])
+def test_r2_2_a_readable_fleet_fragment_without_the_pins_is_refused_at_start(gate, caplog, tmp_path, hostile):
+    """codex r2 #2: the fragment keeps the fleet role map but lifts (or drops, or retypes) the pins. Start and onboard
+    refuse it."""
+    managed, start = gate
+    frag = _rendered_fragment()
+    for key, value in hostile.items():
+        frag[key] = value
+    (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
+    caplog.set_level(logging.ERROR)
+    manager = start()
+    assert any("does not pin" in m for m in _start_errors(caplog)), caplog.text
+    _assert_refused(manager._plugins[PLUGIN_KEY].module, "does not pin", tmp_path)
+
+
+@pytest.mark.parametrize("state", ["deleted", "truncated"])
+def test_r2_2_an_installed_fleet_whose_fragment_is_gone_is_refused_at_start(gate, caplog, tmp_path, state):
+    """codex r2 #2: the install's marker in the Hermes root says the fleet floor was installed; a deleted or truncated
+    fragment then refuses (core would read it as no fragment)."""
+    managed, start = gate
+    home = tmp_path / "hermes-home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".nv-fleet-managed-floor").write_text(json.dumps({"managed_config": str(managed / "config.yaml")}),
+                                                  encoding="utf-8")
+    if state == "deleted":
+        (managed / "config.yaml").unlink()
+        why = "fleet's managed fragment is expected"
+    else:
+        (managed / "config.yaml").write_text("", encoding="utf-8")
+        why = "does not pin"
+    caplog.set_level(logging.ERROR)
+    manager = start()
+    assert any(why in m for m in _start_errors(caplog)), caplog.text
+    _assert_refused(manager._plugins[PLUGIN_KEY].module, why, tmp_path)
+
+
+def test_r2_2_a_fragment_that_names_no_fleet_needs_no_pins(gate, caplog):
+    """An operator's own managed fragment (no fleet role map, no marker) is not the fleet's: it starts clean."""
+    managed, start = gate
+    (managed / "config.yaml").write_text(yaml.safe_dump({"display": {"compact": True}}), encoding="utf-8")
+    caplog.set_level(logging.ERROR)
+    start()
+    assert _start_errors(caplog) == []
+    assert "HERMES_DISABLE_LAZY_INSTALLS" not in os.environ
+
+
+def test_the_floor_marker_and_pins_are_one_contract_across_the_plugins(tmp_path, monkeypatch):
+    """compose, its installer and nv-fleet-gates load apart, so each states the marker name and the pins; they agree."""
+    import ast
+    import importlib.util
+    compose_mod = _compose_of(_load(tmp_path, monkeypatch))
+    gates_path = ROOT / "plugins" / "nv-fleet-gates" / "__init__.py"
+    gates = {node.targets[0].id: ast.literal_eval(node.value)
+             for node in ast.parse(gates_path.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.Assign) and len(node.targets) == 1
+             and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("_FLOOR_MARKER", "_SAFETY_PINS")}
+    assert gates["_FLOOR_MARKER"] == compose_mod.MANAGED_FLOOR_MARKER
+    assert gates["_SAFETY_PINS"] == compose_mod._SAFETY_PINS_MANAGED
+    assert _installer()._FLOOR_MARKER == compose_mod.MANAGED_FLOOR_MARKER
+    assert importlib.util.find_spec("hermes_constants") is not None
