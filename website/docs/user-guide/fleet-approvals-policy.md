@@ -123,13 +123,18 @@ no fragment). So the plugin also checks it:
 - **Managed write**. The render's fragment and the merged result must both carry the two
   pins before the file changes, and every profile under the root is scanned again. A
   symlinked path keeps its link (its target is written). The new file gets the prior
-  file's mode, owner and POSIX ACL, and the prior file is kept as a hard link. Then
+  file's mode, owner and POSIX ACL; when the prior file has no ACL, an ACL inherited
+  from the directory's default ACL is removed. The prior file is kept as a hard link, or,
+  on a filesystem with no hard links, swapped out in one atomic exchange (`renameat2`
+  `RENAME_EXCHANGE`); with neither, the write is refused before the file changes. Then
   Hermes' strict reader must read both pins back. When the gateway's user (the owner of
   the Hermes root) is another user, a child process running as that user and its groups
   must read the configured path; only root can run that check, so an install by a third
-  user is refused. On success the install writes the marker `.nv-fleet-managed-floor`
-  into the Hermes root. If any of this fails, the prior file (the same inode) or its
-  absence is put back and the install fails.
+  user is refused. The gateway's gid and groups come from its passwd entry and the group
+  database; no group is guessed, so a uid with no passwd entry is refused. On success the
+  install writes the marker `.nv-fleet-managed-floor` into the Hermes root. If any of
+  this fails, the prior file (the same inode) or its absence is put back and the install
+  fails.
 - **Start** (when a process that enables the plugin loads it, the gateway included). The
   plugin logs an error and sets `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no
   on-demand install runs, when:

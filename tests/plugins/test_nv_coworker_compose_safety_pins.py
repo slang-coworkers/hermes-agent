@@ -662,10 +662,26 @@ def test_r2_5_an_owner_the_installer_cannot_keep_refuses_the_write(box, monkeypa
     assert not list(managed.glob("*.osh-f64.tmp"))
 
 
+_GATEWAY_GROUPS = [4243, 4300]
+
+
+def _gateway_passwd(monkeypatch, uid: int = 4242, gid: int = 4243, groups=None) -> None:
+    """The user database proves the gateway's identity: a passwd entry ``gw`` for ``uid`` with primary ``gid``, and
+    the group database gives ``groups``. Every other uid has no entry."""
+    import pwd
+    real_getpwuid = pwd.getpwuid
+    entry = pwd.struct_passwd(("gw", "x", uid, gid, "", "/nonexistent", "/bin/false"))
+    monkeypatch.setattr(pwd, "getpwuid", lambda u: entry if u == uid else real_getpwuid(u))
+    monkeypatch.setattr(os, "getgrouplist", lambda name, g: list(groups if groups is not None else _GATEWAY_GROUPS)
+                        if (name, g) == ("gw", gid) else [g], raising=False)
+
+
 def _as_root_with_gateway(monkeypatch, inst, home: Path, uid: int = 4242, gid: int = 4243) -> list:
-    """The installer runs as root (euid faked), the Hermes root is owned by the gateway uid/gid (stat faked, no passwd
-    entry), and the gateway-user read check is recorded; it answers ``Permission denied``."""
+    """The installer runs as root (euid faked), the Hermes root is owned by the gateway uid/gid (stat faked), the user
+    database proves the gateway's uid, gid and groups (faked), and the gateway-user read check is recorded; it
+    answers ``Permission denied``."""
     _stat_as(monkeypatch, home, uid, gid)
+    _gateway_passwd(monkeypatch, uid, gid)
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     calls = []
 
@@ -685,7 +701,7 @@ def test_r2_5_a_fragment_the_gateway_user_cannot_read_fails_the_install(box, mon
     calls = _as_root_with_gateway(monkeypatch, inst, home)
     with pytest.raises(ValueError, match="gateway's user .*cannot read .*Permission denied"):
         inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
-    assert calls == [(str(managed / "config.yaml"), 4242, 4243, [4243])]
+    assert calls == [(str(managed / "config.yaml"), 4242, 4243, _GATEWAY_GROUPS)]
     assert (managed / "config.yaml").read_bytes() == before
 
 
@@ -808,6 +824,7 @@ def test_r3_2_the_gateway_read_check_is_the_gateway_users_own_read_of_the_config
     inst, ctx, home, managed = box
     before = _pinned_existing(managed)
     _stat_as(monkeypatch, home, 4242, 4243)
+    _gateway_passwd(monkeypatch)
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     runs = []
 
@@ -820,7 +837,7 @@ def test_r3_2_the_gateway_read_check_is_the_gateway_users_own_read_of_the_config
     assert len(runs) == 1
     argv, ids = runs[0]
     assert argv[-1] == str(managed / "config.yaml")
-    assert ids == {"user": 4242, "group": 4243, "extra_groups": [4243]}
+    assert ids == {"user": 4242, "group": 4243, "extra_groups": _GATEWAY_GROUPS}
     assert (managed / "config.yaml").read_bytes() == before
 
 
@@ -931,19 +948,33 @@ def test_r3_3_the_replacement_gets_the_prior_acl(box, monkeypatch):
     assert copied == [("config.yaml.osh-f64.tmp", inst._ACL_XATTR, b"acl-of-config.yaml")]
 
 
+def _acl_tool(tool: str, *args: str) -> str:
+    """Run the ACL tool (``setfacl`` / ``getfacl``, the acl package). ACL tooling and an ACL-capable filesystem are
+    expected here: a missing tool or a nonzero exit FAILS the test with the tool's stderr; it is never a skip."""
+    exe = shutil.which(tool)
+    if exe is None:
+        pytest.fail(f"{tool} is not installed: the POSIX ACL tests need the acl package")
+    proc = subprocess.run([exe, *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        pytest.fail(f"{tool} {' '.join(args)} exited {proc.returncode}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
 def _acl_entry(path: Path) -> bool:
-    out = subprocess.run(["getfacl", "-n", "--omit-header", str(path)], capture_output=True, text=True, check=False)
-    return "user:65534:r--" in out.stdout
+    return "user:65534:r--" in _acl_tool("getfacl", "-n", "--omit-header", str(path))
 
 
-@pytest.mark.skipif(shutil.which("setfacl") is None, reason="needs setfacl")
+_LINUX_ACLS = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX ACLs as Linux xattrs")
+
+
+@_LINUX_ACLS
 @pytest.mark.parametrize("outcome", ["written", "restored"])
 def test_r3_3_a_real_acl_survives_the_write_and_the_restore(box, monkeypatch, outcome):
+    """codex r4 T: the ACL comes from setfacl on a real filesystem; a setfacl failure fails the test (stderr shown)."""
     inst, ctx, _home, managed = box
     path = managed / "config.yaml"
     _pinned_existing(managed)
-    if subprocess.run(["setfacl", "-m", "u:65534:r", str(path)], capture_output=True, check=False).returncode:
-        pytest.skip("this filesystem has no POSIX ACLs")
+    _acl_tool("setfacl", "-m", "u:65534:r", str(path))
     assert _acl_entry(path)
     if outcome == "restored":
         _fail_read_back(monkeypatch, inst)
@@ -963,6 +994,156 @@ def test_r3_4_phase_a_refuses_when_no_managed_dir_resolves(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="no managed-config dir resolved"):
         inst.phase_a(str(spec_path), "a" * 40)
     assert ran == []
+
+
+# --- codex round 4 ----------------------------------------------------------------------------------------------------
+
+
+def _no_passwd_entry(monkeypatch, uid: int = 4242) -> None:
+    import pwd
+    real_getpwuid = pwd.getpwuid
+
+    def getpwuid(u):
+        if u == uid:
+            raise KeyError(f"getpwuid(): uid not found: {u}")
+        return real_getpwuid(u)
+    monkeypatch.setattr(pwd, "getpwuid", getpwuid)
+
+
+def _read_as_ok(monkeypatch, inst) -> list:
+    """The gateway-user read check is recorded and answers that it read the fragment."""
+    calls = []
+    monkeypatch.setattr(inst, "_read_as", lambda path, u, g, groups: calls.append((u, g, list(groups))))
+    return calls
+
+
+@pytest.mark.parametrize("step", ["managed_write", "marker_backfill"])
+def test_r4_1_a_gateway_uid_with_no_passwd_entry_is_refused(box, monkeypatch, step):
+    """codex r4 LBP: the Hermes root is owned by uid 4242, which has no passwd entry. Its gid and groups cannot be
+    proven, so no group is guessed (the root's group was used before): the install is refused, the read check never
+    runs, and the prior fragment stays (no marker is written)."""
+    inst, ctx, home, managed = box
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 4242, 4243)
+    _no_passwd_entry(monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    calls = _read_as_ok(monkeypatch, inst)
+    with pytest.raises(ValueError, match="uid 4242.*no passwd entry.*cannot be proven"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE if step == "managed_write" else "# backfill", step), ctx)
+    assert calls == []
+    assert (managed / "config.yaml").read_bytes() == before
+    assert not (home / inst._FLOOR_MARKER).exists()
+
+
+def test_r4_1_groups_that_cannot_be_read_are_refused(box, monkeypatch):
+    """The passwd entry exists, but the group database cannot be read: the groups are not proven, so refuse."""
+    inst, ctx, home, managed = box
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 4242, 4243)
+    _gateway_passwd(monkeypatch)
+
+    def no_groups(*_a):
+        raise OSError("group database unavailable")
+    monkeypatch.setattr(os, "getgrouplist", no_groups, raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    calls = _read_as_ok(monkeypatch, inst)
+    with pytest.raises(ValueError, match="uid 4242.*groups cannot be proven.*group database unavailable"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert calls == []
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+def test_r4_1_a_proven_gateway_identity_is_the_one_the_read_check_uses(box, monkeypatch):
+    """The uid, primary gid and groups come from the passwd and group entries (not the root's group)."""
+    inst, ctx, home, managed = box
+    _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 4242, 9999)
+    _gateway_passwd(monkeypatch, 4242, 4243, [4243, 4300])
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    calls = _read_as_ok(monkeypatch, inst)
+    inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert calls == [(4242, 4243, [4243, 4300])]
+
+
+@_LINUX_ACLS
+def test_r4_2_an_acl_inherited_from_the_managed_dir_is_not_kept(box, monkeypatch):
+    """codex r4 RG: the prior fragment is a plain 0644 file with no ACL; the managed dir has a default ACL that denies
+    uid 65534. The staged file inherits that ACL; it is removed and the prior mode is set again, so the published
+    fragment is a plain 0644 file and uid 65534 still reads it."""
+    inst, ctx, _home, managed = box
+    path = managed / "config.yaml"
+    _pinned_existing(managed)
+    path.chmod(0o644)
+    assert inst._ACL_XATTR not in os.listxattr(path)
+    _acl_tool("setfacl", "-d", "-m", "u:65534:---", str(managed))
+    probe = managed / "probe"
+    probe.write_text("x", encoding="utf-8")
+    assert inst._ACL_XATTR in os.listxattr(probe), "the dir's default ACL must reach a new file"
+    probe.unlink()
+    inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert _read(path)["delegation"]["max_iterations"] == CAP
+    assert inst._ACL_XATTR not in os.listxattr(path)
+    assert path.stat().st_mode & 0o777 == 0o644
+    if os.geteuid() == 0:
+        assert inst._read_as(path, 65534, 65534, [65534]) is None
+
+
+def _no_hard_links(monkeypatch) -> None:
+    import errno
+
+    def refuse(*_a, **_k):
+        raise OSError(errno.EPERM, "Operation not permitted (no hard links here)")
+    monkeypatch.setattr(os, "link", refuse)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux")
+@pytest.mark.parametrize("outcome", ["written", "restored"])
+def test_r4_3_without_hard_links_an_atomic_exchange_keeps_the_prior_inode(box, monkeypatch, tmp_path, outcome):
+    """codex r4 RG: the managed filesystem has no hard links. The update stages the new fragment and swaps it in with
+    renameat2(RENAME_EXCHANGE), so the prior inode is kept under the backup name: a failed read-back puts that inode
+    back, a good one publishes the update; nothing is left behind."""
+    inst, ctx, _home, managed = box
+    path = managed / "config.yaml"
+    before = _pinned_existing(managed)
+    path.chmod(0o640)
+    original = tmp_path / "original-inode"
+    os.link(path, original)
+    _no_hard_links(monkeypatch)
+    if outcome == "restored":
+        _fail_read_back(monkeypatch, inst)
+        with pytest.raises(ValueError, match="forced read-back failure"):
+            inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+        assert os.path.samefile(path, original) and path.read_bytes() == before
+    else:
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+        assert not os.path.samefile(path, original)
+        assert _read(path)["delegation"]["max_iterations"] == CAP
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert sorted(p.name for p in managed.iterdir()) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("why", ["no renameat2", "the filesystem refuses the exchange"])
+def test_r4_3_without_hard_links_or_an_exchange_the_update_is_refused(box, monkeypatch, tmp_path, why):
+    """No hard links and no atomic exchange: the update is refused with a clear message, before the file changes."""
+    import ctypes
+    import errno
+    inst, ctx, _home, managed = box
+    path = managed / "config.yaml"
+    before = _pinned_existing(managed)
+    original = tmp_path / "original-inode"
+    os.link(path, original)
+    _no_hard_links(monkeypatch)
+    if why == "no renameat2":
+        monkeypatch.setattr(inst, "_renameat2", lambda: None)
+    else:
+        def refused(*_a):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+        monkeypatch.setattr(inst, "_renameat2", lambda: refused)
+    with pytest.raises(ValueError, match="cannot keep the installed .*no hard link .*no atomic exchange"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert os.path.samefile(path, original) and path.read_bytes() == before
+    assert sorted(p.name for p in managed.iterdir()) == ["config.yaml"]
 
 
 # --- the start-time check: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ------------------

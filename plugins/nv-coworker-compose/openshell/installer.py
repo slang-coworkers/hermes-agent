@@ -2248,20 +2248,32 @@ def _pins_mismatch(fragment: dict[str, Any], label: str) -> Optional[str]:
     return None
 
 
-def _gateway_identity(ctx: dict[str, Any]) -> Optional[tuple[int, int, list[int]]]:
-    """The user the gateway runs as (the owner of the Hermes root it serves): uid, primary gid
-    and groups, from the passwd entry, else the root's owner gid alone."""
+def _gateway_uid(ctx: dict[str, Any]) -> Optional[int]:
+    """The uid the gateway runs as: the owner of the Hermes root it serves (None when unknown)."""
     try:
-        st = os.stat(_hermes_root(ctx))
+        return os.stat(_hermes_root(ctx)).st_uid
     except (OSError, AttributeError):
         return None
-    uid = st.st_uid
+
+
+def _gateway_identity(uid: int) -> tuple[int, int, list[int]]:
+    """The gateway user's uid, primary gid and groups, proven by its passwd entry and the group
+    database. No group is ever guessed (not the Hermes root's group either): a uid with no passwd
+    entry, or groups that cannot be read, raise ValueError and the check fails closed. (The
+    installer has no gateway launch config that names a uid or gid, so the user database is the
+    one proof.)"""
+    who = f"the gateway's user (uid {uid}, the owner of the Hermes root)"
     try:
         import pwd
         entry = pwd.getpwuid(uid)
-        return uid, entry.pw_gid, sorted(set(os.getgrouplist(entry.pw_name, entry.pw_gid)))
-    except (ImportError, KeyError, OSError):
-        return uid, st.st_gid, [st.st_gid]
+    except (ImportError, KeyError) as exc:
+        raise ValueError(f"{who} has no passwd entry, so its gid and groups cannot be proven ({exc})") from exc
+    try:
+        groups = os.getgrouplist(entry.pw_name, entry.pw_gid)
+    except (AttributeError, OSError) as exc:
+        raise ValueError(f"{who} is {entry.pw_name!r}, but its groups cannot be proven "
+                         f"({type(exc).__name__}: {exc})") from exc
+    return uid, entry.pw_gid, sorted(set(groups) | {entry.pw_gid})
 
 
 def _read_as(path: Path, uid: int, gid: int, groups: list[int]) -> Optional[str]:
@@ -2301,18 +2313,23 @@ def _verify_managed_floor(ctx: dict[str, Any], managed_path: Path) -> None:
         logger.warning("managed fragment read-back failed", exc_info=True)
         reason = f"the check failed ({type(exc).__name__}: {exc})"
     if not reason and hasattr(os, "geteuid"):
-        ident = _gateway_identity(ctx)
+        uid = _gateway_uid(ctx)
         euid = os.geteuid()  # windows-footgun: ok — gated by hasattr(os, "geteuid") above
-        if ident is None:
+        if uid is None:
             reason = "the gateway's user (the owner of the Hermes root) cannot be determined"
-        elif ident[0] != euid and euid != 0:
-            reason = (f"the gateway's user (uid {ident[0]}, the owner of the Hermes root) is not this user, and "
+        elif uid != euid and euid != 0:
+            reason = (f"the gateway's user (uid {uid}, the owner of the Hermes root) is not this user, and "
                       "only root can check that it reads the fragment; run the install as that user or as root")
-        elif ident[0] != euid:
-            failed = _read_as(managed_path, *ident)
-            if failed:
-                reason = (f"the gateway's user (uid {ident[0]}, the owner of the Hermes root) cannot read "
-                          f"{managed_path}: {failed}")
+        elif uid != euid:
+            try:
+                ident = _gateway_identity(uid)
+            except ValueError as exc:
+                reason = str(exc)
+            else:
+                failed = _read_as(managed_path, *ident)
+                if failed:
+                    reason = (f"the gateway's user (uid {uid}, the owner of the Hermes root) cannot read "
+                              f"{managed_path}: {failed}")
     if reason:
         raise ValueError(f"managed fragment written but not in force: {reason}")
 
@@ -2321,8 +2338,10 @@ _ACL_XATTR = "system.posix_acl_access"
 
 
 def _copy_acl(src: Path, dst: Path) -> None:
-    """Give ``dst`` the POSIX ACL of ``src`` (Linux xattr), so a reader the ACL admits still reads
-    the replacement."""
+    """Give ``dst`` the POSIX access ACL of ``src`` (Linux xattr), so a reader the ACL admits still
+    reads the replacement. When ``src`` has none, an ACL that ``dst`` inherited from the
+    directory's default ACL is removed and ``src``'s mode is set again (under an ACL, chmod set
+    the mask, not the group bits), so the replacement grants what the prior file granted."""
     import errno
     if not hasattr(os, "listxattr"):
         return
@@ -2334,44 +2353,89 @@ def _copy_acl(src: Path, dst: Path) -> None:
         raise
     if _ACL_XATTR in names:
         os.setxattr(dst, _ACL_XATTR, os.getxattr(src, _ACL_XATTR))
+        return
+    if _ACL_XATTR in os.listxattr(dst):
+        os.removexattr(dst, _ACL_XATTR)
+    os.chmod(dst, os.stat(src).st_mode & 0o777)
+
+
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _renameat2() -> Any:
+    """libc's ``renameat2`` (Linux), or None where there is none."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (ImportError, OSError, AttributeError):
+        return None
+    fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _exchange_files(a: Path, b: Path) -> None:
+    """Swap the names ``a`` and ``b`` in one atomic step (renameat2 RENAME_EXCHANGE); each inode
+    keeps its bytes, owner, mode and ACL. OSError when this system or filesystem cannot."""
+    import ctypes
+    import errno
+    fn = _renameat2()
+    if fn is None:
+        raise OSError(errno.ENOSYS, "renameat2 (RENAME_EXCHANGE) is not available here")
+    if fn(_AT_FDCWD, os.fsencode(a), _AT_FDCWD, os.fsencode(b), _RENAME_EXCHANGE) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(a), None, str(b))
 
 
 def _replace_keeping_prior(managed_path: Path, data: dict[str, Any]) -> tuple[Path, Optional[Path]]:
     """Publish ``data`` at ``managed_path``. A symlinked path is resolved once and its target is
-    written, so the link stays. The prior file is kept as a same-directory hard link (the same
-    inode: bytes, owner, mode, ACL), and the staged file gets the prior owner, mode and ACL.
-    Returns the written target and the backup link (None when there was no prior file)."""
+    written, so the link stays. The prior file is kept as its own inode (bytes, owner, mode, ACL)
+    under the backup name: a same-directory hard link; or, on a filesystem with no hard links, the
+    new file is staged at the backup name and swapped with the prior one in one atomic exchange
+    (renameat2 RENAME_EXCHANGE). With neither, the update is refused before the file changes. The
+    staged file gets the prior owner, mode and ACL. Returns the written target and the backup
+    (None when there was no prior file)."""
     target = Path(os.path.realpath(managed_path)) if managed_path.is_symlink() else managed_path
     target.parent.mkdir(parents=True, exist_ok=True)
     backup = target.with_name(target.name + ".osh-f64.prev")
     backup.unlink(missing_ok=True)
     prior = target.exists()
+    no_link: Optional[OSError] = None
     if prior:
         try:
             os.link(target, backup)
-        except OSError as exc:
-            raise ValueError(f"managed fragment not installed: cannot keep the installed {target} "
-                             f"as a backup link ({exc})") from exc
-    tmp = target.with_name(target.name + ".osh-f64.tmp")
+        except OSError as exc:  # no hard links here: stage at the backup name and exchange
+            no_link = exc
+    stage = backup if no_link is not None else target.with_name(target.name + ".osh-f64.tmp")
     try:
-        tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        stage.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
         if prior:
-            _keep_owner_and_mode(tmp, target)
+            _keep_owner_and_mode(stage, target)
             try:
-                _copy_acl(target, tmp)
+                _copy_acl(target, stage)
             except OSError as exc:
                 raise ValueError(f"managed fragment not installed: cannot keep the ACL of {target} ({exc})") from exc
-        os.replace(tmp, target)
+        if no_link is not None:
+            try:
+                _exchange_files(stage, target)
+            except OSError as exc:
+                raise ValueError(f"managed fragment not installed: cannot keep the installed {target}: "
+                                 f"no hard link ({no_link}) and no atomic exchange ({exc})") from exc
+        else:
+            os.replace(stage, target)
     except BaseException:
-        tmp.unlink(missing_ok=True)
-        if prior:
+        stage.unlink(missing_ok=True)
+        if prior and no_link is None:
             backup.unlink(missing_ok=True)
         raise
     return target, (backup if prior else None)
 
 
 def _restore_prior(target: Path, backup: Optional[Path]) -> None:
-    """Put the prior file back at ``target``: its own inode from the backup link, or no file."""
+    """Put the prior file back at ``target``: its own inode from the backup, or no file."""
     if backup is None:
         target.unlink(missing_ok=True)
     else:
