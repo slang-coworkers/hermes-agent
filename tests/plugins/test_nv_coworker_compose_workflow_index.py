@@ -12,6 +12,7 @@ missing skill/workflow/overlay file, a malformed overlay, two sources that insta
 
 from __future__ import annotations
 
+import importlib
 import shutil
 from pathlib import Path
 
@@ -270,22 +271,89 @@ def test_index_the_soul_loader_would_truncate_fails_in_phase_a(module, tmp_path)
     for w in many:
         _skill(tmp_path / "spec" / "workflows", w)
     out = tmp_path / "out"
-    with pytest.raises(module.CompositionError, match="does not deliver this SOUL.md whole"):
+    # over the loader's floor: the cap check refuses it before the preview load is compared
+    with pytest.raises(module.CompositionError, match=r"builder: SOUL\.md is \d+ characters, over the 20000 "):
         module.compose(str(path), str(out))
     assert list(out.iterdir()) == []
 
 
 def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_path):
-    """Codex round 3: a fenced copy of the empty-state section early in the file, then enough context to push the
-    real section past the loader's cutoff. The preview compares the whole file, so it still fails."""
+    """Codex rounds 3 and 4: a fenced copy of the empty-state section in the identity, context before the real
+    section and a long messaging section after it. The loader keeps the head and the tail and cuts the middle,
+    where the real section is, so the loaded text holds the fenced copy only. Compose must still fail."""
+    from agent.prompt_builder import load_soul_md
+
+    block = "## Workflows\n\nThis role has no workflow and no skill."
     spec = _indexed_spec()
-    spec["types"]["reviewer"].update(workflows=[], skills=[], workflow_index={})
-    spec["types"]["reviewer"]["identity"] = "REVIEWER\n\n```\n## Workflows\n\nThis role has no workflow and no skill.\n```"
-    spec["types"]["reviewer"]["context"] = [f"{i:03d} " + "z" * 200 for i in range(150)]  # distinct: context dedups
+    spec["messaging_section"] = "wired"
+    # reviewer's messaging section lists builder with this description: about 6000 characters after the index
+    spec["types"]["builder"]["ui_meta"] = {"title": "Builder", "description": " ".join(f"b{i:04d}" for i in range(1000))}
+    reviewer = spec["types"]["reviewer"]
+    reviewer.update(workflows=[], skills=[], workflow_index={})
+    reviewer["identity"] = f"REVIEWER\n\n```\n{block}\n```"
+    reviewer["context"] = [f"{i:03d} " + "z" * 200 for i in range(70)]  # distinct: context dedups
+    path = _write(tmp_path, spec, spine={})
+
+    # The file compose writes for reviewer, loaded the way the runtime loads it.
+    comp = importlib.import_module(module.__name__ + ".compose")
+    home = tmp_path / "preview"
+    home.mkdir()
+    comp._write_soul(home / "SOUL.md", "reviewer", reviewer["identity"], reviewer["context"], [],
+                     comp._fleet_messaging_section("reviewer", spec, "builder"), {"rows": [], "other_skills": []})
+    comp._write_distribution(home, "reviewer", "test")
+    written = (home / "SOUL.md").read_text(encoding="utf-8-sig")
+    loaded = load_soul_md(home_override=home)
+    assert written.count(block) == 2  # the fenced copy and the real section
+    real = written.rindex(block)
+    assert written.index("## Context") < real < written.index("## Your team")  # context before it, messaging after
+    assert "[...truncated SOUL.md" in loaded
+    assert loaded.count(block) == 1 and loaded.index(block) < loaded.index("## Context")  # only the fenced copy
+
     out = tmp_path / "out"
-    with pytest.raises(module.CompositionError, match="reviewer: the SOUL.md loader does not deliver this SOUL.md whole"):
-        module.compose(str(_write(tmp_path, spec, spine={})), str(out))
+    with pytest.raises(module.CompositionError, match="reviewer: "):
+        module.compose(str(path), str(out))
     assert list(out.iterdir()) == []
+
+
+def _set_host_cap(tmp_path: Path, cap: int) -> None:
+    """The compose host's own config.yaml (the fixture's HERMES_HOME), which the preview's load reads."""
+    config = tmp_path / "hermes-home" / "config.yaml"
+    data = yaml.safe_load(config.read_text(encoding="utf-8-sig"))
+    data["context_file_max_chars"] = cap
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+def test_a_high_cap_on_the_compose_host_does_not_admit_a_long_soul(module, tmp_path):
+    """Codex round 4: with 40000 in the compose host's config the preview loads a 30K SOUL whole, but the role
+    sets no cap, so at runtime the loader may keep only its 20000 floor. Refuse it."""
+    _set_host_cap(tmp_path, 40000)
+    spec = _indexed_spec()
+    spec["types"]["reviewer"]["context"] = [f"{i:03d} " + "z" * 200 for i in range(145)]  # about 30000 characters
+    out = tmp_path / "out"
+    with pytest.raises(module.CompositionError, match=r"reviewer: SOUL\.md is 3\d{4} characters, over the 20000 "):
+        module.compose(str(_write(tmp_path, spec)), str(out))
+    assert list(out.iterdir()) == []
+
+
+def test_the_roles_own_cap_is_the_limit(module, tmp_path):
+    """A role whose config sets context_file_max_chars below the floor is cut at that value at runtime."""
+    spec = _indexed_spec()
+    spec["types"]["reviewer"]["config"]["context_file_max_chars"] = 8000
+    spec["types"]["reviewer"]["context"] = [f"{i:03d} " + "z" * 200 for i in range(50)]  # about 10000 characters
+    out = tmp_path / "out"
+    with pytest.raises(module.CompositionError, match=r"reviewer: SOUL\.md is 1\d{4} characters, over the 8000 "):
+        module.compose(str(_write(tmp_path, spec)), str(out))
+    assert list(out.iterdir()) == []
+
+
+def test_a_role_cap_that_is_not_finite_fails(module, tmp_path):
+    spec = _indexed_spec()
+    spec["types"]["reviewer"]["config"]["context_file_max_chars"] = float("inf")
+    out = tmp_path / "out"
+    with pytest.raises(module.CompositionError, match="reviewer: context_file_max_chars must be a finite number"):
+        module.compose(str(_write(tmp_path, spec)), str(out))
+    assert list(out.iterdir()) == []
+
 
 
 def test_bad_spine_entry_fails_even_where_it_does_not_apply(module, tmp_path):
