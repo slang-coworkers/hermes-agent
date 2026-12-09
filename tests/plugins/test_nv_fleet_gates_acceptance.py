@@ -60,7 +60,7 @@ def _base_settings(hermes_home, edges_db, **overrides):
         "skills_root": str(hermes_home / "skills"),
         "shared_learnings_path": str(hermes_home / "shared-learnings"),
         # LOOP-F37 is the box lane's acceptance (GitHub, no kanban chain cards): the outbound write policy
-        # ("no card, no write", on by default) is off here and has its own tests (test_nv_fleet_gates_outbound).
+        # ("no card, no write") is off here; the chain setting has its own tests at the end of this file.
         "chain": {"outbound_policy": False},
     }
     settings.update(overrides)
@@ -779,3 +779,39 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
     assert "verdict" not in out, out
     msg = {"target": "orch", "message": "[Review Verdict] APPROVE"}
     assert _act(_gate(manager, "message_agent", msg, session_id="sR")) == "block"
+
+
+# --------------------------------------------------------------------------- #
+# The chain setting (OUTBOUND, "no card, no outbound write")
+# --------------------------------------------------------------------------- #
+NO_CARD = "work happens on chain cards: ask the orchestrator to open one"
+PUSH = "git push origin HEAD:topic/fix-1"
+
+
+def _push_refusal(tmp_path, monkeypatch, chain):
+    """The gate's answer to a card-less worker's push with ``chain`` as the nv-fleet-gates chain setting."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    manager, _, _ = _load(tmp_path, monkeypatch, chain=chain)
+    _loaded(manager)                       # a bad chain value never fails registration
+    return _gate(manager, "terminal", {"command": PUSH})
+
+
+@pytest.mark.parametrize("chain", [None, False, 0, {}, {"outbound_policy": None}, {"outbound_policy": False},
+                                   {"outbound_policy": 0}], ids=repr)
+def test_no_chain_or_a_chain_that_turns_it_off_leaves_outbound_off(tmp_path, monkeypatch, chain):
+    assert _push_refusal(tmp_path, monkeypatch, chain) is None
+
+
+@pytest.mark.parametrize("chain", [{"outbound_policy": True}, {"outbound_policy": "false"},
+                                   {"outbound_policy": "off"}], ids=repr)
+def test_a_chain_outbound_policy_other_than_null_or_false_turns_outbound_on(tmp_path, monkeypatch, chain):
+    directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]
+
+
+@pytest.mark.parametrize("chain", ["yes", "", True, 1, [], ["outbound_policy"]], ids=repr)
+def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, chain):
+    """A chain value that is not a mapping (and not null or false) fails closed, as a malformed outbound_policy
+    does: OUTBOUND stays on, so a card-less push is refused."""
+    directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]

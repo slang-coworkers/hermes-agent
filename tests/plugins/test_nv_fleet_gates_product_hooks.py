@@ -139,3 +139,75 @@ def test_session_taint_is_a_bool_and_fails_closed(hooks, tmp_path):
 
     hooks.register_product_hook(ctx, "session_taint", boom)
     assert hooks.call("session_taint", home=_home(tmp_path), default=None, session_id="s") is True
+
+
+@pytest.mark.parametrize("plugin_id", ["", "   ", None, 7, "absent"])
+def test_a_registration_without_an_owner_is_refused(hooks, tmp_path, plugin_id):
+    ctx = _Ctx(plugin_id)
+    if plugin_id == "absent":
+        del ctx.plugin_id
+    with pytest.raises(ValueError):
+        hooks.register_product_hook(ctx, "early_veto", lambda **_: "refused")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) is None
+    assert ctx.unloads == []
+    assert hooks.unregister_product_hooks(ctx) == 0
+
+
+def test_one_unload_callback_per_ctx_and_it_drops_what_that_ctx_holds(hooks, tmp_path):
+    ctx = _Ctx("owner")
+    hooks.register_product_hook(ctx, "early_veto", lambda **_: "a")
+    hooks.register_product_hook(ctx, "policy_veto", lambda **_: "b")
+    hooks.register_product_hook(ctx, "early_veto", lambda **_: "c")
+    assert len(ctx.unloads) == 1
+    ctx.unload()
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None
+
+
+def test_an_old_ctx_unloaded_after_a_reload_keeps_the_new_registrations(hooks, tmp_path):
+    old, new = _Ctx("owner"), _Ctx("owner")
+    hooks.register_product_hook(old, "early_veto", lambda **_: "old")
+    hooks.register_product_hook(old, "policy_veto", lambda **_: "old only")
+    hooks.register_product_hook(new, "early_veto", lambda **_: "new")    # the same owner replaces
+    old.unload()
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "new"
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None      # what only the old ctx held goes with it
+    new.unload()
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+
+
+def test_a_failed_unload_binding_registers_nothing(hooks, tmp_path):
+    class _Broken(_Ctx):
+        def on_unload(self, callback):
+            raise RuntimeError("no unload support")
+
+    with pytest.raises(RuntimeError, match="no unload support"):
+        hooks.register_product_hook(_Broken("owner"), "early_veto", lambda **_: "x")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    working = _Ctx("owner")
+    hooks.register_product_hook(working, "early_veto", lambda **_: "y")
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "y"
+    assert len(working.unloads) == 1
+
+
+def test_a_ctx_that_unloads_while_registering_stores_nothing(hooks, tmp_path):
+    class _Unloading(_Ctx):
+        def on_unload(self, callback):
+            callback()     # the host unloaded this ctx before the registration finished
+
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(_Unloading("owner"), "early_veto", lambda **_: "x")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+
+
+def test_a_ctx_whose_load_timed_out_stores_nothing(hooks, tmp_path):
+    class _Abandoned(_Ctx):
+        _load_abandoned = True
+
+        def on_unload(self, callback):
+            return None    # the host ignores registrations after a load timeout
+
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(_Abandoned("owner"), "early_veto", lambda **_: "x")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
