@@ -315,6 +315,18 @@ def _kanban_task() -> str:
 _CARD_HANDOFF_TOOLS = frozenset({"kanban_request_review", "kanban_request_changes"})
 
 
+def _handoff_card_id(args: dict) -> str:
+    """The card a review tool acts on, resolved as core does: an explicit ``task_id``, else the task the dispatcher
+    gave this worker (``owned_kanban_task``); "" for none (the tool then refuses the call)."""
+    raw_tid = args.get("task_id")
+    tid = str(raw_tid).strip() if raw_tid is not None else ""
+    if not tid:
+        from agent.delegation_context import owned_kanban_task
+
+        tid = owned_kanban_task()
+    return tid
+
+
 def _card_handoff_target(canon: str, args: dict) -> Optional[str]:
     """The profile a review tool will give the card to, worked out the way core does it; None for no hand-off.
 
@@ -324,22 +336,15 @@ def _card_handoff_target(canon: str, args: dict) -> Optional[str]:
       ``changes_requested`` run (kanban_db ``_prior_reviewer``); a first review keeps the assignee (None).
     - ``kanban_request_changes``: the card goes back to the implementer of the latest ``review_requested`` event.
 
-    The card is the one the tool resolves: an explicit ``task_id``, else the task the dispatcher gave this worker
-    (``owned_kanban_task``), on the ``board`` the call names. No card: None (the tool refuses the call). A bare
-    module-global (like ``_owned_card``) so a test can rebind it; a board error propagates to the gate, which
-    fails closed.
+    The card is ``_handoff_card_id``, on the ``board`` the call names. A bare module-global (like ``_owned_card``)
+    so a test can rebind it; a board error propagates to the gate, which fails closed.
     """
     if canon == "kanban_request_review" and args.get("reviewer"):
         from agent.redact import redact_sensitive_text
         from hermes_cli.profiles import normalize_profile_name
 
         return normalize_profile_name(redact_sensitive_text(str(args["reviewer"]), force=True))
-    raw_tid = args.get("task_id")
-    tid = str(raw_tid).strip() if raw_tid is not None else ""
-    if not tid:
-        from agent.delegation_context import owned_kanban_task
-
-        tid = owned_kanban_task()
+    tid = _handoff_card_id(args)
     if not tid:
         return None
     from hermes_cli import kanban_db as kb
@@ -354,6 +359,15 @@ def _card_handoff_target(canon: str, args: dict) -> Optional[str]:
     if not isinstance(to, str) or not to.strip():
         return None
     return kb._canonical_assignee(to)
+
+
+def _is_own_profile(name: str) -> bool:
+    """True when ``name`` is the profile served from the active home (``default`` for the root home), by the test
+    core uses for a self-reference (``profile_matches_home``: the named profile's directory IS this home). A home's
+    basename alone is not enough: a root home may share its basename with a named profile."""
+    from hermes_cli.profiles import profile_matches_home
+
+    return profile_matches_home(name)
 
 
 def _current_profile() -> str:
@@ -803,7 +817,7 @@ def register(ctx) -> None:
         if canon in _CARD_HANDOFF_TOOLS:
             # A review tool reassigns the card. Giving it to the caller itself is no hand-off.
             to = _card_handoff_target(canon, args)
-            return None if to == _current_profile() else to
+            return None if to is None or _is_own_profile(to) else to
         return None
 
     def _wiring_block(canon, args):
@@ -817,6 +831,14 @@ def register(ctx) -> None:
         if _edges_lookup(frm, to, edges_db_path) is None:
             mates = edges.wired_teammates(edges_db_path, frm)
             return _block(f"wired-only: {frm} is not wired to {to}; wired teammates: {mates}")
+        if canon == "kanban_request_review" and not args.get("reviewer"):
+            # The re-review target comes from the card's history, which core reads again when it writes. Only the
+            # worker holding the card's running claim keeps that history still in between (no other run can
+            # request changes on it); any other caller names the reviewer, so the checked name is the one written.
+            tid = _handoff_card_id(args)
+            if not tid or _owned_card(frm) != tid:
+                return _block(f"wired-only: a re-review with no reviewer goes back to {to}, and this call does not "
+                              f"hold the card's claim; pass reviewer={to!r} explicitly")
         return None
 
     def _wiring_approve(canon, args):
