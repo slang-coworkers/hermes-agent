@@ -597,7 +597,7 @@ def test_ac_osh_f64_1(tmp_path, monkeypatch):
         "default_config": installed_state, "installed_ref": sha,
         "plugins": {n: {"ref": sha, "enabled": True} for n in enabled},
         "profile_plugins": {role: {n: {"ref": sha, "enabled": True} for n in enabled} for role in COWORKERS},
-        "profiles": list(COWORKERS), "managed_installed": True, "rooms": "all", "wires": "all"}
+        "profiles": list(COWORKERS), "managed_installed": True, "floor_marker": True, "rooms": "all", "wires": "all"}
 
     def _plan_vecs(state) -> list[list[str]]:
         out = []

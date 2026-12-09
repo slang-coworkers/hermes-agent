@@ -519,6 +519,38 @@ def test_delegate_task_needs_no_pins_where_no_fleet_is_installed(tmp_path, monke
     assert not _delegation_refused(manager)
 
 
+def _backend_ignoring_the_managed_scope(monkeypatch):
+    """The file config backend, except that it does not apply the managed scope (as Remote Config does not). The real
+    Remote Config backend needs a live config plane before any hook runs, so its one managed-scope answer is taken."""
+    from hermes_cli import config_backend
+    real = config_backend.get_config_backend()
+
+    class _Ignoring:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def honors_managed_config(self):
+            return False
+    monkeypatch.setattr(config_backend, "get_config_backend", lambda: _Ignoring())
+
+
+def test_a_non_fleet_fragment_the_backend_ignores_does_not_block_delegation(tmp_path, monkeypatch):
+    """codex r3 RG5: under a config backend that ignores the managed scope (Remote Config), a local fragment that names no fleet (and no
+    marker) is not the fleet's floor, so delegate_task passes; a fleet fragment under that backend is refused."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    _managed_fragment(tmp_path, monkeypatch, {"display": {"compact": True}})
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    _backend_ignoring_the_managed_scope(monkeypatch)
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    assert _act(got) != "block", got
+    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    assert _act(got) == "block" and "does not apply the managed fragment" in got.get("message", ""), got
+
+
 # --------------------------------------------------------------------------- #
 # A2A-F19 — gated-edge approval
 # --------------------------------------------------------------------------- #

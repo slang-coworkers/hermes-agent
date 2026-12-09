@@ -112,18 +112,24 @@ no fragment). So the plugin also checks it:
   - when `HERMES_HOME` is a named profile home, not the Hermes root;
   - when a profile under the Hermes root that the install does not replace (the root
     default, or a stray named profile) declares a cap the pin would raise or replace;
-  - when the installed fragment already pins a lower (or non-integer) cap.
+  - when the installed fragment already pins a lower (or non-integer) cap;
+  - when the plan writes the managed scope and no managed dir resolves.
 
   Phase A (backup, scan guard, plugin bootstrap) runs these checks for the full plan
   first, and renders the spec into a temp dir, so a refusal comes before it changes the
   box. A fragment from before the pins does not count as installed, so a re-run writes
-  them.
+  them. A fragment that has the pins but no marker (installed before the marker existed)
+  gets a marker step: the fragment is checked as after a write and left unchanged.
 - **Managed write**. The render's fragment and the merged result must both carry the two
-  pins before the file changes, and every profile under the root is scanned again. The
-  write keeps the file's mode and owner. Then Hermes' strict reader must read both pins
-  back, and the gateway's user (the owner of the Hermes root) must be able to read the
-  file. If not, the prior file (or its absence) is restored and the install fails. On
-  success the install writes the marker `.nv-fleet-managed-floor` into the Hermes root.
+  pins before the file changes, and every profile under the root is scanned again. A
+  symlinked path keeps its link (its target is written). The new file gets the prior
+  file's mode, owner and POSIX ACL, and the prior file is kept as a hard link. Then
+  Hermes' strict reader must read both pins back. When the gateway's user (the owner of
+  the Hermes root) is another user, a child process running as that user and its groups
+  must read the configured path; only root can run that check, so an install by a third
+  user is refused. On success the install writes the marker `.nv-fleet-managed-floor`
+  into the Hermes root. If any of this fails, the prior file (the same inode) or its
+  absence is put back and the install fails.
 - **Start** (when a process that enables the plugin loads it, the gateway included). The
   plugin logs an error and sets `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no
   on-demand install runs, when:
@@ -133,7 +139,9 @@ no fragment). So the plugin also checks it:
     is present, and it does not pin both keys with their exact type and value;
   - the marker is present and the fragment is gone.
 - **Delegation** (nv-fleet-gates' single `pre_tool_call` veto, no new hook). In the same
-  cases, `delegate_task` is refused.
+  cases, `delegate_task` is refused. Whether the fragment names a fleet is read from the
+  file itself first, so a leftover fragment that names no fleet does not block
+  delegation under a config backend that ignores the managed scope.
 - **Onboard** (`hermes onboard coworker`): refused before any install in the same cases.
 
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)

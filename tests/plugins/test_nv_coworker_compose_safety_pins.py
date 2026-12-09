@@ -662,15 +662,30 @@ def test_r2_5_an_owner_the_installer_cannot_keep_refuses_the_write(box, monkeypa
     assert not list(managed.glob("*.osh-f64.tmp"))
 
 
-@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def _as_root_with_gateway(monkeypatch, inst, home: Path, uid: int = 4242, gid: int = 4243) -> list:
+    """The installer runs as root (euid faked), the Hermes root is owned by the gateway uid/gid (stat faked, no passwd
+    entry), and the gateway-user read check is recorded; it answers ``Permission denied``."""
+    _stat_as(monkeypatch, home, uid, gid)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    calls = []
+
+    def read_as(path, u, g, groups):
+        calls.append((str(path), u, g, list(groups)))
+        return "Permission denied"
+    monkeypatch.setattr(inst, "_read_as", read_as)
+    return calls
+
+
 def test_r2_5_a_fragment_the_gateway_user_cannot_read_fails_the_install(box, monkeypatch):
-    """codex r2 #5: the gateway runs as the owner of the Hermes root. When that is another user and it cannot read the
-    written fragment (here: a 0700 tmp tree), the install fails and the prior fragment comes back."""
+    """codex r2 #5 (r3 T6: runs as root or not; the euid and the read check are faked): the gateway runs as the owner
+    of the Hermes root. When that is another user and it cannot read the written fragment, the install fails and the
+    prior fragment comes back."""
     inst, ctx, home, managed = box
     before = _pinned_existing(managed)
-    _stat_as(monkeypatch, home, 65534, 65534)
-    with pytest.raises(ValueError, match="gateway's user .*cannot read"):
+    calls = _as_root_with_gateway(monkeypatch, inst, home)
+    with pytest.raises(ValueError, match="gateway's user .*cannot read .*Permission denied"):
         inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert calls == [(str(managed / "config.yaml"), 4242, 4243, [4243])]
     assert (managed / "config.yaml").read_bytes() == before
 
 
@@ -725,6 +740,229 @@ def test_r2_6_phase_a_still_runs_a_valid_install(tmp_path, monkeypatch):
     inst, _home, spec_path, ran = _phase_a_box(tmp_path, monkeypatch)
     inst.phase_a(str(spec_path), "a" * 40)
     assert "backup" in ran and "scan_guard_write" in ran
+
+
+# --- codex r3: the marker backfill, the gateway's own read, the kept inode, the destination in Phase A -------------
+
+
+def _installed_box(box) -> tuple:
+    """A box installed before the floor marker existed: the OSH-F64 spec's fleet fragment with both pins in place."""
+    inst, ctx, home, managed = box
+    (home / "plugins").mkdir(exist_ok=True)
+    spec_path = ROOT / "tests" / "e2e-scenarios" / "OSH-F64" / "spec" / "coworker-types.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    roles, hosts = inst._managed_fleet_maps(spec)
+    frag = {"approvals": {"mode": "smart"}, "security": {"approval": {"transport": "builtin"},
+                                                         "allow_lazy_installs": False},
+            "delegation": {"max_iterations": CAP},
+            "plugins": {"scan_on_install": False,
+                        "entries": {"nv-fleet-gates": {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}
+    (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
+    return inst, ctx, home, managed, spec, spec_path
+
+
+def test_r3_1_a_pinned_box_without_the_marker_plans_the_backfill(box):
+    """codex r3 LBP1: a box set up at the round-2 head has the pins, so no managed write is planned and the marker
+    was never written. The plan records it with its own verified step; with the marker, nothing is planned."""
+    inst, _ctx, home, _managed, spec, spec_path = _installed_box(box)
+    state = inst.collect_home_state(spec, str(spec_path))
+    assert state["managed_installed"] is True and state["floor_marker"] is False
+    tags = [step.tag for step in inst.build_plan(state, str(spec_path), "a" * 40)]
+    assert "marker_backfill" in tags and "managed_write" not in tags
+    (home / inst._FLOOR_MARKER).write_text("{}", encoding="utf-8")
+    state = inst.collect_home_state(spec, str(spec_path))
+    assert state["floor_marker"] is True
+    assert "marker_backfill" not in [step.tag for step in inst.build_plan(state, str(spec_path), "a" * 40)]
+
+
+def test_r3_1_the_backfill_verifies_and_records_the_marker_without_changing_the_fragment(box):
+    inst, ctx, home, managed, _spec, _spec_path = _installed_box(box)
+    before = (managed / "config.yaml").read_bytes()
+    inst._execute_step(inst.Step("# backfill", "marker_backfill"), ctx)
+    assert (managed / "config.yaml").read_bytes() == before
+    assert json.loads((home / inst._FLOOR_MARKER).read_text(encoding="utf-8")) == {
+        "managed_config": str(managed / "config.yaml")}
+
+
+def test_r3_1_the_backfill_refuses_a_fragment_that_is_not_in_force(box, monkeypatch):
+    """The backfill vouches for the fragment, so it runs the same read-back as the write: a fragment without the pins
+    (or that the gateway's user cannot read) records no marker and fails the install."""
+    inst, ctx, home, managed, _spec, _spec_path = _installed_box(box)
+    data = _read(managed / "config.yaml")
+    data["delegation"]["max_iterations"] = 100000
+    (managed / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="not in force.*does not pin delegation.max_iterations"):
+        inst._execute_step(inst.Step("# backfill", "marker_backfill"), ctx)
+    assert not (home / inst._FLOOR_MARKER).exists()
+    data["delegation"]["max_iterations"] = CAP
+    (managed / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    _as_root_with_gateway(monkeypatch, inst, home)
+    with pytest.raises(ValueError, match="gateway's user .*cannot read"):
+        inst._execute_step(inst.Step("# backfill", "marker_backfill"), ctx)
+    assert not (home / inst._FLOOR_MARKER).exists()
+
+
+def test_r3_2_the_gateway_read_check_is_the_gateway_users_own_read_of_the_configured_path(box, monkeypatch):
+    """codex r3 LBP2: as root, the check runs a child as the gateway's uid, gid and groups on the configured path (not
+    its resolution); a refusal from that child fails the install and restores the prior fragment."""
+    inst, ctx, home, managed = box
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 4242, 4243)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    runs = []
+
+    def run(argv, **kw):
+        runs.append((list(argv), {k: kw.get(k) for k in ("user", "group", "extra_groups")}))
+        return subprocess.CompletedProcess(argv, 1, None, "head: cannot open: Permission denied")
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="uid 4242.*cannot read .*Permission denied"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert len(runs) == 1
+    argv, ids = runs[0]
+    assert argv[-1] == str(managed / "config.yaml")
+    assert ids == {"user": 4242, "group": 4243, "extra_groups": [4243]}
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+def _probe_identity() -> tuple:
+    """The identity the real read check runs as: this user when not root; uid/gid 65534 when root (root can switch)."""
+    if os.geteuid() == 0:
+        return 65534, 65534, [65534]
+    return os.geteuid(), os.getegid(), [os.getegid()]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX users")
+def test_r3_2_the_real_read_check_walks_the_configured_path(tmp_path):
+    """codex r3 LBP2 (r3 T6: runs as root or not): a fragment path that is a symlink inside a dir the reader cannot
+    enter is unreadable even though its target is world-readable. The real check (no fakes) sees that; a mode-bit walk
+    of the resolved path did not."""
+    import tempfile
+    inst = _installer()
+    base = Path(tempfile.mkdtemp(prefix="r3-read-", dir="/tmp" if os.geteuid() == 0 else str(tmp_path)))
+    try:
+        base.chmod(0o755)
+        (base / "open").mkdir(mode=0o755)
+        target = base / "open" / "config.yaml"
+        target.write_text("k: 1\n", encoding="utf-8")
+        target.chmod(0o644)
+        (base / "closed").mkdir()
+        (base / "closed" / "config.yaml").symlink_to(target)
+        (base / "closed").chmod(0o000)
+        ident = _probe_identity()
+        assert inst._read_as(target, *ident) is None
+        assert inst._read_as(base / "closed" / "config.yaml", *ident)
+    finally:
+        (base / "closed").chmod(0o755)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_r3_2_another_installing_user_cannot_vouch_for_the_gateway(box, monkeypatch):
+    """Only root can run the read as another user: an install by a third user is refused and restored, not guessed."""
+    inst, ctx, home, managed = box
+    before = _pinned_existing(managed)
+    _stat_as(monkeypatch, home, 4242, 4243)
+    monkeypatch.setattr(os, "geteuid", lambda: 4000, raising=False)
+    with pytest.raises(ValueError, match="only root can check"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert (managed / "config.yaml").read_bytes() == before
+
+
+def _fail_read_back(monkeypatch, inst) -> None:
+    import types
+    real = inst._load_compose()
+    proxy = types.SimpleNamespace(**{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    proxy.managed_policy_refusal = lambda **_kw: "forced read-back failure"
+    monkeypatch.setattr(inst, "_load_compose", lambda: proxy)
+
+
+def test_r3_3_a_failed_publication_puts_back_the_original_inode(box, monkeypatch, tmp_path):
+    """codex r3 LBP3: the prior fragment comes back as its own inode (owner, mode, ACL and xattrs with it), not as a
+    copy of its bytes; no backup link or temp file is left. A second link outside the managed dir holds the original
+    inode, so the comparison cannot pass by inode-number reuse."""
+    inst, ctx, _home, managed = box
+    path = managed / "config.yaml"
+    before = _pinned_existing(managed)
+    path.chmod(0o640)
+    original = tmp_path / "original-inode"
+    os.link(path, original)
+    _fail_read_back(monkeypatch, inst)
+    with pytest.raises(ValueError, match="forced read-back failure"):
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert os.path.samefile(path, original)
+    assert path.read_bytes() == before and path.stat().st_mode & 0o777 == 0o640
+    assert sorted(p.name for p in managed.iterdir()) == ["config.yaml"]
+
+
+@pytest.mark.parametrize("outcome", ["written", "restored"])
+def test_r3_3_a_symlinked_fragment_stays_a_symlink(box, monkeypatch, tmp_path, outcome):
+    inst, ctx, _home, managed = box
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real = real_dir / "config.yaml"
+    real.write_text(yaml.safe_dump({**_rendered_fragment(), "operator": {"keep": True}}), encoding="utf-8")
+    before = real.read_bytes()
+    original = tmp_path / "original-inode"
+    os.link(real, original)
+    (managed / "config.yaml").symlink_to(real)
+    if outcome == "restored":
+        _fail_read_back(monkeypatch, inst)
+        with pytest.raises(ValueError, match="forced read-back failure"):
+            inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+        assert os.path.samefile(real, original) and real.read_bytes() == before
+    else:
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+        assert _read(real)["operator"] == {"keep": True} and _read(real)["delegation"]["max_iterations"] == CAP
+    assert (managed / "config.yaml").is_symlink() and os.readlink(managed / "config.yaml") == str(real)
+    assert sorted(p.name for p in real_dir.iterdir()) == ["config.yaml"]
+
+
+def test_r3_3_the_replacement_gets_the_prior_acl(box, monkeypatch):
+    """The staged file gets the prior file's POSIX ACL before it is published (the ACL xattr is copied)."""
+    inst, ctx, _home, managed = box
+    _pinned_existing(managed)
+    real_list = getattr(os, "listxattr", None)
+    copied = []
+    monkeypatch.setattr(os, "listxattr", lambda p, *a, **k: (
+        [inst._ACL_XATTR] if Path(p).name == "config.yaml" else (real_list(p) if real_list else [])), raising=False)
+    monkeypatch.setattr(os, "getxattr", lambda p, name, *a, **k: b"acl-of-" + Path(p).name.encode(), raising=False)
+    monkeypatch.setattr(os, "setxattr", lambda p, name, value, *a, **k: copied.append((Path(p).name, name, value)),
+                        raising=False)
+    inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert copied == [("config.yaml.osh-f64.tmp", inst._ACL_XATTR, b"acl-of-config.yaml")]
+
+
+def _acl_entry(path: Path) -> bool:
+    out = subprocess.run(["getfacl", "-n", "--omit-header", str(path)], capture_output=True, text=True, check=False)
+    return "user:65534:r--" in out.stdout
+
+
+@pytest.mark.skipif(shutil.which("setfacl") is None, reason="needs setfacl")
+@pytest.mark.parametrize("outcome", ["written", "restored"])
+def test_r3_3_a_real_acl_survives_the_write_and_the_restore(box, monkeypatch, outcome):
+    inst, ctx, _home, managed = box
+    path = managed / "config.yaml"
+    _pinned_existing(managed)
+    if subprocess.run(["setfacl", "-m", "u:65534:r", str(path)], capture_output=True, check=False).returncode:
+        pytest.skip("this filesystem has no POSIX ACLs")
+    assert _acl_entry(path)
+    if outcome == "restored":
+        _fail_read_back(monkeypatch, inst)
+        with pytest.raises(ValueError):
+            inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    else:
+        inst._execute_step(inst.Step(_MANAGED_WRITE, "managed_write"), ctx)
+    assert _acl_entry(path)
+
+
+def test_r3_4_phase_a_refuses_when_no_managed_dir_resolves(tmp_path, monkeypatch):
+    """codex r3 LBP4: the full plan writes the managed fragment, so no resolvable managed dir is refused before Phase A
+    runs a step (the executor's own refusal would come only in Phase B)."""
+    inst, _home, spec_path, ran = _phase_a_box(tmp_path, monkeypatch)
+    monkeypatch.delenv("HERMES_MANAGED_DIR", raising=False)
+    monkeypatch.setattr(inst, "_managed_dir", lambda: None)
+    with pytest.raises(ValueError, match="no managed-config dir resolved"):
+        inst.phase_a(str(spec_path), "a" * 40)
+    assert ran == []
 
 
 # --- the start-time check: core reads the fragment fail-open, the plugin refuses (codex r1 #1, #2) ------------------

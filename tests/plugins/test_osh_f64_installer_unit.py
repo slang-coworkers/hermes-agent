@@ -96,7 +96,7 @@ def _full_state(inst):
         "plugins": {n: {"ref": SHA, "enabled": True} for n in enabled},
         "profile_plugins": {r: {n: {"ref": SHA, "enabled": True} for n in enabled} for r in COWORKERS},
         "profiles": list(COWORKERS),
-        "managed_installed": True,
+        "managed_installed": True, "floor_marker": True,
         "rooms": "all",
         "wires": "all",
     }
@@ -347,7 +347,7 @@ def test_installed_home_with_present_rooms_plans_no_room_or_restart():
     state = {"default_config": installed_default,
              "plugins": {n: {"ref": SHA, "enabled": True} for n in enabled},
              "profile_plugins": {r: {n: {"ref": SHA, "enabled": True} for n in enabled} for r in COWORKERS},
-             "profiles": list(COWORKERS), "managed_installed": True, "rooms": "all", "wires": "all",
+             "profiles": list(COWORKERS), "managed_installed": True, "floor_marker": True, "rooms": "all", "wires": "all",
              "backup_present": True}
     tags = [s.tag for s in inst.build_plan(state, str(_spec_path()), SHA)]
     assert "rooms" not in tags and "restart" not in tags

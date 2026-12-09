@@ -389,9 +389,10 @@ def _delegation_floor_refusal():
 
     Core reads the managed fragment fail-open, so an unreadable, malformed or deleted fragment leaves
     every subagent with the profile's own step cap. A fleet is expected when the Hermes root carries the
-    installer's marker or the fragment pins this plugin's role map; then the fragment must exist, be
-    applied by the config backend, read strictly as a mapping, and pin both safety pins exactly. No
-    fleet expected (no marker, no fleet fragment): None.
+    installer's marker or the fragment names this plugin's role map (read from the document itself,
+    before the config backend is asked); then the fragment must exist, be applied by the config
+    backend, read strictly as a mapping, and pin both safety pins exactly. An unreadable or malformed
+    document is refused. No fleet expected (no marker, a fragment that names no fleet): None.
     """
     from hermes_cli import managed_scope
     from hermes_cli.config_backend import get_config_backend
@@ -410,20 +411,27 @@ def _delegation_floor_refusal():
             present = False
     if not present:
         return f"the fleet's managed fragment is missing ({path or 'no managed dir'})" if expected else None
+    # The document itself first: whether it names the fleet decides whether the backend and the
+    # pins matter, so a leftover fragment that names no fleet never blocks delegation.
+    try:
+        from utils import fast_safe_load
+        raw = fast_safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — the managed scope file, parsed to see whether it names the fleet before any backend read
+    except Exception as exc:  # health: allow BLE001 -- an unreadable or malformed fragment is a refusal, logged
+        logger.warning("nv-fleet-gates: managed fragment read failed", exc_info=True)
+        return f"the managed fragment {path} cannot be read or parsed ({type(exc).__name__})"
+    if raw is not None and not isinstance(raw, dict):
+        return f"the managed fragment {path} is not a mapping"
+    if not (expected or _dig(raw or {}, f"plugins.entries.{PLUGIN_KEY}.settings.profile_roles")[0]):
+        return None
     if not get_config_backend().honors_managed_config():
         return f"the config backend does not apply the managed fragment {path}"
     try:
-        from utils import fast_safe_load
         loaded = managed_scope.load_managed_config(strict=True)
-        # Core reads a non-mapping document as an empty fragment; the raw parse tells the two apart.
-        raw = fast_safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — the managed scope file, re-read only to see a non-mapping document core drops
     except Exception as exc:  # health: allow BLE001 -- an unreadable or malformed fragment is a refusal, logged
         logger.warning("nv-fleet-gates: managed fragment strict read failed", exc_info=True)
         return f"the managed fragment {path} cannot be read or parsed ({type(exc).__name__})"
-    if (raw is not None and not isinstance(raw, dict)) or not isinstance(loaded, dict):
+    if not isinstance(loaded, dict):
         return f"the managed fragment {path} is not a mapping"
-    if not (expected or _dig(loaded, f"plugins.entries.{PLUGIN_KEY}.settings.profile_roles")[0]):
-        return None
     for dotted, want in _SAFETY_PINS.items():
         found, value = _dig(loaded, dotted)
         if not found or type(value) is not type(want) or value != want:

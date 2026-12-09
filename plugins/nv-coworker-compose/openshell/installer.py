@@ -1031,6 +1031,11 @@ def build_plan(home_state: dict[str, Any], spec_path: Any, ref: str, policy_root
     if not managed_installed:
         steps.append(Step(f"# write managed fragment (profile_roles, expected_ssh_host) -> {managed_dir}/config.yaml", "managed_write"))
         mutated = True
+    elif not home_state.get("floor_marker"):
+        # Installed before the floor marker existed: verify the fragment as it is and record the
+        # marker, so a later deleted fragment is refused. The fragment is not changed.
+        steps.append(Step(f"# verify the installed managed fragment {managed_dir}/config.yaml and record "
+                          "the floor marker (fragment unchanged)", "marker_backfill"))
 
     # Non-managed default edit (already snapshotted in step 0). Prints the diff KEYS
     # (gateway.multiplex_*, plugins.enabled, plugins.entries.<name>.settings), separating the
@@ -1385,6 +1390,8 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
                          and scan_guarded
                          and pins_present)
     backup_present = (home / ("config.yaml" + _BACKUP_SUFFIX)).exists()  # config-reader: ok — standalone installer edits the sandbox home's files by path
+    marker = _floor_marker_path(home)
+    floor_marker = bool(marker is not None and (marker.is_file() or marker.is_symlink()))
 
     return {
         "default_config": default_config,
@@ -1393,6 +1400,7 @@ def collect_home_state(spec: dict[str, Any], spec_path: Any) -> dict[str, Any]:
         "profiles": present_profiles,
         "managed_config": managed_config,
         "managed_installed": managed_installed,
+        "floor_marker": floor_marker,
         "legacy_snapshots": legacy_snapshots,
         "backup_present": backup_present,
         "wires": _collect_wires(spec, spec_path, default_config),
@@ -2116,24 +2124,16 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         _, diff, _ = default_config_diff(current, ctx["spec_path"], backup_present=True)
         _atomic_write_yaml(cfg_path, apply_config_diff(current, diff))
     elif tag == "scan_guard_write":
-        if not managed_dir:
-            raise ValueError(
-                "no managed-config dir resolved (HERMES_MANAGED_DIR unset and /etc/hermes "
-                "absent); refusing to write the §D6 scan guard to the cwd"
-            )
-        managed_path = Path(managed_dir, "config.yaml")
+        managed_path = _managed_destination(ctx, "the §D6 scan guard")
         existing = yaml.safe_load(managed_path.read_text(encoding="utf-8-sig")) or {} if managed_path.exists() else {}  # config-reader: ok — standalone installer edits the sandbox home's files by path
         managed_path.parent.mkdir(parents=True, exist_ok=True)
         # Deep-merge just the guard so any pre-seeded operator managed keys survive; the durable
         # step-4 managed_write later folds in the full rendered fragment (which also carries it).
         _atomic_write_yaml(managed_path, managed_config_diff(existing, {"plugins": {"scan_on_install": False}}))
     elif tag == "managed_write":
-        if not managed_dir:
-            raise ValueError(
-                "no managed-config dir resolved (HERMES_MANAGED_DIR unset and /etc/hermes "
-                "absent); refusing to write the fleet-veto fragment to the cwd"
-            )
-        _publish_managed_fragment(Path(managed_dir, "config.yaml"), ctx)
+        _publish_managed_fragment(_managed_destination(ctx, "the fleet-veto fragment"), ctx)
+    elif tag == "marker_backfill":
+        _backfill_floor_marker(_managed_destination(ctx, "the floor marker"), ctx)
     elif tag == "park":
         parker = ctx.get("parker")
         if parker is None:
@@ -2170,6 +2170,31 @@ def _apply_ctx(spec: dict[str, Any], spec_path: Any, room_creator=None, parker=N
         "parker": parker,
         "plugin_gitbin": None,
     }
+
+
+_MANAGED_TAGS = ("scan_guard_write", "managed_write", "marker_backfill")
+
+
+def _managed_destination(ctx: dict[str, Any], what: str) -> Path:
+    """The managed fragment's path. No resolvable managed dir refuses the step: the write would
+    land in the cwd. The preflight runs the same check, so Phase A refuses before it changes the box."""
+    managed_dir = ctx.get("managed_dir") or ""
+    if not managed_dir:
+        raise ValueError(
+            "no managed-config dir resolved (HERMES_MANAGED_DIR unset and /etc/hermes "
+            f"absent); refusing to write {what} to the cwd"
+        )
+    return Path(managed_dir, "config.yaml")
+
+
+def _floor_marker_path(home: Any) -> Optional[Path]:
+    """``<Hermes root>/.nv-fleet-managed-floor`` for ``home``; None when the root cannot be resolved."""
+    try:
+        from hermes_constants import get_default_hermes_root
+        return Path(get_default_hermes_root(home=home)) / _FLOOR_MARKER
+    except Exception:
+        logger.debug("floor marker path not resolved", exc_info=True)
+        return None
 
 
 def _hermes_root(ctx: dict[str, Any]) -> Path:
@@ -2223,45 +2248,51 @@ def _pins_mismatch(fragment: dict[str, Any], label: str) -> Optional[str]:
     return None
 
 
-def _gateway_uid(ctx: dict[str, Any]) -> Optional[int]:
-    """The user the gateway runs as: the owner of the Hermes root it serves."""
+def _gateway_identity(ctx: dict[str, Any]) -> Optional[tuple[int, int, list[int]]]:
+    """The user the gateway runs as (the owner of the Hermes root it serves): uid, primary gid
+    and groups, from the passwd entry, else the root's owner gid alone."""
     try:
-        return os.stat(_hermes_root(ctx)).st_uid
+        st = os.stat(_hermes_root(ctx))
     except (OSError, AttributeError):
         return None
-
-
-def _readable_by(path: Path, uid: int) -> bool:
-    """Whether ``uid`` can read ``path`` by its mode bits: search on every parent dir, read on
-    the file (owner, then group membership, then other). ACLs are not consulted."""
-    import stat as _stat
-    if uid == 0:
-        return True
+    uid = st.st_uid
     try:
         import pwd
         entry = pwd.getpwuid(uid)
-        groups = set(os.getgrouplist(entry.pw_name, entry.pw_gid))
+        return uid, entry.pw_gid, sorted(set(os.getgrouplist(entry.pw_name, entry.pw_gid)))
     except (ImportError, KeyError, OSError):
-        groups = set()
+        return uid, st.st_gid, [st.st_gid]
 
-    def _may(st: os.stat_result, user_bit: int, group_bit: int, other_bit: int) -> bool:
-        if st.st_uid == uid:
-            return bool(st.st_mode & user_bit)
-        if st.st_gid in groups:
-            return bool(st.st_mode & group_bit)
-        return bool(st.st_mode & other_bit)
 
-    real = Path(os.path.realpath(path))
-    for parent in reversed(real.parents):
-        if not _may(os.stat(parent), _stat.S_IXUSR, _stat.S_IXGRP, _stat.S_IXOTH):
-            return False
-    return _may(os.stat(real), _stat.S_IRUSR, _stat.S_IRGRP, _stat.S_IROTH)
+def _read_as(path: Path, uid: int, gid: int, groups: list[int]) -> Optional[str]:
+    """Open ``path`` as given (the configured path, not its resolution: every dir on the way,
+    symlinks included, is walked by the kernel) in a child process running as ``uid``, ``gid``
+    and ``groups``, and read one byte. None when it reads; else the reason."""
+    import shutil
+    import subprocess
+    reader = shutil.which("head", path="/usr/bin:/bin")
+    argv = [reader, "-c", "1", "--", str(path)] if reader else [
+        sys.executable, "-I", "-S", "-c", "import sys; open(sys.argv[1], 'rb').read(1)", str(path)]
+    switch: dict[str, Any] = {}
+    if uid != os.geteuid():  # windows-footgun: ok — only reached where os.geteuid exists (see _verify_managed_floor)
+        switch = {"user": uid, "group": gid, "extra_groups": list(groups)}
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True, cwd="/", timeout=30,
+                              env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=False, **switch)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the read check could not run as uid {uid} ({type(exc).__name__}: {exc})"
+    if proc.returncode != 0:
+        return (proc.stderr or "").strip() or f"the read check exited {proc.returncode}"
+    return None
 
 
 def _verify_managed_floor(ctx: dict[str, Any], managed_path: Path) -> None:
     """After the managed write: Hermes' own strict reader, as this user, must read the fragment
     and find both safety pins, under a config backend that applies it; and the gateway's user
-    (the owner of the Hermes root), when it is another user, must be able to read it too."""
+    (the owner of the Hermes root), when it is another user, must read the configured path too:
+    a child process running as that user and its groups opens it (root only can switch users,
+    so another installing user is refused)."""
     try:
         from hermes_cli.managed_scope import invalidate_managed_cache
         invalidate_managed_cache()
@@ -2270,39 +2301,81 @@ def _verify_managed_floor(ctx: dict[str, Any], managed_path: Path) -> None:
         logger.warning("managed fragment read-back failed", exc_info=True)
         reason = f"the check failed ({type(exc).__name__}: {exc})"
     if not reason and hasattr(os, "geteuid"):
-        uid = _gateway_uid(ctx)
-        if uid is None:
+        ident = _gateway_identity(ctx)
+        euid = os.geteuid()  # windows-footgun: ok — gated by hasattr(os, "geteuid") above
+        if ident is None:
             reason = "the gateway's user (the owner of the Hermes root) cannot be determined"
-        elif uid != os.geteuid():  # windows-footgun: ok — gated by hasattr(os, "geteuid") above
-            try:
-                readable = _readable_by(managed_path, uid)
-            except OSError as exc:
-                readable, reason = False, f"its permissions cannot be read ({exc})"
-            if not readable and not reason:
-                reason = f"the gateway's user (uid {uid}, the owner of the Hermes root) cannot read {managed_path}"
+        elif ident[0] != euid and euid != 0:
+            reason = (f"the gateway's user (uid {ident[0]}, the owner of the Hermes root) is not this user, and "
+                      "only root can check that it reads the fragment; run the install as that user or as root")
+        elif ident[0] != euid:
+            failed = _read_as(managed_path, *ident)
+            if failed:
+                reason = (f"the gateway's user (uid {ident[0]}, the owner of the Hermes root) cannot read "
+                          f"{managed_path}: {failed}")
     if reason:
         raise ValueError(f"managed fragment written but not in force: {reason}")
 
 
-def _snapshot_file(path: Path) -> Optional[tuple[bytes, os.stat_result]]:
-    return (path.read_bytes(), os.stat(path)) if path.exists() else None  # config-reader: ok — standalone installer edits the sandbox home's files by path
+_ACL_XATTR = "system.posix_acl_access"
 
 
-def _restore_file(path: Path, prior: Optional[tuple[bytes, os.stat_result]]) -> None:
-    """Put ``path`` back as it was before the write: its bytes, mode and owner, or no file."""
-    if prior is None:
-        path.unlink(missing_ok=True)
+def _copy_acl(src: Path, dst: Path) -> None:
+    """Give ``dst`` the POSIX ACL of ``src`` (Linux xattr), so a reader the ACL admits still reads
+    the replacement."""
+    import errno
+    if not hasattr(os, "listxattr"):
         return
-    data, st = prior
-    tmp = path.with_name(path.name + ".osh-f64.restore")
-    tmp.write_bytes(data)
-    os.chmod(tmp, st.st_mode & 0o777)
-    if hasattr(os, "chown"):
+    try:
+        names = os.listxattr(src)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):  # no xattrs on this filesystem: no ACL
+            return
+        raise
+    if _ACL_XATTR in names:
+        os.setxattr(dst, _ACL_XATTR, os.getxattr(src, _ACL_XATTR))
+
+
+def _replace_keeping_prior(managed_path: Path, data: dict[str, Any]) -> tuple[Path, Optional[Path]]:
+    """Publish ``data`` at ``managed_path``. A symlinked path is resolved once and its target is
+    written, so the link stays. The prior file is kept as a same-directory hard link (the same
+    inode: bytes, owner, mode, ACL), and the staged file gets the prior owner, mode and ACL.
+    Returns the written target and the backup link (None when there was no prior file)."""
+    target = Path(os.path.realpath(managed_path)) if managed_path.is_symlink() else managed_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.with_name(target.name + ".osh-f64.prev")
+    backup.unlink(missing_ok=True)
+    prior = target.exists()
+    if prior:
         try:
-            os.chown(tmp, st.st_uid, st.st_gid)
-        except OSError:
-            logger.warning("managed fragment restore: owner of %s not kept", path, exc_info=True)
-    os.replace(tmp, path)
+            os.link(target, backup)
+        except OSError as exc:
+            raise ValueError(f"managed fragment not installed: cannot keep the installed {target} "
+                             f"as a backup link ({exc})") from exc
+    tmp = target.with_name(target.name + ".osh-f64.tmp")
+    try:
+        tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        if prior:
+            _keep_owner_and_mode(tmp, target)
+            try:
+                _copy_acl(target, tmp)
+            except OSError as exc:
+                raise ValueError(f"managed fragment not installed: cannot keep the ACL of {target} ({exc})") from exc
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        if prior:
+            backup.unlink(missing_ok=True)
+        raise
+    return target, (backup if prior else None)
+
+
+def _restore_prior(target: Path, backup: Optional[Path]) -> None:
+    """Put the prior file back at ``target``: its own inode from the backup link, or no file."""
+    if backup is None:
+        target.unlink(missing_ok=True)
+    else:
+        os.replace(backup, target)
 
 
 def _write_floor_marker(ctx: dict[str, Any], managed_path: Path) -> None:
@@ -2318,8 +2391,8 @@ def _publish_managed_fragment(managed_path: Path, ctx: dict[str, Any]) -> None:
     """The managed write. Everything is checked before the file changes: the profiles under the
     Hermes root (all of them, since the plan's installs have run), a lower cap in the installed
     fragment, and both pins in the render and in the merged result. After the write Hermes'
-    strict reader and the gateway's user must read it back; if not, the prior file (or its
-    absence) is restored. Then the floor marker is written."""
+    strict reader and the gateway's user must read it back and the floor marker is written; if
+    not, the prior file (its own inode, or its absence) is restored."""
     render_path = Path(ctx["out"]) / _RENDERED_MANAGED
     rendered = _read_managed(render_path)
     existing = _read_managed(managed_path)
@@ -2331,19 +2404,28 @@ def _publish_managed_fragment(managed_path: Path, ctx: dict[str, Any]) -> None:
         reason = _pins_mismatch(fragment, label)
         if reason:
             raise ValueError(f"managed fragment not installed: {reason}")
-    managed_path.parent.mkdir(parents=True, exist_ok=True)
-    prior = _snapshot_file(managed_path)
-    _atomic_write_yaml(managed_path, candidate)
+    target, backup = _replace_keeping_prior(managed_path, candidate)
     try:
         _verify_managed_floor(ctx, managed_path)
+        _write_floor_marker(ctx, managed_path)
     except BaseException:
-        _restore_file(managed_path, prior)
+        _restore_prior(target, backup)
         try:
             from hermes_cli.managed_scope import invalidate_managed_cache
             invalidate_managed_cache()
         except Exception:
             logger.debug("managed cache invalidate after restore failed", exc_info=True)
         raise
+    if backup is not None:
+        backup.unlink(missing_ok=True)
+
+
+def _backfill_floor_marker(managed_path: Path, ctx: dict[str, Any]) -> None:
+    """A box whose managed fragment already carries the pins (installed before the floor marker
+    existed) plans no managed write. Verify the installed fragment as the write does (strict
+    read-back with both pins, the gateway's user reads it) and record the marker; the fragment
+    is not changed."""
+    _verify_managed_floor(ctx, managed_path)
     _write_floor_marker(ctx, managed_path)
 
 
@@ -2373,12 +2455,12 @@ def _preflight_managed_floor(steps: list[Step], ctx: dict[str, Any]) -> None:
         step.command[step.command.index("--name") + 1] for step in steps
         if step.tag in ("profile_install", "profile_force") and isinstance(step.command, list)
         and "--name" in step.command]
+    if any(step.tag in _MANAGED_TAGS for step in steps):
+        _managed_destination(ctx, "the managed fragment")
     if any(step.tag == "managed_write" for step in steps):
         _refuse_raised_caps_on_target(ctx)
-        managed_dir = ctx.get("managed_dir")
-        if managed_dir:
-            path = Path(managed_dir, "config.yaml")
-            _refuse_lower_managed_cap(_read_managed(path), path)
+        path = _managed_destination(ctx, "the fleet-veto fragment")
+        _refuse_lower_managed_cap(_read_managed(path), path)
 
 
 def _dry_validate_phase_b(steps: list[Step], ctx: dict[str, Any]) -> None:
