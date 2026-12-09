@@ -491,7 +491,8 @@ def _managed_render_maps(spec):
 def _managed_fragment(roles, hosts):
     return {
         "approvals": {"mode": "smart"},
-        "security": {"approval": {"transport": "builtin"}},
+        "security": {"approval": {"transport": "builtin"}, "allow_lazy_installs": False},
+        "delegation": {"max_iterations": 250},
         "logging": {"level": "debug"},
         "plugins": {"scan_on_install": False,
                     "entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}},
@@ -520,7 +521,8 @@ def test_ac_fleet_f62_d_7(inst_env):
         render_managed = Path(ctx["out"]) / "managed"
         render_managed.mkdir(parents=True, exist_ok=True)
         (render_managed / "config.yaml").write_text(yaml.safe_dump(
-            {"plugins": {"entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}),
+            {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250},
+             "plugins": {"entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}),
             encoding="utf-8")
         write = next(s for s in inst.build_plan(state, str(SPEC), SHA) if getattr(s, "tag", None) == "managed_write")
         inst._execute_step(write, ctx)

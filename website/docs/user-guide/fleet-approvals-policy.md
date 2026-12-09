@@ -92,6 +92,63 @@ rendered profile config (the disjoint split), emptied `approvals` /
 `security.approval` / `security` mappings pruned so no empty dict is written and an
 unrelated `security.*` sibling survives.
 
+The fragment also carries two safety pins. They are not approval keys and are not
+stripped from profile configs; the managed value wins at load:
+
+| key | rendered value | why |
+|---|---|---|
+| `security.allow_lazy_installs` | `false` | Since v0.23.2 the default-plugin pass installs the catalog's `default: true` plugins (read from the live upstream catalog) into every profile, and pm installs on demand. Nothing is fetched while this is off. |
+| `delegation.max_iterations` | `250` | The step cap of every subagent. It is Hermes' default now; upstream v1.0.0 removes it. A profile that declares a lower cap, or a cap that is not an integer (a float, bool or string), is refused at render, because the managed 250 would raise or replace it. |
+
+Unlike the eight keys, `allow_lazy_installs: false` is not the stock default, so it
+holds only where the fragment is installed.
+
+The fragment applies to every profile on the machine, and core reads it fail-open (an
+unreadable or malformed file, or a config backend without the managed scope, counts as
+no fragment). So the plugin also checks it:
+
+- **Install** (the OpenShell installer, local and remote). Refused before any step:
+  - under a config backend that does not apply the managed scope (Remote Config);
+  - when `HERMES_HOME` is a named profile home, not the Hermes root;
+  - when a profile under the Hermes root that the install does not replace (the root
+    default, or a stray named profile) declares a cap the pin would raise or replace;
+  - when the installed fragment already pins a lower (or non-integer) cap;
+  - when the plan writes the managed scope and no managed dir resolves.
+
+  Phase A (backup, scan guard, plugin bootstrap) runs these checks for the full plan
+  first, and renders the spec into a temp dir, so a refusal comes before it changes the
+  box. A fragment from before the pins does not count as installed, so a re-run writes
+  them. A fragment that has the pins but no marker (installed before the marker existed)
+  gets a marker step: the fragment is checked as after a write and left unchanged.
+- **Managed write**. The render's fragment and the merged result must both carry the two
+  pins before the file changes, and every profile under the root is scanned again. A
+  symlinked path keeps its link (its target is written). The new file gets the prior
+  file's mode, owner and POSIX ACL; when the prior file has no ACL, an ACL inherited
+  from the directory's default ACL is removed. The prior file is kept as a hard link, or,
+  on a filesystem with no hard links, swapped out in one atomic exchange (`renameat2`
+  `RENAME_EXCHANGE`); with neither, the write is refused before the file changes. Then
+  Hermes' strict reader must read both pins back. When the gateway's user (the owner of
+  the Hermes root) is another user, a child process running as that user and its groups
+  must read the configured path; only root can run that check, so an install by a third
+  user is refused. The gateway's gid and groups come from its passwd entry and the group
+  database; no group is guessed, so a uid with no passwd entry is refused. On success the
+  install writes the marker `.nv-fleet-managed-floor` into the Hermes root. If any of
+  this fails, the prior file (the same inode) or its absence is put back and the install
+  fails.
+- **Start** (when a process that enables the plugin loads it, the gateway included). The
+  plugin logs an error and sets `HERMES_DISABLE_LAZY_INSTALLS=1` for the process, so no
+  on-demand install runs, when:
+  - the managed `config.yaml` cannot be read, does not parse, is not a mapping, or the
+    config backend does not apply it;
+  - the fragment names a fleet (the nv-fleet-gates `profile_roles` map), or the marker
+    is present, and it does not pin both keys with their exact type and value;
+  - the marker is present and the fragment is gone.
+- **Delegation** (nv-fleet-gates' single `pre_tool_call` veto, no new hook). In the same
+  cases, `delegate_task` is refused. Whether the fragment names a fleet is read from the
+  file itself first, so a leftover fragment that names no fleet does not block
+  delegation under a config backend that ignores the managed scope.
+- **Onboard** (`hermes onboard coworker`): refused before any install in the same cases.
+
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)
 
 Each profile config carries two per-profile keys — one a spec passthrough, one a

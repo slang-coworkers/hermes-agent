@@ -449,7 +449,7 @@ def test_ac_a2a_f18_2(tmp_path, monkeypatch):
 # A2A-F18 — a review hand-off reassigns the card, so it needs a wiring edge like kanban_create(assignee=) does.
 # These drive the real tool call (core pre_tool_call dispatch through the active profile's plugin manager, then the
 # kanban handler on a real board) and read the card back from the board.
-_FLEET = {}
+_REVIEW_FLEET = {}
 _AS_TOKENS = []
 
 
@@ -483,7 +483,7 @@ def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root
     if not serve_root:
         (root / "config.yaml").write_text("{}\n", encoding="utf-8")
     _prime_registry(monkeypatch, homes[0], bundled)
-    _FLEET["root"] = root
+    _REVIEW_FLEET["root"] = root
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board"))
     for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
                 "HERMES_KANBAN_CLAIM_LOCK"):
@@ -511,11 +511,11 @@ def _as(monkeypatch, profile, tid=None, claim=None):
 
     _leave_profile()
     if profile == "default":
-        home = _FLEET["root"]
+        home = _REVIEW_FLEET["root"]
     elif profile.startswith("outside/"):
-        home = _FLEET["root"].parent / profile
+        home = _REVIEW_FLEET["root"].parent / profile
     else:
-        home = _FLEET["root"] / "profiles" / profile
+        home = _REVIEW_FLEET["root"] / "profiles" / profile
     _AS_TOKENS.append(set_hermes_home_override(home))
     run_id, lock = claim if claim else (None, None)
     for key, value in (("HERMES_KANBAN_TASK", tid), ("HERMES_KANBAN_RUN_ID", run_id),
@@ -535,7 +535,7 @@ def _as(monkeypatch, profile, tid=None, claim=None):
 def _home_override():
     yield
     _leave_profile()
-    _FLEET.clear()
+    _REVIEW_FLEET.clear()
 
 
 def _new_card(assignee, board=None):
@@ -897,7 +897,7 @@ def test_a2a_f18_review_caller_is_a_live_profile_home_of_this_fleet(tmp_path, mo
     from hermes_constants import mark_named_profile_deleted
 
     _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-b", "worker-c", outside=("profiles/worker-a",))
-    root = _FLEET["root"]
+    root = _REVIEW_FLEET["root"]
     assert not profile_matches_home("worker-a", tmp_path / "outside" / "profiles" / "worker-a")   # core agrees
     assert profile_matches_home("worker-a", root / "profiles" / "worker-a")
     manager = _as(monkeypatch, "worker-a")
@@ -946,6 +946,112 @@ def test_a2a_f18_claim_holds_for_an_assignee_stored_as_written(tmp_path, monkeyp
     out = _call("kanban_request_review", summary="done")
     assert out.get("ok"), out
     assert _card(tid)[1] == "review"
+
+
+# The two safety pins nv-coworker-compose renders into the managed fragment.
+_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250}}
+_FLEET = {"plugins": {"entries": {PLUGIN_KEY: {"settings": {"profile_roles": {"worker-a": "worker"}}}}}}
+
+
+def _managed_fragment(tmp_path, monkeypatch, data, *, raw: bytes | None = None) -> Path:
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    managed = tmp_path / "managed"
+    managed.mkdir(exist_ok=True)
+    if raw is not None:
+        (managed / "config.yaml").write_bytes(raw)
+    elif data is not None:
+        (managed / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    invalidate_managed_cache()
+    return managed
+
+
+def _delegation_refused(manager) -> bool:
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    return _act(got) == "block" and "delegation gate" in (got.get("message") or "")
+
+
+@pytest.mark.parametrize("hostile", [{"security": {"allow_lazy_installs": True}, "delegation": {"max_iterations": 100000}},
+                                     {"delegation": {"max_iterations": "250"}}, {}])
+def test_delegate_task_is_refused_under_a_fleet_fragment_without_the_pins(tmp_path, monkeypatch, hostile):
+    """codex r2 #2: the subagent step cap is the managed pin, and core reads the fragment fail-open. Under a fleet
+    fragment (it pins the role map) that lifts, retypes or drops the pins, the single veto refuses delegate_task;
+    with both pins it does not. No second hook is added."""
+    frag = {**_FLEET, **{k: v for k, v in _PINS.items()}, **hostile} if hostile else dict(_FLEET)
+    _managed_fragment(tmp_path, monkeypatch, frag)
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert len(manager._hooks.get("pre_tool_call", [])) == 1, "the fleet keeps a single pre_tool_call veto"
+    assert _delegation_refused(manager)
+    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    assert not _delegation_refused(manager)
+
+
+@pytest.mark.parametrize("raw", [b"security: [unclosed\n", b"- a\n- list\n"])
+def test_delegate_task_is_refused_under_an_unreadable_fragment(tmp_path, monkeypatch, raw):
+    _managed_fragment(tmp_path, monkeypatch, None, raw=raw)
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert _delegation_refused(manager)
+
+
+@pytest.mark.parametrize("state", ["deleted", "truncated"])
+def test_delegate_task_is_refused_when_an_installed_fleet_lost_its_fragment(tmp_path, monkeypatch, state):
+    """The fleet installer's marker in the Hermes root says the floor was installed; a deleted or truncated fragment
+    (core reads both as no fragment) then refuses delegate_task."""
+    managed = _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    manager, home, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert not _delegation_refused(manager)
+    (home / ".nv-fleet-managed-floor").write_text(json.dumps({"managed_config": str(managed / "config.yaml")}),
+                                                  encoding="utf-8")
+    if state == "deleted":
+        (managed / "config.yaml").unlink()
+    else:
+        (managed / "config.yaml").write_text("", encoding="utf-8")
+    assert _delegation_refused(manager)
+
+
+def test_delegate_task_needs_no_pins_where_no_fleet_is_installed(tmp_path, monkeypatch):
+    """An operator's own managed fragment (no role map) and no marker: no fleet floor is expected."""
+    _managed_fragment(tmp_path, monkeypatch, {"display": {"compact": True}})
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    assert not _delegation_refused(manager)
+
+
+def _backend_ignoring_the_managed_scope(monkeypatch):
+    """The file config backend, except that it does not apply the managed scope (as Remote Config does not). The real
+    Remote Config backend needs a live config plane before any hook runs, so its one managed-scope answer is taken."""
+    from hermes_cli import config_backend
+    real = config_backend.get_config_backend()
+
+    class _Ignoring:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def honors_managed_config(self):
+            return False
+    monkeypatch.setattr(config_backend, "get_config_backend", lambda: _Ignoring())
+
+
+def test_a_non_fleet_fragment_the_backend_ignores_does_not_block_delegation(tmp_path, monkeypatch):
+    """codex r3 RG5: under a config backend that ignores the managed scope (Remote Config), a local fragment that names no fleet (and no
+    marker) is not the fleet's floor, so delegate_task passes; a fleet fragment under that backend is refused."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    _managed_fragment(tmp_path, monkeypatch, {"display": {"compact": True}})
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    _backend_ignoring_the_managed_scope(monkeypatch)
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    assert _act(got) != "block", got
+    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    invalidate_managed_cache()
+    got = _gate(manager, "delegate_task", {"goal": "g"})
+    assert _act(got) == "block" and "does not apply the managed fragment" in got.get("message", ""), got
 
 
 # --------------------------------------------------------------------------- #
