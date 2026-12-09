@@ -189,7 +189,6 @@ ERRORS = [
     ("entry with an unknown key", _mutate(BUILD, {"when": "x", "uses": [], "skills": []}),
      "exactly the keys 'when' and 'uses'"),
     ("uses not a list", _mutate(BUILD, {"when": "x", "uses": "skill-a"}), "'uses' must be a list"),
-    ("uses names a skill twice", _mutate(BUILD, {"when": "x", "uses": ["skill-a", "skill-a"]}), "names a skill twice"),
     ("uses a skill the role lacks", _mutate(BUILD, {"when": "x", "uses": ["skill-d"]}), "not among its skills"),
     ("uses a workflow", _mutate(BUILD, {"when": "x", "uses": ["ship"]}), "not among its skills"),
     ("empty when", _mutate(BUILD, {"when": " . ", "uses": []}), "'when' must be a non-empty string"),
@@ -230,6 +229,20 @@ def test_bad_index_on_a_spine_no_type_extends_fails(module, tmp_path):
     with pytest.raises(module.CompositionError, match="spine 'orphan' workflow_index"):
         module.compose(str(path), str(out))
     assert list(out.iterdir()) == []
+
+
+def test_a_skill_named_twice_in_uses_is_listed_once(module, tmp_path):
+    spec = _mutate(BUILD, {"when": "x", "uses": ["skill-a", "skill-b", "skill-a"]})
+    rendered = module.compose(str(_write(tmp_path, spec)), str(tmp_path / "out"))
+    assert "- `build`: use when x. Uses: `skill-a`, `skill-b`." in _section(_soul(rendered["builder"]))
+
+
+def test_indexed_role_without_workflows_or_skills_says_so(module, tmp_path):
+    spec = _indexed_spec()
+    spec["types"]["reviewer"]["workflows"] = []
+    spec["types"]["reviewer"]["skills"] = []
+    rendered = module.compose(str(_write(tmp_path, spec, spine={})), str(tmp_path / "out"))
+    assert _section(_soul(rendered["reviewer"])) == ["## Workflows", "This role has no workflow and no skill."]
 
 
 def test_indexed_role_without_workflows_lists_its_skills(module, tmp_path):
@@ -333,7 +346,7 @@ def test_overlay_splices_into_the_selected_role_only(module, tmp_path):
 def test_overlay_for_a_role_of_another_fleet_selects_nobody(module, tmp_path):
     """A shared overlay file may name roles this fleet does not have (GOV-F27's UI fixture names `reviewer` in a
     fleet of gov-f27-* roles): no error, and nothing is spliced."""
-    body = "applies-to: [other-fleet-reviewer]\ntarget-workflow: no-such-workflow\nbody: EXTRA\n"
+    body = "applies-to: [other-fleet-reviewer]\ntarget-workflow: \"\"\nbody: EXTRA\n"
     rendered = module.compose(str(_write(tmp_path, _overlay_spec(), overlays={"gate": body})), str(tmp_path / "out"))
     assert "EXTRA" not in (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
 
