@@ -8,7 +8,7 @@ predicate chain and returns the FIRST match:
       -> early_veto       (product hook; none registered = no check)
       -> SANDBOX          (ISO-F10; inert unless enforce_sandbox)
       -> FLEET-ADMIN      (GOV-F26; orchestrator-only admin tools)
-      -> WIRING unwired   (A2A-F18; wired-only peer messaging)
+      -> WIRING unwired   (A2A-F18; wired-only peer messaging and card hand-offs)
       -> MCP-SCOPE        (GOV-F27; mcp_* absent from the profile's rendered
                            allow-list denied, transport-aware, fail-closed)
       -> CRON-DELIVERY    (off unless cron_delivery_guard: a cron create/update/run
@@ -308,6 +308,52 @@ def _kanban_task() -> str:
         except ImportError:
             task = ""
     return str(task)
+
+
+# Review tools that give the card to another profile (A2A-F18): the hand-off needs a wiring edge like
+# kanban_create(assignee=) does.
+_CARD_HANDOFF_TOOLS = frozenset({"kanban_request_review", "kanban_request_changes"})
+
+
+def _card_handoff_target(canon: str, args: dict) -> Optional[str]:
+    """The profile a review tool will give the card to, worked out the way core does it; None for no hand-off.
+
+    - ``kanban_request_review(reviewer=X)``: core assigns X redacted and canonical (tools/kanban_tools.py
+      ``_redact_opt``, then kanban_db ``_canonical_assignee``). X that is not a profile name raises ValueError.
+    - ``kanban_request_review`` with no reviewer: a re-review goes back to the reviewer of the latest
+      ``changes_requested`` run (kanban_db ``_prior_reviewer``); a first review keeps the assignee (None).
+    - ``kanban_request_changes``: the card goes back to the implementer of the latest ``review_requested`` event.
+
+    The card is the one the tool resolves: an explicit ``task_id``, else the task the dispatcher gave this worker
+    (``owned_kanban_task``), on the ``board`` the call names. No card: None (the tool refuses the call). A bare
+    module-global (like ``_owned_card``) so a test can rebind it; a board error propagates to the gate, which
+    fails closed.
+    """
+    if canon == "kanban_request_review" and args.get("reviewer"):
+        from agent.redact import redact_sensitive_text
+        from hermes_cli.profiles import normalize_profile_name
+
+        return normalize_profile_name(redact_sensitive_text(str(args["reviewer"]), force=True))
+    raw_tid = args.get("task_id")
+    tid = str(raw_tid).strip() if raw_tid is not None else ""
+    if not tid:
+        from agent.delegation_context import owned_kanban_task
+
+        tid = owned_kanban_task()
+    if not tid:
+        return None
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=args.get("board")) as conn:
+        if canon == "kanban_request_review":
+            to = kb._prior_reviewer(conn, tid)
+        else:
+            event = kb._latest_event(conn, tid, "review_requested")
+            to = kb._json_dict(event["payload"]).get("implementer") if event is not None else None
+    if not isinstance(to, str) or not to.strip():
+        return None
+    return kb._canonical_assignee(to)
 
 
 def _current_profile() -> str:
@@ -754,10 +800,17 @@ def register(ctx) -> None:
             return args.get("target")
         if canon == "kanban_create":
             return args.get("assignee")
+        if canon in _CARD_HANDOFF_TOOLS:
+            # A review tool reassigns the card. Giving it to the caller itself is no hand-off.
+            to = _card_handoff_target(canon, args)
+            return None if to == _current_profile() else to
         return None
 
     def _wiring_block(canon, args):
-        to = _wiring_target(canon, args)
+        try:
+            to = _wiring_target(canon, args)
+        except ValueError as exc:
+            return _block(f"wired-only: {canon} names no profile to hand the card to ({exc})")
         if not to:
             return None
         frm = _current_profile()
