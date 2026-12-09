@@ -17,10 +17,16 @@ profile's scope, a reload) delegates to it.
 
 Rules:
 - the key is (Hermes home, point), with the home resolved inside the call; one owner (``ctx.plugin_id``) per key;
+- a ctx without an owner (``plugin_id`` absent, not a string, or blank) gets ``ValueError`` and nothing is stored;
 - the same owner registering again replaces its callable; another owner gets ``ValueError`` and nothing is stored;
 - an unknown point is ``ValueError``, a non-callable ``TypeError``;
 - absence is never cached, so a late registration applies from the next call;
-- unload (``ctx.on_unload``) removes the owner's registrations for its home.
+- the unload callback is bound (``ctx.on_unload``, once per ctx and home) before the callable is stored: when
+  binding raises, the error propagates and nothing is stored; a ctx that unloaded, or whose load timed out (it
+  ignores ``on_unload``), gets ``RuntimeError`` and nothing is stored;
+- unload removes the registrations that ctx made for its home and still holds: after a reload, the old ctx's
+  unload leaves the points the new ctx registered in place;
+- ``unregister_product_hooks(ctx)`` removes every registration of the owner for the current home.
 
 A callable is called with keyword arguments only, the point's fields plus ``home``, and must accept ``**kwargs``
 (fields may be added). One that raises or returns outside the point's contract is logged once per
@@ -50,9 +56,21 @@ POINTS = VETO_POINTS | frozenset({"tool_result_rewrite", "room_session_kind", "o
                                    "session_taint"})
 ROOM_KINDS = frozenset({"room", "unknown", "no"})
 
+class _Binding:
+    """One ctx's unload callback for one home. The entries that ctx stores point at it; unload drops exactly those."""
+
+    __slots__ = ("ctx", "live")
+
+    def __init__(self, ctx: Any):
+        self.ctx = ctx  # held while bound, so id(ctx) in the _bound key stays unique
+        self.live = True
+
+
 _lock = threading.RLock()
-_hooks: dict[tuple[str, str], tuple[str, Callable[..., Any]]] = {}
-_unload_armed: set[tuple[str, str]] = set()
+# (home, point) -> (owner, callable, the _Binding of the ctx that stored it)
+_hooks: dict[tuple[str, str], tuple[str, Callable[..., Any], _Binding]] = {}
+# (home, id(ctx)) -> that ctx's _Binding while its unload callback for the home is bound
+_bound: dict[tuple[str, int], _Binding] = {}
 _profiles: dict[str, tuple[str, bool]] = {}
 _logged: set[tuple[str, str, str]] = set()
 
@@ -69,36 +87,75 @@ def _current_home() -> str:
     return str(get_hermes_home().resolve())
 
 
+def _owner(ctx) -> str:
+    owner = getattr(ctx, "plugin_id", None)
+    return owner if isinstance(owner, str) and owner.strip() else ""
+
+
+def _refuse_other_owner(home: str, point: str, owner: str) -> None:
+    held = _hooks.get((home, point))
+    if held is not None and held[0] != owner:
+        raise ValueError(
+            f"nv-fleet-gates product-hook point {point!r} is already held by {held[0]!r} for this profile; "
+            f"{owner!r} cannot register it too")
+
+
 def register_product_hook(ctx, point: str, fn: Callable[..., Any]) -> None:
     if point not in POINTS:
         raise ValueError(f"unknown nv-fleet-gates product-hook point {point!r}; known: {sorted(POINTS)}")
     if not callable(fn):
         raise TypeError(f"nv-fleet-gates product hook for {point!r} must be callable")
-    owner = ctx.plugin_id
+    owner = _owner(ctx)
+    if not owner:
+        raise ValueError(f"nv-fleet-gates product hook for {point!r} needs an owner: the ctx has no plugin_id")
     home = _current_home()
+    key = (home, id(ctx))
     with _lock:
-        held = _hooks.get((home, point))
-        if held is not None and held[0] != owner:
-            raise ValueError(
-                f"nv-fleet-gates product-hook point {point!r} is already held by {held[0]!r} for this profile; "
-                f"{owner!r} cannot register it too")
-        _hooks[(home, point)] = (owner, fn)
-        arm = (home, owner) not in _unload_armed
-        _unload_armed.add((home, owner))
-    if arm:
-        ctx.on_unload(lambda: _drop(home, owner))
+        _refuse_other_owner(home, point, owner)
+        binding = _bound.get(key)
+        fresh = binding is None
+        if fresh:
+            binding = _bound[key] = _Binding(ctx)
+    if fresh:
+        # Bound before anything is stored, and outside the lock (the host runs unload callbacks under its own
+        # locks). A ctx that cannot take the callback leaves no registration behind.
+        try:
+            ctx.on_unload(lambda: _unbind(key, binding))
+        except BaseException:
+            _unbind(key, binding)
+            raise
+    with _lock:
+        # A host ctx whose load timed out ignores on_unload: nothing would ever unload what it stores.
+        if getattr(ctx, "_load_abandoned", False) is True and binding.live:
+            _unbind(key, binding)
+        if not binding.live or _bound.get(key) is not binding:
+            raise RuntimeError(f"nv-fleet-gates product hook for {point!r}: the ctx unloaded (or its load was "
+                               f"abandoned) while registering")
+        _refuse_other_owner(home, point, owner)  # another owner may have taken the point meanwhile
+        _hooks[(home, point)] = (owner, fn, binding)
 
 
 def unregister_product_hooks(ctx) -> int:
-    return _drop(_current_home(), ctx.plugin_id)
-
-
-def _drop(home: str, owner: str) -> int:
+    owner = _owner(ctx)
+    if not owner:
+        return 0
+    home = _current_home()
     with _lock:
-        keys = [k for k, (who, _fn) in _hooks.items() if k[0] == home and who == owner]
-        for key in keys:
-            del _hooks[key]
-        _unload_armed.discard((home, owner))
+        keys = [k for k, entry in _hooks.items() if k[0] == home and entry[0] == owner]
+        for k in keys:
+            del _hooks[k]
+    return len(keys)
+
+
+def _unbind(key: tuple[str, int], binding: _Binding) -> int:
+    """The unload callback of one ctx for one home: drops only the entries that ctx stored and still holds."""
+    with _lock:
+        binding.live = False
+        keys = [k for k, entry in _hooks.items() if entry[2] is binding]
+        for k in keys:
+            del _hooks[k]
+        if _bound.get(key) is binding:
+            del _bound[key]
     return len(keys)
 
 
@@ -164,7 +221,7 @@ def call(point: str, *, home: str, default: Any, **kwargs: Any) -> Any:
         held = _hooks.get((home, point))
     if held is None:
         return default
-    owner, fn = held
+    owner, fn, _binding = held
     try:
         value = fn(**kwargs, home=home)
     except Exception:
