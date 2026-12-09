@@ -445,6 +445,237 @@ def test_ac_a2a_f18_2(tmp_path, monkeypatch):
                       {"tasks": [{"goal": "g"}], "profile": "orch"})) != "block"
 
 
+# A2A-F18 — a review hand-off reassigns the card, so it needs a wiring edge like kanban_create(assignee=) does.
+# These drive the real tool call (core pre_tool_call dispatch through the active profile's plugin manager, then the
+# kanban handler on a real board) and read the card back from the board.
+def _review_fleet(tmp_path, monkeypatch, *profiles):
+    """A gateway root with one home per profile under <root>/profiles, each running nv-fleet-gates over the same
+    wiring store, and an empty board. The process runs as the first profile; ``_as`` switches the active profile
+    the way a gateway serving several profiles does (a per-turn home override, a plugin manager per home). Every
+    profile here is installed, so core itself accepts each one as a reviewer."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.profiles import profile_exists
+    from tools import kanban_tools  # registers the real kanban handlers
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    edges_db = tmp_path / "fleet" / "edges.db"
+    edges_db.parent.mkdir(parents=True)
+    bundled = tmp_path / "empty-bundled"
+    bundled.mkdir()
+    for profile in profiles:
+        home = root / "profiles" / profile
+        (home / "plugins").mkdir(parents=True)
+        shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
+        settings = _base_settings(home, edges_db)
+        settings["profile"] = profile
+        cfg = {"plugins": {"enabled": [PLUGIN_KEY], "entries": {PLUGIN_KEY: {"settings": settings}}}}
+        (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    _prime_registry(monkeypatch, root / "profiles" / profiles[0], bundled)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board"))
+    for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+        monkeypatch.delenv(key, raising=False)
+    for profile in profiles:
+        assert profile_exists(profile), profile
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+
+
+def _as(monkeypatch, profile, tid=None, run_id=None):
+    """Run the next calls as ``profile``, as the dispatcher's worker for ``tid`` when given, with a fresh critique in
+    that profile's store so only the wiring edge decides. Returns that profile's plugin manager."""
+    from hermes_cli import plugins as plugins_mod
+    from hermes_constants import set_hermes_home_override
+
+    set_hermes_home_override(Path(os.environ["HERMES_HOME"]).parent / profile)
+    for key, value in (("HERMES_KANBAN_TASK", tid), ("HERMES_KANBAN_RUN_ID", run_id)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, str(value))
+    plugins_mod.discover_plugins()
+    manager = plugins_mod.get_plugin_manager()
+    _loaded(manager)
+    _run_critique(monkeypatch, "sess-1")
+    return manager
+
+
+@pytest.fixture
+def _home_override():
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(None)
+    yield
+    reset_hermes_home_override(token)
+
+
+def _new_card(assignee):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing() as conn:
+        return kb.create_task(conn, title="feature", assignee=assignee)
+
+
+def _claim(tid, review=False):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing() as conn:
+        task = kb.claim_review_task(conn, tid) if review else kb.claim_task(conn, tid)
+    assert task is not None
+    return task.current_run_id
+
+
+def _card(tid):
+    """(assignee, status, event kinds) as the board holds them."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        return task.assignee, task.status, [e.kind for e in kb.list_events(conn, tid)]
+
+
+def _call(tool, **args):
+    """The real tool call: the active profile's pre_tool_call vetoes, then the handler."""
+    import model_tools
+
+    return json.loads(model_tools.handle_function_call(tool, args, task_id="task-1", session_id="sess-1"))
+
+
+def test_a2a_f18_review_handoff_to_an_unwired_reviewer_is_refused_and_the_card_stays(
+        tmp_path, monkeypatch, _home_override):
+    """kanban_request_review(reviewer=X) reassigns the card to X. With no edge to X the call is refused, and the card
+    keeps its assignee, its status and its events. The wired control shows the same call does reassign."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-b", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(tid)
+    assert before[:2] == ("worker-a", "running")
+
+    out = _call("kanban_request_review", summary="implemented and tested", reviewer="worker-b")
+    assert "wired-only: worker-a is not wired to worker-b" in out.get("error", ""), out
+    assert "worker-c" in out["error"]                     # names the wired teammates
+    assert _card(tid) == before                           # not reassigned, still running, no new event
+
+    out = _call("kanban_request_review", summary="implemented and tested", reviewer="worker-c")
+    assert out.get("ok"), out
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_review_handoff_checks_the_profile_core_assigns(tmp_path, monkeypatch, _home_override):
+    """The gate checks the reviewer core will assign: stripped and lowercased, and any spelling of "default" (which
+    core always treats as installed) is the root profile, not a wired teammate."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(tid)
+
+    for spelling in ("Default", " DEFAULT ", "default"):
+        out = _call("kanban_request_review", summary="done", reviewer=spelling)
+        assert "wired-only: worker-a is not wired to default" in out.get("error", ""), (spelling, out)
+        assert _card(tid) == before, spelling
+    for bad in ("   ", "\t"):
+        directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": bad})
+        assert _act(directive) == "block" and "wired-only" in directive["message"], (bad, directive)
+
+    out = _call("kanban_request_review", summary="done", reviewer=" Worker-C ")
+    assert out.get("ok"), out
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_review_handoff_on_a_gated_edge_waits_for_a_human(tmp_path, monkeypatch, _home_override):
+    """A gated edge escalates the review hand-off with the edge's rule key; unattended, it is denied and the card
+    stays."""
+    from tools import approval
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c", "--gated")
+    before = _card(tid)
+
+    directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": "worker-c"})
+    assert _act(directive) == "approve" and directive.get("rule_key") == "wire:worker-a:worker-c", directive
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setattr(approval, "_get_single_query_approval_mode", lambda: "deny", raising=False)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "error" in out and not out.get("ok"), out
+    assert _card(tid) == before
+
+
+def test_a2a_f18_re_review_with_no_reviewer_follows_the_edge(tmp_path, monkeypatch, _home_override):
+    """A re-review with no reviewer reassigns from the card's history: core gives the card back to the reviewer of
+    the last changes_requested run. That hand-off needs the edge when it is called: once the edge is removed, it is
+    refused and the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+
+    # One cycle while wired: worker-a -> worker-c (review) -> worker-a (changes) -> worker-c (re-review, no reviewer).
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="fix the tests").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+    _as(monkeypatch, "worker-a", tid, _claim(tid))
+    assert _call("kanban_request_review", summary="fixed").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="one more").get("ok")
+
+    _wire(manager, "remove", "worker-a", "worker-c")
+    _as(monkeypatch, "worker-a", tid, _claim(tid))
+    before = _card(tid)
+    out = _call("kanban_request_review", summary="fixed again")
+    assert "wired-only: worker-a is not wired to worker-c" in out.get("error", ""), out
+    assert _card(tid) == before
+
+
+def test_a2a_f18_request_changes_follows_the_edge(tmp_path, monkeypatch, _home_override):
+    """kanban_request_changes gives the card back to the implementer of the last review_requested event. That
+    hand-off needs the edge when it is called: once the edge is removed, it is refused and the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+
+    _wire(manager, "remove", "worker-a", "worker-c")
+    before = _card(tid)
+    assert before[:2] == ("worker-c", "running")
+    out = _call("kanban_request_changes", reason="still failing")
+    assert "wired-only: worker-c is not wired to worker-a" in out.get("error", ""), out
+    assert _card(tid) == before
+
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_changes", reason="still failing").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+
+
+def test_a2a_f18_review_without_a_hand_off_needs_no_edge(tmp_path, monkeypatch, _home_override):
+    """No edge is needed when the card stays with the caller: a first review with no reviewer, or the caller naming
+    itself in any spelling."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a")
+    first, own = _new_card("worker-a"), _new_card("worker-a")
+
+    manager = _as(monkeypatch, "worker-a", first, _claim(first))
+    for args in ({"summary": "done"}, {"summary": "done", "reviewer": ""}, {"summary": "done", "reviewer": None}):
+        assert "wired-only" not in str((_gate(manager, "kanban_request_review", args) or {}).get("message")), args
+    assert _call("kanban_request_review", summary="done").get("ok")
+    assert _card(first)[:2] == ("worker-a", "review")
+
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer=" Worker-A ").get("ok")
+    assert _card(own)[:2] == ("worker-a", "review")
+
+
 # --------------------------------------------------------------------------- #
 # A2A-F19 — gated-edge approval
 # --------------------------------------------------------------------------- #
