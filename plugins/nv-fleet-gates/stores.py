@@ -11,11 +11,17 @@ autoincrement id space, so "the critique is fresh for a required stage" == the
 latest critique event for that stage has a higher id than the latest mutation
 event for the session. This ports NanoClaw's finish-writes-then-critique
 invariant: a mutation after a critique restales it.
+
+Verdicts (LOOP-F37): for PLAN_REVIEW and OUTPUT_REVIEW the NEWEST critique of the
+stage must also have approved (NanoClaw gate-critique-on-deliver.sh:361-387, strict
+mode): a must-fix keeps the delivery shut until a later critique of that stage
+approves, and a critique with no recorded verdict fails closed. Other stages
+(CODE_REVIEW) count by presence and freshness only, as in NanoClaw.
 """
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 from plugins.plugin_storage import plugin_db
 
@@ -100,6 +106,51 @@ def critique_fresh(session_id: str, required_stages: Iterable[str]) -> bool:
         return True
     finally:
         conn.close()
+
+
+# The stages whose newest critique must approve before a delivery (see the module docstring).
+VERDICT_STAGES = ("PLAN_REVIEW", "OUTPUT_REVIEW")
+
+
+class CritiqueState(NamedTuple):
+    """What the critique gate needs, read in ONE statement (one snapshot): the required stages with no critique or
+    only one older than the last mutation (``stale``), and each required verdict stage whose newest critique did not
+    approve, as ``(stage, verdict)`` with verdict "" when none was recorded (``open``)."""
+
+    stale: tuple
+    open: tuple
+
+
+def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueState:
+    stages = list(dict.fromkeys(s for s in (required_stages or []) if isinstance(s, str)))
+    if not stages:
+        return CritiqueState((), ())
+    req = " UNION ALL ".join("SELECT ? AS stage" for _ in stages)
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            f"WITH req AS ({req}), newest AS (SELECT req.stage AS stage, (SELECT MAX(id) FROM events "
+            "WHERE session_id = ? AND kind = 'critique' AND stage = req.stage) AS crit FROM req) "
+            "SELECT n.stage, COALESCE(n.crit, 0), "
+            "(SELECT COALESCE(MAX(id), 0) FROM events WHERE session_id = ? AND kind = 'mutation'), "
+            "(SELECT COUNT(*) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
+            "WHERE c.event_id = n.crit AND ce.session_id = ?), "
+            "(SELECT COUNT(*) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
+            "WHERE c.event_id = n.crit AND ce.session_id = ? AND c.verdict = 'approve'), "
+            "(SELECT MIN(COALESCE(c.verdict, '')) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
+            "WHERE c.event_id = n.crit AND ce.session_id = ? AND COALESCE(c.verdict, '') <> 'approve') "
+            "FROM newest n",
+            (*stages, session_id, session_id, session_id, session_id, session_id),
+        ).fetchall()
+    finally:
+        conn.close()
+    stale, open_ = [], []
+    for stage, crit, mut, n, approves, other in rows:
+        if crit == 0 or crit < mut:
+            stale.append(stage)
+        elif stage in VERDICT_STAGES and (n == 0 or approves != n):
+            open_.append((stage, other or ""))
+    return CritiqueState(tuple(stale), tuple(open_))
 
 
 def record_plan(session_id: str) -> None:
