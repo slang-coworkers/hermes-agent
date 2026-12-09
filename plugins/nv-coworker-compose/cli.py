@@ -96,7 +96,9 @@ def setup_onboard(parser: argparse.ArgumentParser) -> None:
     project_p.add_argument("--out", default=None, help="Output directory for the scaffold")
     project_p.add_argument("--max-files", type=int, default=64, help="Bound on eligible source files scanned")
 
-    coworker_p = subs.add_parser("coworker", help="Render + onboard coworker profiles into a gateway")
+    # allow_abbrev=False: only the full --capture-requests flag opts in (no --capture, --cap prefix).
+    coworker_p = subs.add_parser("coworker", help="Render + onboard coworker profiles into a gateway",
+                                 allow_abbrev=False)
     coworker_p.add_argument("spec", help="Path to coworker-types.yaml")
     # Required on the standalone verb: without a gateway URL the read-only
     # preflight cannot run, so onboarding must not render/install anything.

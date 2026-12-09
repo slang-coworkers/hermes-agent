@@ -156,7 +156,8 @@ def test_ac_obs_f46_2(tmp_path, monkeypatch):
     idempotently sets exactly one HERMES_DUMP_REQUESTS=true — inserting it when absent,
     collapsing/overriding any prior conflicting assignments, preserving unrelated entries and
     the file mode, stable across repeated application. Neither path mutates the calling
-    process's os.environ, and an inherited environment variable never opts in."""
+    process's os.environ, and an inherited environment variable never opts the installer in
+    (capture a launch environment sets on purpose is the operator's own, see the runbook)."""
     _, loaded = _load(tmp_path, monkeypatch)
     module = loaded.module
     monkeypatch.setenv(LEGACY_ENV, "1")  # inherited state must never opt in
@@ -244,6 +245,8 @@ def test_obs_f46_opt_in_is_the_per_run_cli_flag_only(tmp_path, monkeypatch):
     import asyncio
     from importlib import import_module
 
+    import pytest
+
     _, loaded = _load(tmp_path, monkeypatch)
     module = loaded.module
     seen = []
@@ -263,6 +266,9 @@ def test_obs_f46_opt_in_is_the_per_run_cli_flag_only(tmp_path, monkeypatch):
     module._cli_onboard(root.parse_args(["coworker", str(SPEC), "--gateway-url", url]))
     module._cli_onboard(root.parse_args(["coworker", str(SPEC), "--gateway-url", url, "--capture-requests"]))
     assert seen == [False, False, False, False, False, True]
+    for abbreviated in ("--capture", "--capture-req"):  # only the full flag opts in
+        with pytest.raises(SystemExit):
+            root.parse_args(["coworker", str(SPEC), "--gateway-url", url, abbreviated])
 
 
 def test_obs_f46_opt_in_refuses_aliased_env_files_before_install(tmp_path, monkeypatch):
@@ -291,9 +297,9 @@ def test_obs_f46_opt_in_refuses_aliased_env_files_before_install(tmp_path, monke
 
 
 def test_obs_f46_opt_in_policy_runs_before_install(tmp_path, monkeypatch):
-    """The opt-in's checks run BEFORE install_distribution: an active .env the writer cannot
-    read as UTF-8 refuses the opt-in with the profile untouched; the default leaves such a file
-    alone and installs."""
+    """The opt-in's checks run BEFORE install_distribution: an active .env Hermes does not load
+    (UTF-32) refuses the opt-in with the profile untouched; the default leaves such a file alone
+    and installs."""
     import codecs
     import pytest
     from hermes_cli.profiles import get_profile_dir
@@ -305,7 +311,7 @@ def test_obs_f46_opt_in_policy_runs_before_install(tmp_path, monkeypatch):
     coworker = next(n for n in rendered if n != default_name)
     home = Path(get_profile_dir(coworker))
     home.mkdir(parents=True, exist_ok=True)
-    body = codecs.BOM_UTF16_LE + f"{CAPTURE_KEY}=false\n".encode("utf-16-le")
+    body = codecs.BOM_UTF32_LE + f"{CAPTURE_KEY}=false\n".encode("utf-32-le")
     (home / ".env").write_bytes(body)
 
     with pytest.raises(module.CaptureEnvManagedError):

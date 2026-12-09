@@ -19,6 +19,7 @@ behavior under test is the one that actually registers.
 """
 
 from pathlib import Path
+import errno
 import os
 import shutil
 
@@ -354,12 +355,12 @@ def test_default_refuses_when_the_legacy_line_cannot_be_removed(tmp_path, monkey
     profile.mkdir()
     body = f"{CAPTURE_KEY}=true\n"
     (profile / ".env").write_text(body, encoding="utf-8")
-    profile.chmod(0o555)  # the directory cannot take the atomic replace
-    try:
-        with pytest.raises(module.CaptureEnvManagedError):
-            module.capture_preflight(str(profile))
-    finally:
-        profile.chmod(0o755)
+
+    def busy(*_a, **_k):  # the publish fails (a bind-mounted .env answers EBUSY); root or not
+        raise OSError(errno.EBUSY, "Device or resource busy")
+    monkeypatch.setattr(module, "_atomic_rewrite_preserving", busy)
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.capture_preflight(str(profile))
     assert (profile / ".env").read_text(encoding="utf-8") == body
 
 
@@ -387,3 +388,175 @@ def test_opt_in_keeps_quoted_multiline_values_and_drops_whole_capture_bindings(t
     module.apply_capture_env(str(profile), enable=True)
     assert env.read_text(encoding="utf-8") == prompt + f"B=2\n{CAPTURE_KEY}=true\n"
 
+
+
+# ---- review round 1 (v0.23.6): managed reads like startup, target-home markers, the core .env lock,
+# ---- byte-preserving opt-in ------------------------------------------------------------------------
+
+def test_opt_in_reads_the_managed_file_after_startups_sanitizer(tmp_path, monkeypatch):
+    """Startup sanitizes the managed .env (NULs stripped, UTF-16 decoded) before it parses it: a
+    falsy pin it would apply refuses the opt-in, a statement the parser cannot parse (an
+    unterminated quote) refuses it too, and a latin-1 managed file that pins nothing is readable
+    policy, not a refusal."""
+    import codecs
+
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    managed = _managed_dir_with(tmp_path, monkeypatch, "")
+    for body in (b"HERMES_DUMP_\x00REQUESTS=false\n",
+                 codecs.BOM_UTF16_LE + f"{CAPTURE_KEY}=false\n".encode("utf-16-le"),
+                 f'OTHER=1\n{CAPTURE_KEY}="false\n'.encode()):
+        (managed / ".env").write_bytes(body)
+        managed_scope.invalidate_managed_cache()
+        with pytest.raises(module.CaptureEnvManagedError):
+            module.capture_preflight(str(profile), enable=True)
+        assert not (profile / ".env").exists()
+    (managed / ".env").write_bytes(b"# caf\xe9\nOTHER=1\n")
+    managed_scope.invalidate_managed_cache()
+    module.apply_capture_env(str(profile), enable=True)
+    assert (profile / ".env").read_text(encoding="utf-8") == f"{CAPTURE_KEY}=true\n"
+
+
+def test_opt_in_refuses_a_package_managed_target_home(tmp_path, monkeypatch):
+    """A .managed marker in the target profile home refuses the opt-in even when onboarding runs
+    from an unmanaged home."""
+    module = _load(tmp_path, monkeypatch)
+    monkeypatch.delenv("HERMES_MANAGED", raising=False)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    (profile / ".managed").write_text("nixos\n", encoding="utf-8")
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.capture_preflight(str(profile), enable=True)
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.apply_capture_env(str(profile), enable=True)
+    assert not (profile / ".env").exists()
+
+
+def _save_during_lock(monkeypatch, env, line):
+    """Stand in for core's .env write lock: a core writer that saved just before this rewrite got
+    the lock adds *line*; the rewrite must read the file again inside the lock and keep it."""
+    import contextlib
+
+    from hermes_cli import config
+
+    entered = []
+
+    @contextlib.contextmanager
+    def lock(path):
+        assert Path(path) == env
+        with open(env, "ab") as handle:
+            handle.write(line)
+        entered.append(path)
+        yield
+
+    monkeypatch.setattr(config, "_env_write_lock", lock)
+    return entered
+
+
+def test_default_cleanup_rewrites_under_the_core_env_lock(tmp_path, monkeypatch):
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    env = profile / ".env"
+    env.write_bytes(f"A=1\n{CAPTURE_KEY}=true\n".encode())
+    entered = _save_during_lock(monkeypatch, env, b"NEW_TOKEN_REF=x\n")
+    module.capture_preflight(str(profile))
+    assert entered
+    assert env.read_bytes() == b"A=1\nNEW_TOKEN_REF=x\n"
+
+
+def test_default_cleanup_takes_no_lock_when_nothing_to_remove(tmp_path, monkeypatch):
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    env = profile / ".env"
+    env.write_bytes(b"A=1\n")
+    entered = _save_during_lock(monkeypatch, env, b"X=1\n")
+    module.capture_preflight(str(profile))
+    assert not entered and env.read_bytes() == b"A=1\n"
+    assert sorted(p.name for p in profile.iterdir()) == [".env"]
+
+
+def test_opt_in_writes_under_the_core_env_lock(tmp_path, monkeypatch):
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    env = profile / ".env"
+    env.write_bytes(b"A=1\n")
+    entered = _save_during_lock(monkeypatch, env, b"NEW_TOKEN_REF=x\n")
+    module.apply_capture_env(str(profile), enable=True)
+    assert entered
+    assert env.read_bytes() == f"A=1\nNEW_TOKEN_REF=x\n{CAPTURE_KEY}=true\n".encode()
+
+
+def test_default_cleanup_of_a_deleted_named_profile(tmp_path, monkeypatch):
+    """Re-onboarding a deleted (tombstoned) named profile: core's .env lock refuses such a home, and
+    no core writer writes there, so the cleanup runs without it instead of refusing the install."""
+    from hermes_cli.config import _env_write_lock
+    from hermes_cli.profiles import get_profile_dir
+    from hermes_constants import mark_named_profile_deleted
+
+    module = _load(tmp_path, monkeypatch)
+    home = Path(get_profile_dir("obsdeleted"))
+    home.mkdir(parents=True)
+    env = home / ".env"
+    env.write_bytes(f"A=1\n{CAPTURE_KEY}=true\n".encode())
+    mark_named_profile_deleted(home)
+    with pytest.raises(FileNotFoundError):
+        with _env_write_lock(env):
+            pass
+    module.capture_preflight(str(home))
+    assert env.read_bytes() == b"A=1\n"
+
+
+def test_opt_in_keeps_bom_crlf_and_quoted_values_byte_for_byte(tmp_path, monkeypatch):
+    import codecs
+
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    env = profile / ".env"
+    body = f'A=1\r\nPROMPT="one\r\ntwo"\r\n{CAPTURE_KEY}=false\r\nB=2\r\n'
+    env.write_bytes(codecs.BOM_UTF8 + body.encode())
+    module.apply_capture_env(str(profile), enable=True)
+    expected = codecs.BOM_UTF8 + f'A=1\r\nPROMPT="one\r\ntwo"\r\nB=2\r\n{CAPTURE_KEY}=true\r\n'.encode()
+    assert env.read_bytes() == expected
+    module.apply_capture_env(str(profile), enable=True)
+    assert env.read_bytes() == expected, "a second opt-in is byte-for-byte stable"
+
+
+def test_opt_in_writes_utf16_and_latin1_files_in_their_encoding(tmp_path, monkeypatch):
+    """The opt-in accepts every encoding the loader loads, writes the file back in it, and the
+    shipped loader then turns capture ON. A file the loader never loads (UTF-32) is refused."""
+    import codecs
+
+    from hermes_cli.env_loader import load_hermes_dotenv
+
+    module = _load(tmp_path, monkeypatch)
+    cases = {
+        "utf16": (codecs.BOM_UTF16_LE + f"A=1\n{CAPTURE_KEY}=false\n".encode("utf-16-le"),
+                  codecs.BOM_UTF16_LE + f"A=1\n{CAPTURE_KEY}=true\n".encode("utf-16-le")),
+        "latin1": (b"# caf\xe9\nA=1\n", b"# caf\xe9\nA=1\n" + f"{CAPTURE_KEY}=true\n".encode()),
+    }
+    monkeypatch.delenv(CAPTURE_KEY, raising=False)
+    try:
+        for label, (before, after) in cases.items():
+            profile = tmp_path / f"prof-{label}"
+            profile.mkdir()
+            (profile / ".env").write_bytes(before)
+            module.apply_capture_env(str(profile), enable=True)
+            assert (profile / ".env").read_bytes() == after, label
+            os.environ.pop(CAPTURE_KEY, None)
+            monkeypatch.setenv("HERMES_HOME", str(profile))
+            load_hermes_dotenv(hermes_home=str(profile), load_external_secrets=False)
+            assert os.environ.get(CAPTURE_KEY) == "true", label
+    finally:
+        os.environ.pop(CAPTURE_KEY, None)
+    profile = tmp_path / "prof-utf32"
+    profile.mkdir()
+    body = codecs.BOM_UTF32_LE + "A=1\n".encode("utf-32-le")
+    (profile / ".env").write_bytes(body)
+    with pytest.raises(module.CaptureEnvManagedError):
+        module.capture_preflight(str(profile), enable=True)
+    assert (profile / ".env").read_bytes() == body
