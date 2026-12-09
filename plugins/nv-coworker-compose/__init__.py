@@ -1464,6 +1464,37 @@ def _configure_bot_meta(profile: str, ui_meta: dict[str, Any], revisions: dict[s
     return False
 
 
+def _install_fleet_types(types: dict[str, Any], rendered: dict[str, Any], failures: list[str], *,
+                         capture_requests: bool) -> tuple[dict[str, dict[str, str]], set[str], list[str]]:
+    """The install phase of ``_run_onboard``: install each coworker TYPE profile, with raw request
+    capture only on the operator's opt-in. Returns the new rendered cron jobs per profile home, the
+    types whose install failed (also appended to ``failures``) and the capture warnings."""
+    new_cron: dict[str, dict[str, str]] = {}
+    install_failed: set[str] = set()
+    capture_warnings: list[str] = []
+    for tname in types:
+        try:
+            home = get_profile_dir(tname)
+            before = set(_profile_cron_jobs(home))
+            try:
+                # The default keeps the two-argument call (capture OFF); only the opt-in passes the flag.
+                _install(rendered[tname], tname, **({"capture": True} if capture_requests is True else {}))
+            except CaptureWriteError as exc:  # installed; only the debug toggle is missing
+                capture_warnings.append(f"capture {tname}: {exc}")
+            shipped = _shipped_cron_jobs(rendered[tname])
+            # New and rendered are separate checks: another writer's job added during
+            # the install is new but not this render's, and must not be resumed.
+            new_cron[str(home)] = {
+                jid: name for jid, name in _profile_cron_jobs(home).items()
+                if jid not in before and shipped.get(jid) == name
+            }
+        except Exception as exc:
+            logger.debug("_run_onboard failed", exc_info=True)
+            failures.append(f"install {tname}: {exc}")
+            install_failed.add(tname)
+    return new_cron, install_failed, capture_warnings
+
+
 def _run_onboard(spec: str, *, capture_requests: bool = False) -> dict[str, Any]:
     # A gateway whose managed fragment is ignored (a config backend without the managed scope)
     # or unreadable runs without the fleet floor: refuse before anything is installed.
@@ -1480,29 +1511,8 @@ def _run_onboard(spec: str, *, capture_requests: bool = False) -> dict[str, Any]
         # Install only the coworker TYPE profiles. The rendered DEFAULT artifact
         # is not installed here: install_distribution rejects the reserved name
         # "default"; the DEFAULT profile is the gateway root itself.
-        new_cron: dict[str, dict[str, str]] = {}
-        install_failed: set[str] = set()
-        capture_warnings: list[str] = []
-        for tname in types:
-            try:
-                home = get_profile_dir(tname)
-                before = set(_profile_cron_jobs(home))
-                try:
-                    # The default keeps the two-argument call (capture OFF); only the opt-in passes the flag.
-                    _install(rendered[tname], tname, **({"capture": True} if capture_requests is True else {}))
-                except CaptureWriteError as exc:  # installed; only the debug toggle is missing
-                    capture_warnings.append(f"capture {tname}: {exc}")
-                shipped = _shipped_cron_jobs(rendered[tname])
-                # New and rendered are separate checks: another writer's job added during
-                # the install is new but not this render's, and must not be resumed.
-                new_cron[str(home)] = {
-                    jid: name for jid, name in _profile_cron_jobs(home).items()
-                    if jid not in before and shipped.get(jid) == name
-                }
-            except Exception as exc:
-                logger.debug("_run_onboard failed", exc_info=True)
-                failures.append(f"install {tname}: {exc}")
-                install_failed.add(tname)
+        new_cron, install_failed, capture_warnings = _install_fleet_types(
+            types, rendered, failures, capture_requests=capture_requests)
 
         revisions = _profile_revisions()
         for tname, tinfo in types.items():
