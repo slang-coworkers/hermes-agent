@@ -171,15 +171,12 @@ def _slack_home_chat() -> str:
     """The Slack home channel the cron scheduler resolves ``all``/``slack``/no-origin to.
 
     Hermes >= 0.22 keeps the resolver in ``cron.scheduler_delivery`` (env var, then the
-    config.yaml ``home_channel``); older trees had it in ``cron.scheduler``.
+    config.yaml ``home_channel``).
     """
     try:
         from cron.scheduler_delivery import _get_home_target_chat_id
     except ImportError:
-        try:
-            from cron.scheduler import _get_home_target_chat_id
-        except ImportError:
-            return _slack_home_env()
+        return _slack_home_env()
     # v0.23.6 resolves the env var name through the platform registry: before the Slack adapter registers
     # (a cron tool call outside a running gateway), core answers "" though the operator set the home DM.
     return str(_get_home_target_chat_id("slack") or _slack_home_env() or "")
