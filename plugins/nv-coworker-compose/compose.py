@@ -18,6 +18,8 @@ import json
 import os
 import re
 import shlex
+import tempfile
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -4413,9 +4415,13 @@ def _resolve_type(tname: str, tinfo: dict[str, Any], spines: dict[str, Any]) -> 
     config: dict[str, Any] = {}
     mcp: Any = None
     model: Any = None
+    # (source, entries) per layer that has the key, in extends order; validated by _resolve_workflow_index.
+    index_layers: list[tuple[str, Any]] = []
 
-    def _apply(layer: dict[str, Any]) -> None:
+    def _apply(layer: dict[str, Any], source: str) -> None:
         nonlocal identity, traits, config, mcp, model
+        if "workflow_index" in layer:
+            index_layers.append((source, layer["workflow_index"]))
         if layer.get("identity") is not None:
             identity = layer["identity"]
         # The per-role model block is leaf-wins like identity: the nearest layer names the model.
@@ -4448,8 +4454,8 @@ def _resolve_type(tname: str, tinfo: dict[str, Any], spines: dict[str, Any]) -> 
         spine = spines.get(pname)
         if spine is None:
             raise CompositionError(f"{tname}: extends unknown spine {pname!r}")
-        _apply(spine)
-    _apply(tinfo)
+        _apply(spine, f"spine {pname!r}")
+    _apply(tinfo, _INDEX_TYPE_LAYER)
 
     for tk, tv in traits.items():
         dotted = _TRAIT_DOMAIN.get(tk)
@@ -4473,6 +4479,7 @@ def _resolve_type(tname: str, tinfo: dict[str, Any], spines: dict[str, Any]) -> 
         "mcp": mcp,
         "model": type_model,
         "ui_meta": tinfo.get("ui_meta") or {},
+        "workflow_index_layers": index_layers,
     }
 
 
@@ -4484,7 +4491,7 @@ def _write_yaml(path: Path, data: Any) -> None:
 
 
 def _write_soul(path: Path, name: str, identity: Any, context: list[Any], invariants: list[Any],
-                messaging: Optional[str] = None) -> None:
+                messaging: Optional[str] = None, workflow_index: Optional[dict[str, Any]] = None) -> None:
     lines = [f"# {name}", "", str(identity or ""), ""]
     if context:
         lines.append("## Context")
@@ -4494,9 +4501,156 @@ def _write_soul(path: Path, name: str, identity: Any, context: list[Any], invari
         lines.append("## Invariants")
         lines.extend(f"- {i}" for i in invariants)
         lines.append("")
+    if workflow_index and (workflow_index["rows"] or workflow_index["other_skills"]):
+        lines.extend(_workflow_index_lines(workflow_index))
+        lines.append("")
     if messaging:
         lines.extend([messaging, ""])
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+# Workflow index (LOOP-F35 parity with the NanoClaw spine's "## Workflows" + "Uses:" lines): one SOUL row per
+# workflow with its "use when" trigger and the role skills it uses, never a body (bodies stay on-demand skills).
+# A role opts in by having the key `workflow_index` on its type or one of its spines (`{}` counts); the fleet key
+# `workflow_index: required` opts in every role. An opted-in role must index every workflow it has.
+_INDEX_TYPE_LAYER = "type"
+_WORKFLOW_INDEX_HEADING = "## Workflows"
+_WORKFLOW_INDEX_LEAD = ("Before you act on a task, load the workflow that matches it (`skill_view` with its name) "
+                        "and follow its steps. When none matches, follow your other instructions.")
+_WORKFLOW_INDEX_ENTRY_KEYS = frozenset({"when", "uses"})
+_WORKFLOW_INDEX_WHEN_MAX = 300
+# Cc: controls incl. CR/LF/TAB/NUL; Cf: zero-width + bidi format chars; Zl/Zp: Unicode line/paragraph separators.
+_WORKFLOW_INDEX_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _workflow_index_required(data: dict[str, Any]) -> bool:
+    if "workflow_index" not in data:
+        return False
+    if data["workflow_index"] != "required":
+        raise CompositionError(f"workflow_index must be 'required' (or absent), got {data['workflow_index']!r}")
+    return True
+
+
+def _index_when(where: str, when: Any) -> str:
+    if not isinstance(when, str):
+        raise CompositionError(f"{where}: 'when' must be a non-empty string")
+    # Checked on the raw text: a strip() would hide a leading/trailing separator from the check.
+    bad = sorted({f"U+{ord(ch):04X}" for ch in when
+                  if ch == "`" or unicodedata.category(ch) in _WORKFLOW_INDEX_BAD_CATEGORIES})
+    if bad:
+        raise CompositionError(f"{where}: 'when' has a backtick, control, format or line-separator character "
+                               f"({', '.join(bad)})")
+    when = when.strip().rstrip(".").rstrip()  # the row adds its own full stop
+    if not when:
+        raise CompositionError(f"{where}: 'when' must be a non-empty string")
+    if len(when) > _WORKFLOW_INDEX_WHEN_MAX:
+        raise CompositionError(f"{where}: 'when' is longer than {_WORKFLOW_INDEX_WHEN_MAX} characters")
+    return when
+
+
+def _index_entry(tname: str, source: str, workflow: Any, entry: Any) -> tuple[str, str, list[str]]:
+    """Shape-check one workflow_index entry (every declared entry, applied or not). Returns (workflow, when, uses)."""
+    workflow = _safe_name("workflow_index workflow", workflow)
+    where = f"{tname}: {source} workflow_index[{workflow!r}]"
+    if not isinstance(entry, dict):
+        raise CompositionError(f"{where} must be a mapping with 'when' and 'uses'")
+    keys = set(entry)
+    if keys != _WORKFLOW_INDEX_ENTRY_KEYS:
+        raise CompositionError(f"{where} must have exactly the keys 'when' and 'uses' (missing "
+                               f"{sorted(_WORKFLOW_INDEX_ENTRY_KEYS - keys)}, unknown "
+                               f"{sorted(str(k) for k in keys - _WORKFLOW_INDEX_ENTRY_KEYS)})")
+    uses = entry["uses"]
+    if not isinstance(uses, list) or not all(isinstance(u, str) for u in uses):
+        raise CompositionError(f"{where}: 'uses' must be a list of skill names ([] when it uses none)")
+    if len(set(uses)) != len(uses):
+        raise CompositionError(f"{where}: 'uses' names a skill twice")
+    return workflow, _index_when(where, entry["when"]), list(uses)
+
+
+def _index_layer(tname: str, source: str, entries: Any) -> list[tuple[str, str, list[str]]]:
+    """Shape-check one layer's workflow_index (a mapping of workflow -> {when, uses})."""
+    if not isinstance(entries, dict):
+        raise CompositionError(f"{tname}: {source} workflow_index must be a mapping of workflow -> "
+                               f"{{when, uses}}, got {type(entries).__name__}")
+    return [_index_entry(tname, source, key, entry) for key, entry in entries.items()]
+
+
+def _check_spine_indexes(spines: dict[str, Any]) -> None:
+    """Phase A: every spine's workflow_index is well formed, whether or not a type extends that spine."""
+    for sname, spine in spines.items():
+        if isinstance(spine, dict) and "workflow_index" in spine:
+            _index_layer("spec", f"spine {sname!r}", spine["workflow_index"])
+
+
+def _resolve_workflow_index(tname: str, resolved: dict[str, Any], required: bool) -> Optional[dict[str, Any]]:
+    """Phase A: the role's index rows (installed names), or None when the role has not opted in.
+
+    A spine entry applies only where the role has that workflow; a type entry for a workflow the role does not
+    have is an error. The nearest layer wins per workflow. Every `uses` member must be one of the role's skills."""
+    layers = resolved.pop("workflow_index_layers", [])
+    if not layers and not required:
+        return None
+    workflows = [str(w) for w in resolved["workflows"]]
+    merged: dict[str, tuple[str, list[str]]] = {}
+    for source, entries in layers:
+        for workflow, when, uses in _index_layer(tname, source, entries):
+            if workflow in workflows:
+                merged[workflow] = (when, uses)
+            elif source == _INDEX_TYPE_LAYER:
+                raise CompositionError(f"{tname}: workflow_index names {workflow!r}, which is not one of its workflows")
+    missing = [w for w in workflows if w not in merged]
+    if missing:
+        raise CompositionError(f"{tname}: workflow_index has no entry for workflow(s) {missing} (every workflow "
+                               f"of a role with a workflow index needs a 'when' and 'uses' entry)")
+    role_skills = [str(s) for s in resolved["skills"]]
+    rows = []
+    for workflow in workflows:
+        when, uses = merged[workflow]
+        unknown = [u for u in uses if u not in role_skills]
+        if unknown:
+            raise CompositionError(f"{tname}: workflow {workflow!r} uses {unknown}, which are not among its skills")
+        rows.append({"workflow": workflow, "when": when, "uses": [_installed_skill_name(u) for u in uses]})
+    used = {u for row in rows for u in row["uses"]}
+    others = [n for n in (_installed_skill_name(s) for s in role_skills) if n not in used]
+    return {"rows": rows, "other_skills": others}
+
+
+def _workflow_index_lines(index: dict[str, Any]) -> list[str]:
+    if not index["rows"]:
+        return [_WORKFLOW_INDEX_HEADING, "", "This role has no workflow. Its skills: "
+                + ", ".join(f"`{s}`" for s in index["other_skills"]) + "."]
+    lines = [_WORKFLOW_INDEX_HEADING, "", _WORKFLOW_INDEX_LEAD, ""]
+    for row in index["rows"]:
+        uses = ", ".join(f"`{u}`" for u in row["uses"]) or "no other skill"
+        lines.append(f"- `{row['workflow']}`: use when {row['when']}. Uses: {uses}.")
+    if index["other_skills"]:
+        lines.extend(["", "Other skills on this role: " + ", ".join(f"`{s}`" for s in index["other_skills"]) + "."])
+    return lines
+
+
+def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optional[str]) -> None:
+    """Phase A: write this role's SOUL.md (with its distribution manifest) to a scratch dir and load it with the
+    runtime loader. Its injection scanner blocks a distribution-owned SOUL.md whole and it truncates a long one, so
+    an index the loader would not deliver whole is an error here, not a silent gap in the prompt."""
+    index = resolved.get("workflow_index")
+    if not index or not (index["rows"] or index["other_skills"]):
+        return
+    from agent.prompt_builder import load_soul_md
+
+    with tempfile.TemporaryDirectory() as scratch:
+        home = Path(scratch)
+        _write_soul(home / "SOUL.md", tname, resolved["identity"], resolved["context"], resolved["invariants"],
+                    messaging, index)
+        _write_distribution(home, tname, "SOUL preview")
+        loaded = load_soul_md(home_override=home)
+    if loaded is None or "\n".join(_workflow_index_lines(index)) not in loaded:
+        raise CompositionError(f"{tname}: the SOUL.md loader does not deliver the workflow index whole (its "
+                               f"injection scanner blocked the file or it was truncated); shorten or reword it")
+
+
+def _installed_skill_name(ref: str) -> str:
+    """The skills/<name> dir a role skill installs as (`<plugin>:<skill>` installs as `<skill>`)."""
+    return ref.partition(_PLUGIN_SKILL_SEP)[2] if _PLUGIN_SKILL_SEP in ref else ref
 
 
 # Must NOT be tools/bot_mode_probe._PROTOCOL_HEADING ("## Messaging other agents"): Hermes >= 0.22.5 strips that
@@ -4866,13 +5020,75 @@ def _render_cron_jobs(cron_dir: Path, profile: str, cron_jobs: list[Any]) -> Non
     )
 
 
-def _load_overlays(names: list[Any], overlays_root: Path) -> list[dict[str, Any]]:
+def _load_overlays(tname: str, names: list[Any], overlays_root: Path, workflows: list[Any]) -> list[dict[str, Any]]:
+    """Phase A: load and check every overlay a role names. A missing or malformed file, or a target workflow the
+    role does not have when the overlay selects it, is an error (each used to splice nothing, silently). An
+    `applies-to` may name roles of other fleets (a shared overlay file): those simply select nobody here."""
     out = []
     for name in names:
-        src = _safe_join(overlays_root, f"{_safe_name('overlay', name)}.yaml")
-        if src.is_file():
-            out.append(yaml.safe_load(src.read_text(encoding="utf-8-sig")) or {})
+        name = _safe_name("overlay", name)
+        src = _safe_join(overlays_root, f"{name}.yaml")
+        if not src.is_file():
+            raise CompositionError(f"{tname}: overlay {name!r} has no file at {src}")
+        ov = yaml.safe_load(src.read_text(encoding="utf-8-sig"))
+        if not isinstance(ov, dict):
+            raise CompositionError(f"{tname}: overlay {name!r} must be a mapping")
+        applies = ov.get("applies-to")
+        if not isinstance(applies, list) or not applies or not all(isinstance(a, str) for a in applies):
+            raise CompositionError(f"{tname}: overlay {name!r}: 'applies-to' must be a non-empty list of role names")
+        target = ov.get("target-workflow")
+        if not isinstance(target, str) or not target:
+            raise CompositionError(f"{tname}: overlay {name!r}: 'target-workflow' must be a workflow name")
+        if not isinstance(ov.get("body"), str):
+            raise CompositionError(f"{tname}: overlay {name!r}: 'body' must be a string")
+        if tname in applies and target not in [str(w) for w in workflows]:
+            raise CompositionError(f"{tname}: overlay {name!r} targets workflow {target!r}, "
+                                   f"which is not one of its workflows")
+        out.append(ov)
     return out
+
+
+def _check_frontmatter_name(tname: str, ref: Any, name: str, src: Path) -> None:
+    """An indexed role's skill/workflow: frontmatter `name` absent or equal to the install name, so the index names
+    what the agent's skill list shows."""
+    from agent.skill_utils import parse_frontmatter
+
+    declared = parse_frontmatter(src.read_text(encoding="utf-8-sig"))[0].get("name", name)
+    if declared != name:
+        raise CompositionError(f"{tname}: {ref!r} installs as skills/{name} but its SKILL.md frontmatter name is "
+                               f"{declared!r}; the workflow index would name a skill the agent does not list")
+
+
+def _validate_role_sources(tname: str, resolved: dict[str, Any], skills_root: Path, workflows_root: Path,
+                           overlays_root: Path) -> None:
+    """Phase A, before any profile is written: every skill and workflow source exists, no two install into the
+    same skills/<name> dir, and every overlay is well formed. An indexed role's skills and workflows must also
+    carry their install name (or none) as frontmatter `name`, so the SOUL index names what skill_view loads."""
+    installed: dict[str, str] = {}
+    sources: list[tuple[str, Path]] = []
+    for skill in resolved["skills"]:
+        if isinstance(skill, str) and _PLUGIN_SKILL_SEP in skill:
+            name, src_dir = _plugin_skill_dir(tname, skill)
+            src = src_dir / "SKILL.md"
+        else:
+            name = _safe_name("skill", skill)
+            src = _safe_join(skills_root, name, "SKILL.md")
+            if not src.is_file():
+                raise CompositionError(f"{tname}: skill {name!r} has no SKILL.md at {src}")
+        sources.append((name, src))
+    for workflow in resolved["workflows"]:
+        name = _safe_name("workflow", workflow)
+        src = _safe_join(workflows_root, name, "SKILL.md")
+        if not src.is_file():
+            raise CompositionError(f"{tname}: workflow {name!r} has no SKILL.md at {src}")
+        sources.append((name, src))
+    for (name, src), ref in zip(sources, [*resolved["skills"], *resolved["workflows"]]):
+        if name in installed:
+            raise CompositionError(f"{tname}: {ref!r} and {installed[name]!r} both install as skills/{name}")
+        installed[name] = str(ref)
+        if resolved.get("workflow_index") is not None:
+            _check_frontmatter_name(tname, ref, name, src)
+    _load_overlays(tname, resolved["overlays"], overlays_root, resolved["workflows"])
 
 
 def _splice_overlays(body: str, workflow: str, tname: str, overlays: list[dict[str, Any]]) -> str:
@@ -4903,7 +5119,7 @@ def _render_coworker(pdir: Path, tname: str, resolved: dict[str, Any],
                      messaging: Optional[str] = None) -> None:
     pdir.mkdir(parents=True, exist_ok=True)
     _write_soul(pdir / "SOUL.md", tname, resolved["identity"],
-                resolved["context"], resolved["invariants"], messaging)
+                resolved["context"], resolved["invariants"], messaging, resolved.get("workflow_index"))
     _write_yaml(pdir / "config.yaml", resolved["config"])
     _write_common(pdir)
     _render_cron_jobs(pdir / "cron", tname, resolved["cron_jobs"])
@@ -4924,7 +5140,7 @@ def _render_coworker(pdir: Path, tname: str, resolved: dict[str, Any],
         (dest / "SKILL.md").write_text(body, encoding="utf-8")
         _copy_skill_files(src.parent, dest, tname, skill)
 
-    overlays = _load_overlays(resolved["overlays"], overlays_root)
+    overlays = _load_overlays(tname, resolved["overlays"], overlays_root, resolved["workflows"])
     for workflow in resolved["workflows"]:
         workflow = _safe_name("workflow", workflow)
         src = _safe_join(workflows_root, workflow, "SKILL.md")
@@ -4963,9 +5179,8 @@ def _copy_skill_files(src_dir: Path, dest: Path, tname: str, skill: str) -> None
             target.write_bytes(path.read_bytes())
 
 
-def _copy_plugin_skill(skills_dir: Path, tname: str, ref: str) -> None:
-    """``<plugin>:<skill>`` copies that plugin's whole ``skills/<skill>/`` dir (scripts
-    included), so the worker gets the script through the ssh skill sync."""
+def _plugin_skill_dir(tname: str, ref: str) -> tuple[str, Path]:
+    """``<plugin>:<skill>`` -> (install name, the plugin's ``skills/<skill>/`` dir), checked."""
     plugin, _, name = ref.partition(_PLUGIN_SKILL_SEP)
     if plugin != _INGRESS_PLUGIN:
         raise CompositionError(f"{tname}: plugin skill {ref!r} — only {_INGRESS_PLUGIN}: skills are supported")
@@ -4973,6 +5188,13 @@ def _copy_plugin_skill(skills_dir: Path, tname: str, ref: str) -> None:
     src_dir = Path(__file__).resolve().parent.parent / plugin / "skills" / name
     if not (src_dir / "SKILL.md").is_file():
         raise CompositionError(f"{tname}: plugin skill {ref!r} has no SKILL.md at {src_dir}")
+    return name, src_dir
+
+
+def _copy_plugin_skill(skills_dir: Path, tname: str, ref: str) -> None:
+    """``<plugin>:<skill>`` copies that plugin's whole ``skills/<skill>/`` dir (scripts
+    included), so the worker gets the script through the ssh skill sync."""
+    name, src_dir = _plugin_skill_dir(tname, ref)
     for src in sorted(src_dir.rglob("*")):
         if not src.is_file() or "__pycache__" in src.parts:
             continue
@@ -5459,9 +5681,17 @@ def compose(spec: str, out: str) -> dict[str, str]:
     # Phase A: resolve every coworker type and the DEFAULT config, then resolve
     # the single fleet-wide session mode ONCE — before rendering any profile.
     resolved_by_type: dict[str, dict[str, Any]] = {}
+    index_required = _workflow_index_required(data)
+    _check_spine_indexes(spines)
     for tname, tinfo in types.items():
         tname = _safe_name("type", tname)
         resolved_by_type[tname] = _resolve_type(tname, tinfo or {}, spines)
+        resolved_by_type[tname]["workflow_index"] = _resolve_workflow_index(
+            tname, resolved_by_type[tname], index_required)
+        _validate_role_sources(tname, resolved_by_type[tname], skills_root, workflows_root, overlays_root)
+        if resolved_by_type[tname]["workflow_index"] is not None:
+            _check_soul_preview(tname, resolved_by_type[tname],
+                                _fleet_messaging_section(tname, data, orchestrator_profile))
     default_config = _deep_merge(_merged_spine_config(spines), data.get("default_config") or {})
     # Optional max-age retention (fleet spec `retention:`), validated before any profile is written.
     retention_policy = _resolve_retention_policy(data)
