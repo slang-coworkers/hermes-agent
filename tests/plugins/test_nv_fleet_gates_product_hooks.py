@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -211,3 +213,92 @@ def test_a_ctx_whose_load_timed_out_stores_nothing(hooks, tmp_path):
     with pytest.raises(RuntimeError):
         hooks.register_product_hook(_Abandoned("owner"), "early_veto", lambda **_: "x")
     assert hooks.registered(_home(tmp_path), "early_veto") is None
+
+
+def test_an_unloaded_ctx_cannot_register_again(hooks, tmp_path):
+    old = _Ctx("owner")
+    hooks.register_product_hook(old, "early_veto", lambda **_: "old")
+    old.unload()
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(old, "early_veto", lambda **_: "stale")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    new = _Ctx("owner")
+    hooks.register_product_hook(new, "early_veto", lambda **_: "new")
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(old, "early_veto", lambda **_: "stale")
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "new"
+
+
+class _HeldCtx(_Ctx):
+    """A ctx whose first on_unload waits for ``release`` and then raises when ``fail`` is set."""
+
+    def __init__(self, plugin_id: str, fail: bool = False):
+        super().__init__(plugin_id)
+        self.entered, self.release, self.fail, self.calls = threading.Event(), threading.Event(), fail, 0
+
+    def on_unload(self, callback):
+        self.calls += 1
+        if self.calls == 1:
+            self.entered.set()
+            assert self.release.wait(10)
+            if self.fail:
+                raise RuntimeError("bind failed")
+        return super().on_unload(callback)
+
+
+def _in_thread(fn, *args):
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn(*args)
+        except Exception as exc:  # noqa: BLE001 - the test inspects it
+            out["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def test_a_concurrent_registration_publishes_only_once_the_ctx_is_bound(hooks, tmp_path):
+    ctx = _HeldCtx("owner", fail=True)
+    first, first_out = _in_thread(hooks.register_product_hook, ctx, "early_veto", lambda **_: "a")
+    assert ctx.entered.wait(10)
+    second, second_out = _in_thread(hooks.register_product_hook, ctx, "policy_veto", lambda **_: "b")
+    time.sleep(0.3)
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None     # not published while the bind is pending
+    ctx.release.set()
+    first.join(10)
+    second.join(10)
+    assert isinstance(first_out.get("error"), RuntimeError)                 # the failed bind stored nothing
+    assert "error" not in second_out                                       # the waiter bound the ctx itself
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.call("policy_veto", home=_home(tmp_path), default=None) == "b"
+    assert len(ctx.unloads) == 1
+    ctx.unload()
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None
+
+
+def test_an_older_load_finishing_late_never_overwrites_a_later_one(hooks, tmp_path):
+    old, new = _HeldCtx("owner"), _Ctx("owner")
+    late, late_out = _in_thread(hooks.register_product_hook, old, "early_veto", lambda **_: "old")
+    assert old.entered.wait(10)
+    hooks.register_product_hook(new, "early_veto", lambda **_: "new")
+    old.release.set()
+    late.join(10)
+    assert isinstance(late_out.get("error"), RuntimeError)
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "new"
+    old.unload()
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "new"
+
+
+def test_registering_from_inside_the_ctx_s_own_binding_is_refused(hooks, tmp_path):
+    class _Reentrant(_Ctx):
+        def on_unload(self, callback):
+            hooks.register_product_hook(self, "policy_veto", lambda **_: "inner")
+            return super().on_unload(callback)
+
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(_Reentrant("owner"), "early_veto", lambda **_: "outer")
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None
