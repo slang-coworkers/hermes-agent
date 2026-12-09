@@ -4643,7 +4643,7 @@ def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optiona
         _write_soul(home / "SOUL.md", tname, resolved["identity"], resolved["context"], resolved["invariants"],
                     messaging, index)
         _write_distribution(home, tname, "SOUL preview")
-        written = (home / "SOUL.md").read_text(encoding="utf-8").strip()
+        written = (home / "SOUL.md").read_text(encoding="utf-8-sig").strip()
         loaded = load_soul_md(home_override=home)
     if loaded != written:
         raise CompositionError(f"{tname}: the SOUL.md loader does not deliver this SOUL.md whole (its injection "
