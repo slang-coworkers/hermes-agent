@@ -6,7 +6,6 @@ import argparse
 import importlib.util
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -252,7 +251,7 @@ def _in_thread(fn, *args):
     def run():
         try:
             out["value"] = fn(*args)
-        except Exception as exc:  # noqa: BLE001 - the test inspects it
+        except BaseException as exc:  # the test inspects it, an interrupt included
             out["error"] = exc
 
     thread = threading.Thread(target=run, daemon=True)
@@ -260,16 +259,34 @@ def _in_thread(fn, *args):
     return thread, out
 
 
-def test_a_concurrent_registration_publishes_only_once_the_ctx_is_bound(hooks, tmp_path):
+def _waits(hooks, monkeypatch) -> threading.Event:
+    """An event set when a registration reaches the registry's wait for another thread's bind."""
+    waiting, real = threading.Event(), hooks._changed.wait
+
+    def wait(timeout=None):
+        waiting.set()  # still under the lock: a reader that sees it runs only once the waiter is waiting
+        return real(timeout)
+
+    monkeypatch.setattr(hooks._changed, "wait", wait)
+    return waiting
+
+
+def test_a_concurrent_registration_publishes_only_once_the_ctx_is_bound(hooks, tmp_path, monkeypatch):
+    waiting = _waits(hooks, monkeypatch)
     ctx = _HeldCtx("owner", fail=True)
     first, first_out = _in_thread(hooks.register_product_hook, ctx, "early_veto", lambda **_: "a")
-    assert ctx.entered.wait(10)
-    second, second_out = _in_thread(hooks.register_product_hook, ctx, "policy_veto", lambda **_: "b")
-    time.sleep(0.3)
-    assert hooks.registered(_home(tmp_path), "policy_veto") is None     # not published while the bind is pending
-    ctx.release.set()
-    first.join(10)
-    second.join(10)
+    second, second_out = None, {}
+    try:
+        assert ctx.entered.wait(10)
+        second, second_out = _in_thread(hooks.register_product_hook, ctx, "policy_veto", lambda **_: "b")
+        assert waiting.wait(10)                                             # it waits for the pending bind
+        assert hooks.registered(_home(tmp_path), "policy_veto") is None     # not published while the bind is pending
+    finally:
+        ctx.release.set()
+        first.join(10)
+        if second is not None:
+            second.join(10)
+    assert not first.is_alive() and not second.is_alive()
     assert isinstance(first_out.get("error"), RuntimeError)                 # the failed bind stored nothing
     assert "error" not in second_out                                       # the waiter bound the ctx itself
     assert hooks.registered(_home(tmp_path), "early_veto") is None
@@ -301,4 +318,134 @@ def test_registering_from_inside_the_ctx_s_own_binding_is_refused(hooks, tmp_pat
     with pytest.raises(RuntimeError):
         hooks.register_product_hook(_Reentrant("owner"), "early_veto", lambda **_: "outer")
     assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.registered(_home(tmp_path), "policy_veto") is None
+
+
+def test_a_retry_after_a_failed_bind_keeps_the_ctx_s_place_behind_a_later_load(hooks, tmp_path, monkeypatch):
+    waiting = _waits(hooks, monkeypatch)
+    old, new = _HeldCtx("owner", fail=True), _Ctx("owner")
+    first, first_out = _in_thread(hooks.register_product_hook, old, "early_veto", lambda **_: "old-1")
+    retry, retry_out = None, {}
+    try:
+        assert old.entered.wait(10)
+        retry, retry_out = _in_thread(hooks.register_product_hook, old, "early_veto", lambda **_: "old-2")
+        assert waiting.wait(10)
+        hooks.register_product_hook(new, "early_veto", lambda **_: "new")   # the later load, while old binds
+    finally:
+        old.release.set()                                                  # old's first bind now fails
+        first.join(10)
+        if retry is not None:
+            retry.join(10)
+    assert not first.is_alive() and not retry.is_alive()
+    assert str(first_out.get("error")) == "bind failed"
+    assert isinstance(retry_out.get("error"), RuntimeError)                 # the retry is still the older load
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "new"
+
+
+def test_a_callback_left_by_a_failed_bind_retires_nothing_a_retry_stored(hooks, tmp_path):
+    class _StoresThenFails(_Ctx):
+        def on_unload(self, callback):
+            super().on_unload(callback)
+            if len(self.unloads) == 1:
+                raise RuntimeError("bind failed after the host kept the callback")
+            return callback
+
+    ctx = _StoresThenFails("owner")
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(ctx, "early_veto", lambda **_: "x")
+    hooks.register_product_hook(ctx, "early_veto", lambda **_: "y")
+    ctx.unloads[0]()                                                       # the failed attempt's callback
+    assert hooks.call("early_veto", home=_home(tmp_path), default=None) == "y"
+    ctx.unloads[1]()
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+
+
+def test_an_unloaded_ctx_cannot_register_in_another_home_either(hooks, tmp_path, monkeypatch):
+    ctx = _Ctx("owner")
+    hooks.register_product_hook(ctx, "early_veto", lambda **_: "x")
+    ctx.unload()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other"))
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(ctx, "early_veto", lambda **_: "stale")
+    assert hooks.registered(str((tmp_path / "other").resolve()), "early_veto") is None
+    assert len(ctx.unloads) == 1                                           # it never got to bind again
+
+
+def test_a_ctx_unloaded_while_it_binds_in_another_home_stores_nothing(hooks, tmp_path, monkeypatch):
+    class _UnloadedMeanwhile(_Ctx):
+        def on_unload(self, callback):
+            for earlier in list(self.unloads):
+                earlier()                                                  # the host unloads it during this bind
+            return super().on_unload(callback)
+
+    ctx = _UnloadedMeanwhile("owner")
+    hooks.register_product_hook(ctx, "early_veto", lambda **_: "x")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other"))
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(ctx, "early_veto", lambda **_: "stale")
+    assert hooks.registered(str((tmp_path / "other").resolve()), "early_veto") is None
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+
+
+def test_an_interrupted_binder_still_wakes_the_registration_waiting_for_it(hooks, tmp_path, monkeypatch):
+    waiting = _waits(hooks, monkeypatch)
+    ctx = _HeldCtx("owner")
+    bound, fired = threading.Event(), []
+    held_on_unload = ctx.on_unload
+
+    def on_unload(callback):
+        result = held_on_unload(callback)
+        bound.set()
+        return result
+
+    ctx.on_unload = on_unload
+    code = hooks.register_product_hook.__code__
+
+    def interrupt(frame, event, arg):  # the binder's first line after on_unload returned raises KeyboardInterrupt
+        if event == "line" and bound.is_set() and not fired:
+            fired.append(True)
+            raise KeyboardInterrupt
+        return interrupt
+
+    def binder():
+        sys.settrace(lambda frame, event, arg: interrupt if frame.f_code is code else None)
+        try:
+            hooks.register_product_hook(ctx, "early_veto", lambda **_: "a")
+        finally:
+            sys.settrace(None)
+
+    first, first_out = _in_thread(binder)
+    second, second_out = None, {}
+    try:
+        assert ctx.entered.wait(10)
+        second, second_out = _in_thread(hooks.register_product_hook, ctx, "policy_veto", lambda **_: "b")
+        assert waiting.wait(10)
+    finally:
+        ctx.release.set()
+        first.join(10)
+        if second is not None:
+            second.join(10)
+    assert fired and isinstance(first_out.get("error"), KeyboardInterrupt)
+    assert not second.is_alive() and "error" not in second_out             # woken, it bound the ctx itself
+    assert hooks.registered(_home(tmp_path), "early_veto") is None
+    assert hooks.call("policy_veto", home=_home(tmp_path), default=None) == "b"
+
+
+def test_an_abandoned_ctx_is_refused_before_anything_else(hooks, tmp_path):
+    class _Abandoned(_Ctx):
+        _load_abandoned = True
+
+    class _AbandonedWhileBinding(_Ctx):
+        def on_unload(self, callback):  # the load timed out during the bind; the host ignores the callback
+            self._load_abandoned = True
+
+    hooks.register_product_hook(_Ctx("other-owner"), "early_veto", lambda **_: None)
+    abandoned = _Abandoned("owner")
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(abandoned, "early_veto", lambda **_: "x")    # held by another owner
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(abandoned, "policy_veto", lambda **_: "x")   # unclaimed
+    assert abandoned.unloads == []                                         # on_unload was never called
+    with pytest.raises(RuntimeError):
+        hooks.register_product_hook(_AbandonedWhileBinding("owner"), "policy_veto", lambda **_: "x")
     assert hooks.registered(_home(tmp_path), "policy_veto") is None
