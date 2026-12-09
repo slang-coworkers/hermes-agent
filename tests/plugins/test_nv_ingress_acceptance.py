@@ -56,6 +56,9 @@ import pytest
 
 import hermes_yaml as yaml
 
+# nv-coworker-compose writes these into every render's managed fragment (compose._SAFETY_PINS_MANAGED).
+_RENDERED_SAFETY_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250}}
+
 from gateway.config import Platform, PlatformConfig
 from hermes_cli.plugins import PluginManager
 from tools.registry import invalidate_check_fn_cache, registry
@@ -1854,6 +1857,9 @@ class _LaneBroker:
             for role in self.roles:
                 (out / role).mkdir(parents=True, exist_ok=True)
                 (out / role / f"policy-{role}.yaml").write_bytes(_render_bytes(role))
+            # The real render's managed fragment carries the two safety pins; the installer reads them back.
+            (out / "managed").mkdir(parents=True, exist_ok=True)
+            (out / "managed" / "config.yaml").write_text(yaml.safe_dump(_RENDERED_SAFETY_PINS), encoding="utf-8")
             return self._done(cmd, kwargs)
         if head == ["hermes", "gateway", "status"]:
             return self._done(cmd, kwargs, out="Gateway is running\n")
