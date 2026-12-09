@@ -22,10 +22,12 @@ Rules:
 - an unknown point is ``ValueError``, a non-callable ``TypeError``;
 - absence is never cached, so a late registration applies from the next call;
 - the unload callback is bound (``ctx.on_unload``, once per ctx and home) before the callable is stored: when
-  binding raises, the error propagates and nothing is stored; a ctx that unloaded, or whose load timed out (it
-  ignores ``on_unload``), gets ``RuntimeError`` and nothing is stored;
+  binding raises, the error propagates and nothing is stored; another registration of the same ctx waits until
+  the bind is done; a ctx that unloaded, or whose load timed out (it ignores ``on_unload``), gets
+  ``RuntimeError`` and nothing is stored, now or later;
 - unload removes the registrations that ctx made for its home and still holds: after a reload, the old ctx's
-  unload leaves the points the new ctx registered in place;
+  unload leaves the points the new ctx registered in place, and an old ctx's registration that finishes after
+  the new ctx's gets ``RuntimeError`` instead of replacing it;
 - ``unregister_product_hooks(ctx)`` removes every registration of the owner for the current home.
 
 A callable is called with keyword arguments only, the point's fields plus ``home``, and must accept ``**kwargs``
@@ -38,10 +40,12 @@ their default path.
 from __future__ import annotations
 
 import argparse
+import itertools
 import logging
 import os
 import sys
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 
@@ -57,20 +61,30 @@ POINTS = VETO_POINTS | frozenset({"tool_result_rewrite", "room_session_kind", "o
 ROOM_KINDS = frozenset({"room", "unknown", "no"})
 
 class _Binding:
-    """One ctx's unload callback for one home. The entries that ctx stores point at it; unload drops exactly those."""
+    """One ctx's unload callback for one home. The entries that ctx stores point at it; unload drops exactly those.
 
-    __slots__ = ("ctx", "live")
+    state: "pending" while ``ctx.on_unload`` runs, "bound" once it returned, "dead" after unload or a failed bind.
+    seq orders the bindings by when their ctx first registered in the home: a newer one is a later load.
+    """
 
-    def __init__(self, ctx: Any):
-        self.ctx = ctx  # held while bound, so id(ctx) in the _bound key stays unique
-        self.live = True
+    __slots__ = ("ctx", "state", "seq", "thread")
+
+    def __init__(self, ctx: Any, seq: int):
+        self.ctx = ctx  # held until dead, so id(ctx) in the _bound key stays unique
+        self.state = "pending"
+        self.seq = seq
+        self.thread = threading.get_ident()
 
 
 _lock = threading.RLock()
+_changed = threading.Condition(_lock)  # a binding left "pending"
+_seq = itertools.count(1)
 # (home, point) -> (owner, callable, the _Binding of the ctx that stored it)
 _hooks: dict[tuple[str, str], tuple[str, Callable[..., Any], _Binding]] = {}
-# (home, id(ctx)) -> that ctx's _Binding while its unload callback for the home is bound
+# (home, id(ctx)) -> that ctx's pending or bound _Binding
 _bound: dict[tuple[str, int], _Binding] = {}
+# (home, id(ctx)) -> a reference to a ctx whose unload ran: it never registers again
+_unloaded: dict[tuple[str, int], Callable[[], Any]] = {}
 _profiles: dict[str, tuple[str, bool]] = {}
 _logged: set[tuple[str, str, str]] = set()
 
@@ -100,6 +114,25 @@ def _refuse_other_owner(home: str, point: str, owner: str) -> None:
             f"{owner!r} cannot register it too")
 
 
+def _is_unloaded(key: tuple[str, int], ctx: Any) -> bool:
+    ref = _unloaded.get(key)
+    if ref is None:
+        return False
+    if ref() is ctx:
+        return True
+    del _unloaded[key]  # that ctx is gone and the id belongs to another object now
+    return False
+
+
+def _remember_unloaded(key: tuple[str, int], ctx: Any) -> None:
+    for stale in [k for k, ref in _unloaded.items() if ref() is None]:
+        del _unloaded[stale]
+    try:
+        _unloaded[key] = weakref.ref(ctx)
+    except TypeError:  # not weak-referenceable: keep it
+        _unloaded[key] = lambda held=ctx: held
+
+
 def register_product_hook(ctx, point: str, fn: Callable[..., Any]) -> None:
     if point not in POINTS:
         raise ValueError(f"unknown nv-fleet-gates product-hook point {point!r}; known: {sorted(POINTS)}")
@@ -110,28 +143,46 @@ def register_product_hook(ctx, point: str, fn: Callable[..., Any]) -> None:
         raise ValueError(f"nv-fleet-gates product hook for {point!r} needs an owner: the ctx has no plugin_id")
     home = _current_home()
     key = (home, id(ctx))
-    with _lock:
-        _refuse_other_owner(home, point, owner)
-        binding = _bound.get(key)
-        fresh = binding is None
-        if fresh:
-            binding = _bound[key] = _Binding(ctx)
+    refused = f"nv-fleet-gates product hook for {point!r}: the ctx was unloaded (or its load was abandoned)"
+    with _changed:
+        while True:
+            if _is_unloaded(key, ctx):
+                raise RuntimeError(refused)
+            _refuse_other_owner(home, point, owner)
+            binding = _bound.get(key)
+            if binding is None:
+                binding = _bound[key] = _Binding(ctx, next(_seq))
+                fresh = True
+                break
+            if binding.state == "bound":
+                fresh = False
+                break
+            if binding.thread == threading.get_ident():
+                raise RuntimeError(f"nv-fleet-gates product hook for {point!r}: registered from inside the ctx's "
+                                   "own on_unload binding")
+            _changed.wait()  # another thread is binding this ctx: publish only once it is bound
     if fresh:
         # Bound before anything is stored, and outside the lock (the host runs unload callbacks under its own
-        # locks). A ctx that cannot take the callback leaves no registration behind.
+        # locks). A ctx that cannot take the callback leaves no registration behind and may try again.
         try:
-            ctx.on_unload(lambda: _unbind(key, binding))
+            ctx.on_unload(lambda: _unload(key, binding))
         except BaseException:
-            _unbind(key, binding)
+            _end(key, binding, unloaded=False)
             raise
-    with _lock:
+        with _changed:
+            if binding.state == "pending":
+                binding.state = "bound"
+            _changed.notify_all()
+    with _changed:
         # A host ctx whose load timed out ignores on_unload: nothing would ever unload what it stores.
-        if getattr(ctx, "_load_abandoned", False) is True and binding.live:
-            _unbind(key, binding)
-        if not binding.live or _bound.get(key) is not binding:
-            raise RuntimeError(f"nv-fleet-gates product hook for {point!r}: the ctx unloaded (or its load was "
-                               f"abandoned) while registering")
+        if getattr(ctx, "_load_abandoned", False) is True:
+            _end(key, binding, unloaded=True)
+        if binding.state != "bound" or _bound.get(key) is not binding:
+            raise RuntimeError(refused)
         _refuse_other_owner(home, point, owner)  # another owner may have taken the point meanwhile
+        held = _hooks.get((home, point))
+        if held is not None and held[2] is not binding and held[2].seq > binding.seq:
+            raise RuntimeError(f"nv-fleet-gates product hook for {point!r}: a later load of {owner!r} holds it")
         _hooks[(home, point)] = (owner, fn, binding)
 
 
@@ -147,16 +198,25 @@ def unregister_product_hooks(ctx) -> int:
     return len(keys)
 
 
-def _unbind(key: tuple[str, int], binding: _Binding) -> int:
-    """The unload callback of one ctx for one home: drops only the entries that ctx stored and still holds."""
-    with _lock:
-        binding.live = False
+def _end(key: tuple[str, int], binding: _Binding, *, unloaded: bool) -> int:
+    """Retire a binding: drop the entries it holds; ``unloaded`` also bars its ctx from registering again."""
+    with _changed:
+        if unloaded and binding.ctx is not None:
+            _remember_unloaded(key, binding.ctx)
+        binding.state = "dead"
+        binding.ctx = None
         keys = [k for k, entry in _hooks.items() if entry[2] is binding]
         for k in keys:
             del _hooks[k]
         if _bound.get(key) is binding:
             del _bound[key]
+        _changed.notify_all()
     return len(keys)
+
+
+def _unload(key: tuple[str, int], binding: _Binding) -> int:
+    """The unload callback of one ctx for one home: drops only the entries that ctx stored and still holds."""
+    return _end(key, binding, unloaded=True)
 
 
 def registered(home: str | os.PathLike, point: str) -> str | None:

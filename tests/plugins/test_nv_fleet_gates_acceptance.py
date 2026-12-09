@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -810,8 +811,10 @@ def test_a_chain_outbound_policy_other_than_null_or_false_turns_outbound_on(tmp_
 
 
 @pytest.mark.parametrize("chain", ["yes", "", True, 1, [], ["outbound_policy"]], ids=repr)
-def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, chain):
+def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, caplog, chain):
     """A chain value that is not a mapping (and not null or false) fails closed, as a malformed outbound_policy
-    does: OUTBOUND stays on, so a card-less push is refused."""
-    directive = _push_refusal(tmp_path, monkeypatch, chain)
+    does: OUTBOUND stays on, so a card-less push is refused, and the bad value is logged."""
+    with caplog.at_level(logging.WARNING):
+        directive = _push_refusal(tmp_path, monkeypatch, chain)
     assert _act(directive) == "block" and NO_CARD in directive["message"]
+    assert any("chain is not a mapping" in r.getMessage() for r in caplog.records)
