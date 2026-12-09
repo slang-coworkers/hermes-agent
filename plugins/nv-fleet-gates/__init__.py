@@ -8,7 +8,7 @@ predicate chain and returns the FIRST match:
       -> early_veto       (product hook; none registered = no check)
       -> SANDBOX          (ISO-F10; inert unless enforce_sandbox)
       -> FLEET-ADMIN      (GOV-F26; orchestrator-only admin tools)
-      -> WIRING unwired   (A2A-F18; wired-only peer messaging)
+      -> WIRING unwired   (A2A-F18; wired-only peer messaging and card hand-offs)
       -> MCP-SCOPE        (GOV-F27; mcp_* absent from the profile's rendered
                            allow-list denied, transport-aware, fail-closed)
       -> CRON-DELIVERY    (off unless cron_delivery_guard: a cron create/update/run
@@ -308,6 +308,117 @@ def _kanban_task() -> str:
         except ImportError:
             task = ""
     return str(task)
+
+
+# Review tools that give the card to another profile (A2A-F18): the hand-off needs a wiring edge like
+# kanban_create(assignee=) does.
+_CARD_HANDOFF_TOOLS = frozenset({"kanban_request_review", "kanban_request_changes"})
+
+
+def _review_caller() -> Optional[str]:
+    """The profile served from the active home: its profile id (``default`` for the root home), else None. A review
+    hand-off checks edges, approvals and the card's claim against this id, never the home's folder name: a root home
+    may have the folder name of a named profile.
+
+    Core names any ``<dir>/profiles/<name>`` home ``<name>``, also one outside the configured root. So the id counts
+    only when it is a live profile of the configured root and that profile's home is the active home; any other home
+    is None, and the gate refuses the hand-off. The checks are core's ``profile_exists`` and ``profile_matches_home``
+    (hermes_cli/profiles.py), made with the published ``hermes_constants`` helpers they use."""
+    from hermes_constants import (PROFILE_ID_RE, get_default_hermes_root, named_profile_is_live,
+                                  profile_name_for_home)
+
+    home = get_hermes_home()
+    name = profile_name_for_home(home)
+    if not name:
+        return None
+    root = get_default_hermes_root()
+    if name == "default":
+        profile_home = root
+    elif PROFILE_ID_RE.match(name) and named_profile_is_live(root / "profiles" / name):
+        profile_home = root / "profiles" / name
+    else:
+        return None
+    try:
+        same = Path(profile_home).expanduser().resolve(strict=False) == Path(home).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    return name if same else None
+
+
+def _holds_card_claim(profile: str, tid: str, board: Optional[str]) -> bool:
+    """True when this execution holds the dispatcher's claim on card ``tid`` on the board the call names: ``tid`` is
+    the owned task (``owned_kanban_task``), and that board has it ``running``, assigned to ``profile``, on this claim
+    lock and on the run id core writes with (tools/kanban_tools.py ``_worker_run_id``).
+
+    Core's write only lands while that run is the card's current run, and every change to the card's review history
+    (a review requested, changes requested) ends the current run. So the history read under the claim is the history
+    core acts on. A bare module-global (like ``_owned_card``) so a test can rebind it; a board error propagates to
+    the gate, which fails closed."""
+    from agent.delegation_context import owned_kanban_task
+    from tools import kanban_tools as kt
+
+    run_id = kt._worker_run_id(tid)
+    lock = (os.environ.get("HERMES_KANBAN_CLAIM_LOCK") or "").strip()
+    if not (profile and tid and owned_kanban_task() == tid and run_id is not None and lock):
+        return False
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.get_task(conn, tid)
+    # Core may store the assignee as written (kanban.default_assignee) and dispatches its canonical id.
+    return (task is not None and task.status == "running" and kb._canonical_assignee(task.assignee or "") == profile
+            and task.current_run_id is not None and str(task.current_run_id) == str(run_id)
+            and (task.claim_lock or "") == lock)
+
+
+def _review_target(canon: str, args: dict) -> tuple[str, Optional[str]]:
+    """(caller, profile the review tool gives the card to): the target is None when the card stays with the caller.
+    Raises ValueError when the call cannot be checked; the gate refuses it with the reason.
+
+    - ``kanban_request_review(reviewer=X)``: core assigns X redacted and canonical (tools/kanban_tools.py
+      ``_redact_opt``, then kanban_db ``_canonical_assignee``).
+    - ``kanban_request_review`` with no reviewer: a re-review goes back to the reviewer of the latest
+      ``changes_requested`` run (kanban_db ``_prior_reviewer``); a first review keeps the assignee.
+    - ``kanban_request_changes``: the card goes back to the implementer of the latest ``review_requested`` event.
+
+    The last two read the card's history, which core reads again when it writes. So the call must hold the card's
+    claim on the board it names (``_holds_card_claim``) before anything is read; a re-review without the claim must
+    name its reviewer. The card is the one core resolves (tools/kanban_tools.py ``_default_task_id``).
+    """
+    caller = _review_caller()
+    if not caller:
+        raise ValueError("this home is not the home of a live profile of this fleet, so the gate cannot tell which "
+                         "profile hands the card over")
+    if canon == "kanban_request_review" and args.get("reviewer"):
+        from agent.redact import redact_sensitive_text
+        from hermes_cli.profiles import normalize_profile_name
+
+        to = normalize_profile_name(redact_sensitive_text(str(args["reviewer"]), force=True))
+        return caller, (None if to == caller else to)
+    from tools import kanban_tools as kt
+
+    board = args.get("board")
+    tid = kt._default_task_id(args.get("task_id")) or ""
+    if not _holds_card_claim(caller, tid, board):
+        if canon == "kanban_request_review":
+            raise ValueError("a re-review with no reviewer goes to the card's last reviewer, and this call does not "
+                             "hold the card's running claim; pass reviewer=<profile> explicitly")
+        raise ValueError("it gives the card back to its implementer, and this call does not hold the card's running "
+                         "claim on this board; only the dispatcher's reviewer for the card can request changes")
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=board) as conn:
+        if canon == "kanban_request_review":
+            to = kb._prior_reviewer(conn, tid)
+        else:
+            event = kb._latest_event(conn, tid, "review_requested")
+            to = kb._json_dict(event["payload"]).get("implementer") if event is not None else None
+    if not isinstance(to, str) or not to.strip():
+        return caller, None
+    to = kb._canonical_assignee(to)
+    return caller, (None if to == caller else to)
 
 
 def _current_profile() -> str:
@@ -848,6 +959,23 @@ def register(ctx) -> None:
             return _approve(f"wire:{frm}:{to}", f"gated edge {frm}->{to} requires human approval")
         return None
 
+    def _review_handoff(canon, args):
+        """A review tool's card hand-off (A2A-F18), as (refusal, approval). Resolved once per call, so the veto and
+        the approval check the same caller, target and edge (``_review_target``)."""
+        try:
+            caller, to = _review_target(canon, args)
+        except ValueError as exc:
+            return _block(f"wired-only: {canon} cannot hand the card over: {exc}"), None
+        if to is None:
+            return None, None
+        edge = _edges_lookup(caller, to, edges_db_path)
+        if edge is None:
+            mates = edges.wired_teammates(edges_db_path, caller)
+            return _block(f"wired-only: {caller} is not wired to {to}; wired teammates: {mates}"), None
+        if edge.get("gated"):
+            return None, _approve(f"wire:{caller}:{to}", f"gated edge {caller}->{to} requires human approval")
+        return None, None
+
     def _host_writer_block(canon, args):
         if _is_orch():
             return None
@@ -1003,7 +1131,11 @@ def register(ctx) -> None:
             blocked = _gates_block(canon, args, session_id)
             if blocked:
                 return blocked
-            return _wiring_approve(canon, args)
+            # A review tool's card hand-off (A2A-F18) last, so the gates above keep their own refusals. Resolved once:
+            # the refusal and the approval check the same caller, target and edge.
+            review_refusal, review_approval = (_review_handoff(canon, args) if canon in _CARD_HANDOFF_TOOLS
+                                               else (None, None))
+            return review_refusal or review_approval or _wiring_approve(canon, args)
         except BaseException:  # a raising pre_tool_call is SWALLOWED by core -> tool proceeds; fail closed
             logger.warning("nv-fleet-gates gate errored; failing closed", exc_info=True)
             return _block("nv-fleet-gates internal error — refusing the call (fail-closed)")
