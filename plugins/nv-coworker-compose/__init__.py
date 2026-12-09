@@ -740,15 +740,18 @@ def _loader_text(raw: bytes) -> Optional[str]:
     return text.replace("\x00", "")
 
 
-def _without_capture_bindings(text: str, *, legacy_only: bool) -> tuple[str, bool]:
+def _without_capture_bindings(text: str, *, legacy_only: bool,
+                              keep_terminators: bool = False) -> tuple[str, frozenset[int]]:
     """*text* without the TOP-LEVEL dotenv bindings of the capture key. The bindings are found in
     the text the loader parses, NULs stripped (its sanitizer strips them first), and cut from
     *text* at the same characters, so a lookalike line inside a quoted multi-line value is data
     and stays, a multi-line binding goes whole, and every other character (NULs included) stays.
-    The blank lines the parser attaches before a binding are kept. With *legacy_only*, only a
-    binding that reads as exactly the line earlier installers wrote (``HERMES_DUMP_REQUESTS=true``
-    on its own line, any line ending; indentation is significant) goes. Returns the text and
-    whether anything was removed."""
+    The blank lines the parser attaches before a binding are kept; with *keep_terminators*, the
+    cut binding's own line terminator stays too (a blank line in its place). With *legacy_only*,
+    only a binding that reads as exactly the line earlier installers wrote
+    (``HERMES_DUMP_REQUESTS=true`` on its own line, any line ending; indentation is significant)
+    goes. Returns the text and the positions, among the file's assignments in order, of the ones
+    removed (empty when nothing was)."""
     import io
 
     from dotenv.parser import parse_stream
@@ -756,10 +759,14 @@ def _without_capture_bindings(text: str, *, legacy_only: bool) -> tuple[str, boo
     clean = text.replace("\x00", "")
     where = [i for i, ch in enumerate(text) if ch != "\x00"]  # index in clean -> index in text
     cuts: list[tuple[int, int]] = []
+    removed: set[int] = set()
     pos = 0
+    index = -1  # position among the assignments (bindings with a key), as the loader lists them
     for binding in parse_stream(io.StringIO(clean)):
         original = binding.original.string
         start, pos = pos, pos + len(original)
+        if binding.key is not None:
+            index += 1
         if binding.key != CAPTURE_KEY:
             continue
         lines = original.splitlines(keepends=True)
@@ -770,7 +777,11 @@ def _without_capture_bindings(text: str, *, legacy_only: bool) -> tuple[str, boo
                                 and lines[blank].rstrip("\r\n") == _LEGACY_CAPTURE_LINE):
             continue
         first = start + sum(len(line) for line in lines[:blank])
-        cuts.append((where[first], where[pos - 1] + 1))
+        end = pos
+        if keep_terminators:
+            end -= 2 if original.endswith("\r\n") else 1 if original.endswith(("\n", "\r")) else 0
+        cuts.append((where[first], where[end - 1] + 1))
+        removed.add(index)
     if pos != len(clean):  # the parser always covers the whole text; refuse rather than guess
         raise CaptureEnvManagedError("cannot map the dotenv parse back onto the .env; refusing to modify it")
     out: list[str] = []
@@ -779,21 +790,87 @@ def _without_capture_bindings(text: str, *, legacy_only: bool) -> tuple[str, boo
         out.append(text[last:lo])
         last = hi
     out.append(text[last:])
-    return "".join(out), bool(cuts)
+    return "".join(out), frozenset(removed)
+
+
+def _shipped_loader_reads(env_path: Path, *contents: bytes) -> list[Optional[list]]:
+    """What the shipped loader reads from a ``.env`` holding each of *contents*: its sanitizer
+    (``_sanitize_env_file_if_needed``), then its parser (``_parse_dotenv_file``), run on private
+    copies in a 0700 directory beside *env_path* that is removed afterwards. None for a content
+    with a UTF-32 BOM: the loader never loads such a file as dotenv."""
+    from hermes_cli.env_loader import _parse_dotenv_file, _sanitize_env_file_if_needed
+
+    stage = tempfile.mkdtemp(dir=str(env_path.parent), prefix=".env_check_")
+    try:
+        os.chmod(stage, 0o700)
+        reads: list[Optional[list]] = []
+        for number, data in enumerate(contents):
+            if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+                reads.append(None)
+                continue
+            copy = Path(stage) / f"{number}.env"
+            fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            _sanitize_env_file_if_needed(copy)
+            reads.append(_parse_dotenv_file(copy))
+        return reads
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _capture_rewrite(env_path: Path, raw: bytes, *, legacy_only: bool, append: bool) -> Optional[bytes]:
+    """*raw* (the active ``.env``'s bytes, in a form the loader loads) with the capture bindings cut
+    (``_without_capture_bindings``) and, with *append*, the canonical ``HERMES_DUMP_REQUESTS=true``
+    added last, in the file's own encoding, BOM and line ending. None when there is nothing to cut
+    and nothing to add. The result must read, through the shipped loader, exactly as the file did
+    without the cut assignments (plus the added one). A cut that changes how the rest reads (e.g. a
+    UTF-16 file whose next line starts with a NUL code unit would start FF FE 00 00, which the
+    loader reads as UTF-32) keeps the cut lines' terminators as blank lines instead. If that does
+    not read right either, raises CaptureEnvManagedError and nothing is written."""
+    decoded = _decode_env_bytes(raw)
+    if decoded is None:
+        raise CaptureEnvManagedError(f"{env_path} is in an encoding Hermes does not load; refusing to modify it")
+    bom, encoding, text = decoded
+    newline = "\r\n" if "\r\n" in text else "\n"
+    before: Optional[list] = None
+    for keep_terminators in (False, True):
+        body, removed = _without_capture_bindings(text, legacy_only=legacy_only, keep_terminators=keep_terminators)
+        if not removed and not append:
+            return None
+        if append:
+            if body and not body.endswith(("\n", "\r")):
+                body += newline
+            body += f"{CAPTURE_KEY}={CAPTURE_VALUE}{newline}"
+        data = bom + body.encode(encoding)
+        if before is None:
+            before, after = _shipped_loader_reads(env_path, raw, data)
+        else:
+            (after,) = _shipped_loader_reads(env_path, data)
+        expected = None if before is None else (
+            [pair for number, pair in enumerate(before) if number not in removed]
+            + ([(CAPTURE_KEY, CAPTURE_VALUE)] if append else []))
+        if after is not None and after == expected:
+            return data
+    if append:
+        raise CaptureEnvManagedError(
+            f"cannot set {CAPTURE_KEY}={CAPTURE_VALUE} in {env_path} without changing how Hermes reads "
+            "its other settings; refusing to modify it")
+    raise CaptureEnvManagedError(
+        f"cannot remove the line {_LEGACY_CAPTURE_LINE} from {env_path} without changing how Hermes reads "
+        "its other settings; while it is there, raw request capture is on for this profile: remove that "
+        "line by hand and re-run onboarding")
 
 
 def _legacy_cleanup_bytes(env_path: Path) -> Optional[bytes]:
     """The active ``.env``'s bytes with every top-level binding that is exactly the line earlier
-    installers wrote removed (``_without_capture_bindings``), every other byte kept (encoding,
-    BOM, line endings), or None when there is none. A file the loader never loads
-    (``_decode_env_bytes`` is None) has nothing to remove."""
+    installers wrote removed, every other byte kept (encoding, BOM, line endings) and every other
+    assignment reading as before (``_capture_rewrite``), or None when there is none. A file the
+    loader never loads (``_decode_env_bytes`` is None) has nothing to remove."""
     raw = env_path.read_bytes()
-    decoded = _decode_env_bytes(raw)
-    if decoded is None:
+    if _decode_env_bytes(raw) is None:
         return None
-    bom, encoding, text = decoded
-    body, removed = _without_capture_bindings(text, legacy_only=True)
-    return bom + body.encode(encoding) if removed else None
+    return _capture_rewrite(env_path, raw, legacy_only=True, append=False)
 
 
 def _env_rewrite_lock(env_path: Path):
@@ -913,20 +990,12 @@ def capture_preflight(profile_home: str | Path, *, enable: bool = False) -> None
 
 
 def _capture_on_bytes(env_path: Path) -> bytes:
-    """The opt-in's file content: every top-level binding of the key removed
-    (``_without_capture_bindings``) and the single canonical ``HERMES_DUMP_REQUESTS=true``
-    appended last, in the file's own encoding, BOM and line ending; every other byte kept.
-    Raises CaptureEnvManagedError for a file the loader never loads."""
+    """The opt-in's file content: every top-level binding of the key removed and the single
+    canonical ``HERMES_DUMP_REQUESTS=true`` added last, in the file's own encoding, BOM and line
+    ending; every other byte kept and every other assignment reading as before
+    (``_capture_rewrite``). Raises CaptureEnvManagedError for a file the loader never loads."""
     raw = env_path.read_bytes() if os.path.lexists(env_path) else b""
-    decoded = _decode_env_bytes(raw)
-    if decoded is None:
-        raise CaptureEnvManagedError(f"{env_path} is in an encoding Hermes does not load; refusing to modify it")
-    bom, encoding, text = decoded
-    body, _removed = _without_capture_bindings(text, legacy_only=False)
-    newline = "\r\n" if "\r\n" in text else "\n"
-    if body and not body.endswith(("\n", "\r")):
-        body += newline
-    return bom + (body + f"{CAPTURE_KEY}={CAPTURE_VALUE}{newline}").encode(encoding)
+    return _capture_rewrite(env_path, raw, legacy_only=False, append=True)
 
 
 def apply_capture_env(profile_home: str | Path, *, enable: bool = False) -> None:
@@ -939,8 +1008,9 @@ def apply_capture_env(profile_home: str | Path, *, enable: bool = False) -> None
     a managed value pinned falsy, or a package-managed install, is surfaced as an explicit
     operator action instead of a silent local override; an unreadable managed policy fails
     closed. The policy decision and the write both hold core's ``.env`` write lock, so a pin
-    published while this run waited for the lock counts. A failed write raises CaptureWriteError:
-    the file is unchanged.
+    published while this run waited for the lock counts. A lock that cannot be taken is no error
+    when a managed scope already enables capture (nothing to write); otherwise it, like a failed
+    write, raises CaptureWriteError: the file is unchanged.
     ``managed_scope.get_managed_dir()`` is ``None`` under pytest, so these guards are inert in
     the hermetic tests unless a test sets ``HERMES_MANAGED_DIR``.
     """
@@ -948,8 +1018,17 @@ def apply_capture_env(profile_home: str | Path, *, enable: bool = False) -> None
         _remove_legacy_capture(profile_home)
         return
     env_path = Path(profile_home) / ".env"
-    try:
-        with _env_rewrite_lock(env_path):
+    unchanged = f"cannot write {env_path}; the file is unchanged, so raw request capture is as it was before this run"
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_env_rewrite_lock(env_path))
+        except OSError as exc:
+            # No lock, so no write. A managed scope that already enables capture needs none (the
+            # same no-op as with the lock); every other outcome needs the write, so it is reported.
+            if not _capture_opt_in_policy(profile_home):
+                return
+            raise CaptureWriteError(unchanged) from exc
+        try:
             if not _capture_opt_in_policy(profile_home):
                 return
             if os.path.lexists(env_path):
@@ -958,10 +1037,8 @@ def apply_capture_env(profile_home: str | Path, *, enable: bool = False) -> None
                     _atomic_rewrite_preserving(env_path, data)
             else:
                 _upsert_env_var(env_path, CAPTURE_KEY, CAPTURE_VALUE)
-    except OSError as exc:
-        raise CaptureWriteError(
-            f"cannot write {env_path}; the file is unchanged, so raw request capture is as it was before this run"
-        ) from exc
+        except OSError as exc:
+            raise CaptureWriteError(unchanged) from exc
 
 WIKI_JOB_NAME = "shared-learnings-wiki-fold"
 _WIKI_FOLD_PROMPT = (

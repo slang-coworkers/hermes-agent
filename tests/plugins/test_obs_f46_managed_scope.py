@@ -700,3 +700,112 @@ def test_opt_in_write_failure_says_the_env_is_unchanged(tmp_path, monkeypatch):
         module.apply_capture_env(str(profile), enable=True)
     assert (profile / ".env").read_bytes() == body
     assert "stays off" not in str(failed.value) and "unchanged" in str(failed.value)
+
+
+# ---- review round 3 (v0.23.6): a cut never changes how the loader reads the rest of the file; the
+# ---- managed no-op needs no lock ------------------------------------------------------------------
+
+def _shipped_load(home, *keys):
+    """What the shipped loader (``load_hermes_dotenv``: its sanitizer, then its parser) sets for
+    ``HERMES_DUMP_REQUESTS`` and *keys* from *home*'s .env, or the error it raises. Leaves
+    ``os.environ`` as it found it."""
+    from hermes_cli.env_loader import load_hermes_dotenv
+
+    names = (CAPTURE_KEY, *keys)
+    saved = {name: os.environ.pop(name, None) for name in (*names, "HERMES_HOME")}
+    os.environ["HERMES_HOME"] = str(home)
+    try:
+        load_hermes_dotenv(hermes_home=str(home), load_external_secrets=False)
+        return tuple(os.environ.get(name) for name in names)
+    except Exception as exc:
+        return f"loader raised {type(exc).__name__}"
+    finally:
+        for name, value in saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+
+@pytest.mark.parametrize("first", ["HERMES_DUMP_\x00REQUESTS=true", f"{CAPTURE_KEY}=true"],
+                         ids=["nul-inside-key", "old-line"])
+def test_default_cleanup_never_leaves_a_utf32_looking_prefix(tmp_path, monkeypatch, first):
+    """In a UTF-16 file, cutting the first line can put the BOM next to a NUL code unit: FF FE 00 00,
+    which the loader reads as UTF-32 and then fails on. The cleanup keeps the cut line's terminator
+    instead, and the shipped loader still reads every other key."""
+    import codecs
+
+    module = _load(tmp_path, monkeypatch)
+    body = codecs.BOM_UTF16_LE + f"{first}\n\x00KEEP=1\n".encode("utf-16-le")
+    untouched = tmp_path / "untouched"
+    cleaned = tmp_path / "cleaned"
+    for home in (untouched, cleaned):
+        home.mkdir()
+        (home / ".env").write_bytes(body)
+    assert _shipped_load(untouched, "KEEP") == ("true", "1")
+    module.capture_preflight(str(cleaned))
+    data = (cleaned / ".env").read_bytes()
+    assert not data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)), data[:4].hex()
+    assert _shipped_load(cleaned, "KEEP") == (None, "1")
+
+
+def test_opt_in_never_leaves_a_utf32_looking_prefix(tmp_path, monkeypatch):
+    """The opt-in cuts the old capture binding the same way: the rest of the file must still read
+    as before, with capture on."""
+    import codecs
+
+    module = _load(tmp_path, monkeypatch)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    (profile / ".env").write_bytes(codecs.BOM_UTF16_LE + f"{CAPTURE_KEY}=false\n\x00KEEP=1\n".encode("utf-16-le"))
+    module.apply_capture_env(str(profile), enable=True)
+    data = (profile / ".env").read_bytes()
+    assert not data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)), data[:4].hex()
+    assert _shipped_load(profile, "KEEP") == ("true", "1")
+
+
+def test_opt_in_with_a_managed_true_needs_no_lock(tmp_path, monkeypatch):
+    """A managed scope that already enables capture makes the opt-in a no-op: nothing is written, so
+    a .env.lock that cannot be taken is no error. Without that managed value the write is needed,
+    and the lock failure is still reported (CaptureWriteError, file unchanged)."""
+    import contextlib
+
+    from hermes_cli import config
+
+    module = _load(tmp_path, monkeypatch)
+    managed = _managed_dir_with(tmp_path, monkeypatch, f"{CAPTURE_KEY}=true\n")
+
+    @contextlib.contextmanager
+    def unavailable_lock(path):
+        raise PermissionError(errno.EACCES, "Permission denied", f"{path}.lock")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(config, "_env_write_lock", unavailable_lock)
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    module.apply_capture_env(str(profile), enable=True)
+    assert not (profile / ".env").exists()
+
+    (managed / ".env").write_text("OTHER=1\n", encoding="utf-8")
+    managed_scope.invalidate_managed_cache()
+    with pytest.raises(module.CaptureWriteError):
+        module.apply_capture_env(str(profile), enable=True)
+    assert not (profile / ".env").exists()
+
+
+def test_a_cut_the_loader_would_read_differently_is_refused(tmp_path, monkeypatch):
+    """When neither the plain cut nor the cut that keeps the line terminator reads, through the
+    loader, as the file did without the capture line, nothing is written: the default refuses
+    (capture is on while the line is there) and so does the opt-in."""
+    module = _load(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "_shipped_loader_reads",
+                        lambda env_path, *contents: [[("READ_AS", str(len(data)))] for data in contents])
+    profile = tmp_path / "prof"
+    profile.mkdir()
+    body = f"KEEP=1\n{CAPTURE_KEY}=true\n".encode()
+    (profile / ".env").write_bytes(body)
+    with pytest.raises(module.CaptureEnvManagedError, match="capture is on"):
+        module.capture_preflight(str(profile))
+    assert (profile / ".env").read_bytes() == body
+    with pytest.raises(module.CaptureEnvManagedError, match="refusing to modify"):
+        module.apply_capture_env(str(profile), enable=True)
+    assert (profile / ".env").read_bytes() == body
