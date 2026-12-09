@@ -4501,7 +4501,7 @@ def _write_soul(path: Path, name: str, identity: Any, context: list[Any], invari
         lines.append("## Invariants")
         lines.extend(f"- {i}" for i in invariants)
         lines.append("")
-    if workflow_index and (workflow_index["rows"] or workflow_index["other_skills"]):
+    if workflow_index is not None:
         lines.extend(_workflow_index_lines(workflow_index))
         lines.append("")
     if messaging:
@@ -4562,9 +4562,7 @@ def _index_entry(tname: str, source: str, workflow: Any, entry: Any) -> tuple[st
     uses = entry["uses"]
     if not isinstance(uses, list) or not all(isinstance(u, str) for u in uses):
         raise CompositionError(f"{where}: 'uses' must be a list of skill names ([] when it uses none)")
-    if len(set(uses)) != len(uses):
-        raise CompositionError(f"{where}: 'uses' names a skill twice")
-    return workflow, _index_when(where, entry["when"]), list(uses)
+    return workflow, _index_when(where, entry["when"]), list(dict.fromkeys(uses))
 
 
 def _index_layer(tname: str, source: str, entries: Any) -> list[tuple[str, str, list[str]]]:
@@ -4617,8 +4615,9 @@ def _resolve_workflow_index(tname: str, resolved: dict[str, Any], required: bool
 
 def _workflow_index_lines(index: dict[str, Any]) -> list[str]:
     if not index["rows"]:
-        return [_WORKFLOW_INDEX_HEADING, "", "This role has no workflow. Its skills: "
-                + ", ".join(f"`{s}`" for s in index["other_skills"]) + "."]
+        skills = ", ".join(f"`{s}`" for s in index["other_skills"])
+        return [_WORKFLOW_INDEX_HEADING, "",
+                f"This role has no workflow. Its skills: {skills}." if skills else "This role has no workflow and no skill."]
     lines = [_WORKFLOW_INDEX_HEADING, "", _WORKFLOW_INDEX_LEAD, ""]
     for row in index["rows"]:
         uses = ", ".join(f"`{u}`" for u in row["uses"]) or "no other skill"
@@ -4633,7 +4632,7 @@ def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optiona
     runtime loader. Its injection scanner blocks a distribution-owned SOUL.md whole and it truncates a long one, so
     an index the loader would not deliver whole is an error here, not a silent gap in the prompt."""
     index = resolved.get("workflow_index")
-    if not index or not (index["rows"] or index["other_skills"]):
+    if index is None:
         return
     from agent.prompt_builder import load_soul_md
 
@@ -5037,7 +5036,7 @@ def _load_overlays(tname: str, names: list[Any], overlays_root: Path, workflows:
         if not isinstance(applies, list) or not applies or not all(isinstance(a, str) for a in applies):
             raise CompositionError(f"{tname}: overlay {name!r}: 'applies-to' must be a non-empty list of role names")
         target = ov.get("target-workflow")
-        if not isinstance(target, str) or not target:
+        if not isinstance(target, str):
             raise CompositionError(f"{tname}: overlay {name!r}: 'target-workflow' must be a workflow name")
         if not isinstance(ov.get("body"), str):
             raise CompositionError(f"{tname}: overlay {name!r}: 'body' must be a string")
