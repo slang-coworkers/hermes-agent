@@ -243,9 +243,12 @@ per-pair layer, gating the stock `message_agent_tool` entry point through the si
   implementer of the last `review_requested` event). The last two take the target from the
   card's history, which core reads again when it writes. So they are checked only for the
   worker that holds the card's running claim on the board the call names; any other caller
-  must name the reviewer, and its `kanban_request_changes` is refused. The caller is the
-  profile id of the home (`default` for the root home), not the home's folder name; a home
-  outside the profile layout cannot hand a card over. An unwired hand-off is refused and the
+  must name the reviewer, and its `kanban_request_changes` is refused. The claim matches the
+  card's assignee by its canonical id, as core dispatches it. The caller is the profile id of
+  the home (`default` for the root home), not the home's folder name, and only when it is a
+  live profile of the fleet whose home is the active home: any other home (a foreign
+  `<dir>/profiles/<name>`, a deleted profile, a home outside the profile layout) cannot hand
+  a card over. An unwired hand-off is refused and the
   card keeps its assignee and status; a gated edge escalates as above. A card that stays with
   the caller needs no edge.
 - **Cross-gateway layer — complementary.** For peering *across* gateways the a2a platform's

@@ -318,10 +318,31 @@ _CARD_HANDOFF_TOOLS = frozenset({"kanban_request_review", "kanban_request_change
 def _review_caller() -> Optional[str]:
     """The profile served from the active home: its profile id (``default`` for the root home), else None. A review
     hand-off checks edges, approvals and the card's claim against this id, never the home's folder name: a root home
-    may have the folder name of a named profile."""
-    from hermes_constants import profile_name_for_home
+    may have the folder name of a named profile.
 
-    return profile_name_for_home(get_hermes_home())
+    Core names any ``<dir>/profiles/<name>`` home ``<name>``, also one outside the configured root. So the id counts
+    only when it is a live profile of the configured root and that profile's home is the active home; any other home
+    is None, and the gate refuses the hand-off. The checks are core's ``profile_exists`` and ``profile_matches_home``
+    (hermes_cli/profiles.py), made with the published ``hermes_constants`` helpers they use."""
+    from hermes_constants import (PROFILE_ID_RE, get_default_hermes_root, named_profile_is_live,
+                                  profile_name_for_home)
+
+    home = get_hermes_home()
+    name = profile_name_for_home(home)
+    if not name:
+        return None
+    root = get_default_hermes_root()
+    if name == "default":
+        profile_home = root
+    elif PROFILE_ID_RE.match(name) and named_profile_is_live(root / "profiles" / name):
+        profile_home = root / "profiles" / name
+    else:
+        return None
+    try:
+        same = Path(profile_home).expanduser().resolve(strict=False) == Path(home).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    return name if same else None
 
 
 def _holds_card_claim(profile: str, tid: str, board: Optional[str]) -> bool:
@@ -345,7 +366,8 @@ def _holds_card_claim(profile: str, tid: str, board: Optional[str]) -> bool:
 
     with kbc.connect_closing(board=board) as conn:
         task = kb.get_task(conn, tid)
-    return (task is not None and task.status == "running" and (task.assignee or "") == profile
+    # Core may store the assignee as written (kanban.default_assignee) and dispatches its canonical id.
+    return (task is not None and task.status == "running" and kb._canonical_assignee(task.assignee or "") == profile
             and task.current_run_id is not None and str(task.current_run_id) == str(run_id)
             and (task.claim_lock or "") == lock)
 
@@ -366,7 +388,8 @@ def _review_target(canon: str, args: dict) -> tuple[str, Optional[str]]:
     """
     caller = _review_caller()
     if not caller:
-        raise ValueError("this home is not a profile home, so the gate cannot tell which profile hands the card over")
+        raise ValueError("this home is not the home of a live profile of this fleet, so the gate cannot tell which "
+                         "profile hands the card over")
     if canon == "kanban_request_review" and args.get("reviewer"):
         from agent.redact import redact_sensitive_text
         from hermes_cli.profiles import normalize_profile_name
