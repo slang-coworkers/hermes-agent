@@ -199,8 +199,9 @@ def test_ac_loop_f37_1(tmp_path, monkeypatch):
     manager, _, _ = _load(tmp_path, monkeypatch)
     _loaded(manager)
     _wire(manager, "add", "worker-a", "orch")            # wired, so only the critique gate is under test
+    _wire(manager, "add", "default", "orch")             # a review hand-off is checked as this root home: default
     msg = {"target": "orch", "message": "[Fix Report] done"}
-    kanban = {"task_id": "t1"}
+    kanban = {"task_id": "t1", "reviewer": "orch"}       # an unclaimed review names its reviewer (A2A-F18)
     assert _act(_gate(manager, "message_agent", msg)) == "block"
     assert _act(_gate(manager, "kanban_request_review", kanban)) == "block"
     _run_critique(monkeypatch, "sess-1")
@@ -452,12 +453,13 @@ _FLEET = {}
 _AS_TOKENS = []
 
 
-def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root=False):
+def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root=False, outside=()):
     """A gateway root with one home per profile under <root>/profiles (and the root home itself, profile
     ``default``, with ``serve_root``), each running nv-fleet-gates over the same wiring store, and an empty board.
     ``_as`` switches the active profile the way a gateway serving several profiles does (a per-turn home override,
     a plugin manager per home). Every named profile here is installed, so core itself accepts each one as a
-    reviewer."""
+    reviewer. Each name in ``outside`` gets a home folder of that name outside any profile layout (``_as`` it as
+    ``outside/<name>``)."""
     import importlib
 
     from hermes_cli import kanban_db as kb
@@ -471,6 +473,7 @@ def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root
     bundled = tmp_path / "empty-bundled"
     bundled.mkdir()
     homes = ([root] if serve_root else []) + [root / "profiles" / p for p in profiles]
+    homes += [tmp_path / "outside" / name for name in outside]
     for home in homes:
         (home / "plugins").mkdir(parents=True)
         shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
@@ -507,7 +510,12 @@ def _as(monkeypatch, profile, tid=None, claim=None):
     from hermes_constants import set_hermes_home_override
 
     _leave_profile()
-    home = _FLEET["root"] if profile == "default" else _FLEET["root"] / "profiles" / profile
+    if profile == "default":
+        home = _FLEET["root"]
+    elif profile.startswith("outside/"):
+        home = _FLEET["root"].parent / profile
+    else:
+        home = _FLEET["root"] / "profiles" / profile
     _AS_TOKENS.append(set_hermes_home_override(home))
     run_id, lock = claim if claim else (None, None)
     for key, value in (("HERMES_KANBAN_TASK", tid), ("HERMES_KANBAN_RUN_ID", run_id),
@@ -662,9 +670,9 @@ def test_a2a_f18_re_review_with_no_reviewer_follows_the_edge(tmp_path, monkeypat
 
 
 def test_a2a_f18_re_review_with_no_reviewer_needs_the_cards_claim(tmp_path, monkeypatch, _home_override):
-    """The history-based re-review target is checked once and read again by core when it writes. A caller that does
-    not hold the card's running claim (a chat turn naming the card) could see the history change in between, so it
-    must name the reviewer; the card stays. Naming it goes through."""
+    """The history-based re-review target is read again by core when it writes. A caller that does not hold the
+    card's running claim (a chat turn naming the card) could see the history change in between, so it must name the
+    reviewer; the card stays. Naming it goes through."""
     _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
     tid = _new_card("worker-a")
     manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
@@ -677,7 +685,7 @@ def test_a2a_f18_re_review_with_no_reviewer_needs_the_cards_claim(tmp_path, monk
     before = _card(tid)
     assert before[:2] == ("worker-a", "ready")
     out = _call("kanban_request_review", task_id=tid, summary="fixed")
-    assert "pass reviewer='worker-c' explicitly" in out.get("error", ""), out
+    assert "pass reviewer=<profile> explicitly" in out.get("error", ""), out
     assert _card(tid) == before
     assert _call("kanban_request_review", task_id=tid, summary="fixed", reviewer="worker-c").get("ok")
     assert _card(tid)[:2] == ("worker-c", "review")
@@ -706,7 +714,7 @@ def test_a2a_f18_request_changes_follows_the_edge(tmp_path, monkeypatch, _home_o
 
 
 def test_a2a_f18_review_handoff_reads_the_board_the_call_names(tmp_path, monkeypatch, _home_override):
-    """The card's history is read on the board the call names (``board=``), the board core writes."""
+    """The card's history and claim are read on the board the call names (``board=``), the board core writes."""
     from hermes_cli.kanban_db_boards import create_board
 
     _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
@@ -716,9 +724,7 @@ def test_a2a_f18_review_handoff_reads_the_board_the_call_names(tmp_path, monkeyp
     _wire(manager, "add", "worker-a", "worker-c")
     _claim(tid, board="side")
     assert _call("kanban_request_review", task_id=tid, board="side", summary="done", reviewer="worker-c").get("ok")
-    _claim(tid, review=True, board="side")
-
-    _as(monkeypatch, "worker-c")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True, board="side"))
     _wire(manager, "remove", "worker-a", "worker-c")
     before = _card(tid, board="side")
     out = _call("kanban_request_changes", task_id=tid, board="side", reason="still failing")
@@ -728,14 +734,14 @@ def test_a2a_f18_review_handoff_reads_the_board_the_call_names(tmp_path, monkeyp
 
 def test_a2a_f18_review_self_is_the_profile_served_here(tmp_path, monkeypatch, _home_override):
     """Only the profile served from this home is "self". A root home whose folder name equals a named profile is
-    still the ``default`` profile: its hand-off to that named profile needs an edge, and naming ``default`` keeps the
-    card."""
+    still the ``default`` profile: its hand-off to that named profile needs an edge from ``default``, and naming
+    ``default`` keeps the card."""
     _review_fleet(tmp_path, monkeypatch, "worker-b", root_name="worker-b", serve_root=True)
     tid, own = _new_card("default"), _new_card("default")
     _as(monkeypatch, "default", tid, _claim(tid))
     before = _card(tid)
     out = _call("kanban_request_review", summary="done", reviewer="worker-b")
-    assert "wired-only: worker-b is not wired to worker-b" in out.get("error", ""), out
+    assert "wired-only: default is not wired to worker-b" in out.get("error", ""), out
     assert _card(tid) == before
 
     _as(monkeypatch, "default", own, _claim(own))
@@ -758,6 +764,128 @@ def test_a2a_f18_review_without_a_hand_off_needs_no_edge(tmp_path, monkeypatch, 
     _as(monkeypatch, "worker-a", own, _claim(own))
     assert _call("kanban_request_review", summary="done", reviewer=" Worker-A ").get("ok")
     assert _card(own)[:2] == ("worker-a", "review")
+
+
+def test_a2a_f18_unclaimed_review_needs_a_named_reviewer(tmp_path, monkeypatch, _home_override):
+    """A review with no reviewer takes its target from the card's history, which core reads again when it writes. So
+    it is checked only under the card's running claim, before the history is read: a first review, or a re-review
+    whose last reviewer is the caller, could find another history by the time core writes. Without the claim the
+    call names its reviewer; the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    first = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a")                # a chat turn naming the card: no claim
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(first)
+    out = _call("kanban_request_review", task_id=first, summary="done")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(first) == before
+
+    own = _new_card("worker-a")                           # last reviewed by worker-a itself
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer="worker-a").get("ok")
+    _as(monkeypatch, "worker-a", own, _claim(own, review=True))
+    assert _call("kanban_request_changes", reason="again").get("ok")
+    _as(monkeypatch, "worker-a")
+    before = _card(own)
+    assert before[:2] == ("worker-a", "ready")
+    out = _call("kanban_request_review", task_id=own, summary="fixed")
+    assert "pass reviewer=<profile> explicitly" in out.get("error", ""), out
+    assert _card(own) == before
+
+
+def test_a2a_f18_review_claim_is_the_claim_on_the_board_the_call_names(tmp_path, monkeypatch, _home_override):
+    """The claim that lets a review tool take its target from history is the claim on the board the call names (the
+    board core writes), not a claim on a card with the same id on another board."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_boards import create_board
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    create_board("side")
+    monkeypatch.setattr(kb, "_new_task_id", lambda: "t_0a0a0a0a")
+    tid = _new_card("worker-a")
+    assert _new_card("worker-a", board="side") == tid
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))    # the claim on the default board
+    _wire(manager, "add", "worker-a", "worker-c")
+    for tool, args in (("kanban_request_review", {"summary": "done"}),
+                       ("kanban_request_changes", {"reason": "again"})):
+        assert _act(_gate(manager, tool, args)) != "block", tool
+        directive = _gate(manager, tool, {**args, "board": "side"})
+        assert _act(directive) == "block" and "does not hold the card's running claim" in directive["message"], (
+            tool, directive)
+
+
+def test_a2a_f18_request_changes_needs_the_cards_claim(tmp_path, monkeypatch, _home_override):
+    """kanban_request_changes takes its target (the implementer) from the card's history, which core reads again when
+    it writes, and core holds the write to the caller's run only for the card's claimed worker. So the call needs
+    the card's running claim, also when the card goes back to the caller itself; without it the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    review_run = _claim(tid, review=True)
+
+    _as(monkeypatch, "worker-c")                          # a chat turn naming the card: not the reviewer's run
+    before = _card(tid)
+    assert before[:2] == ("worker-c", "running")
+    out = _call("kanban_request_changes", task_id=tid, reason="still failing")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(tid) == before
+    _as(monkeypatch, "worker-c", tid, review_run)
+    assert _call("kanban_request_changes", reason="still failing").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+
+    own = _new_card("worker-a")                           # implemented and reviewed by worker-a
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer="worker-a").get("ok")
+    review_run = _claim(own, review=True)
+    _as(monkeypatch, "worker-a")
+    before = _card(own)
+    out = _call("kanban_request_changes", task_id=own, reason="again")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(own) == before
+    _as(monkeypatch, "worker-a", own, review_run)
+    assert _call("kanban_request_changes", reason="again").get("ok")
+    assert _card(own)[:2] == ("worker-a", "ready")
+
+
+def test_a2a_f18_review_caller_is_the_profile_id_of_this_home(tmp_path, monkeypatch, _home_override):
+    """A review hand-off is checked as the profile id served from this home (``default`` for the root home): its
+    edge, its approval key and the card's claim. Never the home's folder name: a root home in a folder named like a
+    named profile does not use that profile's edges, and an edge stored for ``default`` serves it. A home outside the
+    profile layout has no profile id, so its review hand-offs are refused, whatever edge its folder name has."""
+    _review_fleet(tmp_path, monkeypatch, "worker-b", "worker-c", root_name="worker-b", serve_root=True,
+                  outside=("worker-a",))
+    tid = _new_card("default")
+    manager = _as(monkeypatch, "default", tid, _claim(tid))
+    _wire(manager, "add", "worker-b", "worker-c")         # the named profile's edge, not the root's
+    before = _card(tid)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "wired-only: default is not wired to worker-c" in out.get("error", ""), out
+    assert _card(tid) == before
+
+    _wire(manager, "add", "default", "worker-c", "--gated")
+    directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": "worker-c"})
+    assert _act(directive) == "approve" and directive.get("rule_key") == "wire:default:worker-c", directive
+    _wire(manager, "remove", "default", "worker-c")
+    _wire(manager, "add", "default", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="fix it").get("ok")
+    assert _card(tid)[:2] == ("default", "ready")
+    _as(monkeypatch, "default", tid, _claim(tid))         # the root's claim on its card: a re-review goes through
+    assert _call("kanban_request_review", summary="fixed").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+    other = _new_card("worker-a")
+    outside = _as(monkeypatch, "outside/worker-a", other, _claim(other))
+    _wire(outside, "add", "worker-a", "worker-c")
+    before = _card(other)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "this home is not a profile home" in out.get("error", ""), out
+    assert _card(other) == before
 
 
 # --------------------------------------------------------------------------- #
