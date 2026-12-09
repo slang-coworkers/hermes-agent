@@ -459,8 +459,8 @@ def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root
     ``default``, with ``serve_root``), each running nv-fleet-gates over the same wiring store, and an empty board.
     ``_as`` switches the active profile the way a gateway serving several profiles does (a per-turn home override,
     a plugin manager per home). Every named profile here is installed, so core itself accepts each one as a
-    reviewer. Each name in ``outside`` gets a home folder of that name outside any profile layout (``_as`` it as
-    ``outside/<name>``)."""
+    reviewer. Each name in ``outside`` gets a home folder of that name under <tmp>/outside, outside the gateway
+    root (``_as`` it as ``outside/<name>``)."""
     import importlib
 
     from hermes_cli import kanban_db as kb
@@ -885,8 +885,68 @@ def test_a2a_f18_review_caller_is_the_profile_id_of_this_home(tmp_path, monkeypa
     _wire(outside, "add", "worker-a", "worker-c")
     before = _card(other)
     out = _call("kanban_request_review", summary="done", reviewer="worker-c")
-    assert "this home is not a profile home" in out.get("error", ""), out
+    assert "this home is not the home of a live profile of this fleet" in out.get("error", ""), out
     assert _card(other) == before
+
+
+def test_a2a_f18_review_caller_is_a_live_profile_home_of_this_fleet(tmp_path, monkeypatch, _home_override):
+    """Core names any <dir>/profiles/<name> home <name>, also one outside the gateway root. A review hand-off counts
+    that id only when it is a live profile of this fleet and its home is the active home. So a foreign
+    <dir>/profiles/worker-a home cannot use worker-a's edges, and a home still served after its profile was deleted
+    cannot use its own; the call is refused and the card stays. The fleet's own worker-a home is the control."""
+    from hermes_cli.profiles import profile_exists, profile_matches_home
+    from hermes_constants import mark_named_profile_deleted
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-b", "worker-c", outside=("profiles/worker-a",))
+    root = _FLEET["root"]
+    assert not profile_matches_home("worker-a", tmp_path / "outside" / "profiles" / "worker-a")   # core agrees
+    assert profile_matches_home("worker-a", root / "profiles" / "worker-a")
+    manager = _as(monkeypatch, "worker-a")
+    _wire(manager, "add", "worker-a", "worker-c")
+    _wire(manager, "add", "worker-b", "worker-c")
+    tid = _new_card("worker-a")
+
+    for home in ("outside/profiles/worker-a", "worker-b"):
+        _as(monkeypatch, home)
+        if home == "worker-b":                            # deleted while its home is still served
+            mark_named_profile_deleted(root / "profiles" / "worker-b")
+            assert not profile_exists("worker-b")         # core agrees
+        before = _card(tid)
+        for tool, args in (("kanban_request_review", {"summary": "done", "reviewer": "worker-c"}),
+                           ("kanban_request_changes", {"reason": "again"})):
+            out = _call(tool, task_id=tid, **args)
+            refusals = ["this home is not the home of a live profile of this fleet"]
+            if home == "worker-b":                        # newer core refuses to serve a deleted home itself
+                refusals.append("refusing the call (fail-closed)")
+            assert any(r in out.get("error", "") for r in refusals), (home, out)
+            assert _card(tid) == before, home
+
+    _as(monkeypatch, "worker-a")
+    assert _call("kanban_request_review", task_id=tid, summary="done", reviewer="worker-c").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_claim_holds_for_an_assignee_stored_as_written(tmp_path, monkeypatch, _home_override):
+    """Core can store a card's assignee as written (``kanban.default_assignee`` = "Worker-A"), keep it when it claims
+    the card, and run the worker as worker-a. That worker holds the card's claim: its first review with no reviewer
+    keeps the card and goes through."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    try:                                                  # core's kanban.default_assignee write
+        from hermes_cli.kanban_db_default_assignee import apply_default_assignee
+    except ImportError:
+        from hermes_cli.kanban_db_dispatch import _apply_default_assignee as apply_default_assignee
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="feature")
+        assert apply_default_assignee(conn, tid, "Worker-A", dry_run=False)
+    claim = _claim(tid)
+    assert _card(tid)[:2] == ("Worker-A", "running")
+    _as(monkeypatch, "worker-a", tid, claim)
+    out = _call("kanban_request_review", summary="done")
+    assert out.get("ok"), out
+    assert _card(tid)[1] == "review"
 
 
 # --------------------------------------------------------------------------- #
