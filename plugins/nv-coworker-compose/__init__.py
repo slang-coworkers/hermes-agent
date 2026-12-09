@@ -1414,6 +1414,7 @@ def _managed_floor_refusal() -> Optional[str]:
     try:
         reason = managed_policy_refusal()
     except Exception as exc:  # the check itself failed: refuse, never fail open
+        logger.warning("nv-coworker-compose: managed fragment check failed", exc_info=True)
         reason = f"the managed fragment check failed ({type(exc).__name__}: {exc})"
     if reason is None:
         return None

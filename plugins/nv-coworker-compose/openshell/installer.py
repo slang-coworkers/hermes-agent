@@ -2168,7 +2168,8 @@ def _verify_managed_floor() -> None:
         from hermes_cli.managed_scope import invalidate_managed_cache
         invalidate_managed_cache()
         reason = _load_compose().managed_policy_refusal(require_pins=True)
-    except Exception as exc:
+    except Exception as exc:  # fail closed: a check that cannot run fails the install
+        logger.warning("managed fragment read-back failed", exc_info=True)
         reason = f"the check failed ({type(exc).__name__}: {exc})"
     if reason:
         raise ValueError(f"managed fragment written but not in force: {reason}")

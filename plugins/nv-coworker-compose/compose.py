@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import shlex
@@ -40,6 +41,7 @@ def _load_yaml_compat():
 
 
 yaml = _load_yaml_compat()
+_logger = logging.getLogger(__name__)
 
 # Spec-controlled names become directory/file components and profile names.
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -3629,7 +3631,7 @@ def managed_policy_refusal(*, require_pins: bool = False) -> Optional[str]:
             return "no managed dir resolves" if require_pins else None
         path = managed_dir / "config.yaml"
         try:
-            path.stat()
+            path.stat()  # config-reader: ok — the managed scope file (not a profile's user layer), as managed_scope stats it
         except FileNotFoundError:
             return f"no managed fragment at {path}" if require_pins else None
         backend = get_config_backend()
@@ -3637,8 +3639,10 @@ def managed_policy_refusal(*, require_pins: bool = False) -> Optional[str]:
             return (f"the config backend {getattr(backend, 'name', type(backend).__name__)!r} does not "
                     f"apply the managed fragment {path}")
         loaded = managed_scope.load_managed_config(strict=True)
-        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
-    except Exception as exc:
+        # Core reads a non-mapping document as an empty fragment; the raw parse tells the two apart.
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))  # config-reader: ok — the managed scope file, re-read only to see a non-mapping document core drops
+    except Exception as exc:  # fail closed: any failure to read the fragment is a refusal, with the traceback logged
+        _logger.warning("managed fragment check failed", exc_info=True)
         return f"the managed fragment cannot be read or parsed by this user ({type(exc).__name__}: {exc})"
     if raw is not None and not isinstance(raw, dict):
         return f"the managed fragment {path} is not a mapping"
