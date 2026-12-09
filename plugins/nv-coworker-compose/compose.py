@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shlex
@@ -4627,17 +4628,34 @@ def _workflow_index_lines(index: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _soul_char_cap(tname: str, config: dict[str, Any]) -> int:
+    """The longest SOUL.md the runtime loader keeps whole for this role on any model: the role config's
+    ``context_file_max_chars`` when it sets one the loader uses (a number over 0), else the loader's floor (its
+    window-based cap is never lower). The preview's own load reads the compose host's config.yaml, not the role's,
+    so it cannot stand in for this limit."""
+    from agent.prompt_builder import CONTEXT_FILE_MAX_CHARS
+
+    val = config.get("context_file_max_chars")
+    if not (isinstance(val, (int, float)) and val > 0):
+        return CONTEXT_FILE_MAX_CHARS
+    if isinstance(val, float) and not math.isfinite(val):
+        raise CompositionError(f"{tname}: context_file_max_chars must be a finite number, got {val!r}")
+    return int(val)
+
+
 def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optional[str]) -> None:
     """Phase A: write this role's SOUL.md (with its distribution manifest) to a scratch dir and load it with the
     runtime loader. Its injection scanner blocks a distribution-owned SOUL.md whole, it truncates a long one and it
     strips a legacy messaging section, so the loaded text must be the written file, whole and unchanged: anything
     else is an error here, not a silent gap in the prompt. (An exact match, not a search for the index text: a copy
-    of that text elsewhere in the file must not stand in for a section the loader dropped.)"""
+    of that text elsewhere in the file must not stand in for a section the loader dropped.) The file must also fit
+    the role's own cap (_soul_char_cap): the scratch load truncates by the compose host's config, not the role's."""
     index = resolved.get("workflow_index")
     if index is None:
         return
     from agent.prompt_builder import load_soul_md
 
+    cap = _soul_char_cap(tname, resolved["config"])
     with tempfile.TemporaryDirectory() as scratch:
         home = Path(scratch)
         _write_soul(home / "SOUL.md", tname, resolved["identity"], resolved["context"], resolved["invariants"],
@@ -4645,6 +4663,10 @@ def _check_soul_preview(tname: str, resolved: dict[str, Any], messaging: Optiona
         _write_distribution(home, tname, "SOUL preview")
         written = (home / "SOUL.md").read_text(encoding="utf-8-sig").strip()
         loaded = load_soul_md(home_override=home)
+    if len(written) > cap:
+        raise CompositionError(f"{tname}: SOUL.md is {len(written)} characters, over the {cap} the runtime loader "
+                               f"keeps whole for this role (its config's context_file_max_chars, else the loader's "
+                               f"floor); shorten it")
     if loaded != written:
         raise CompositionError(f"{tname}: the SOUL.md loader does not deliver this SOUL.md whole (its injection "
                                f"scanner blocked it, it was truncated or a section was stripped); shorten or reword it")
