@@ -178,6 +178,23 @@ _GOV_APPROVALS_MANAGED: dict[str, Any] = {
     "security.approval.transport_fallback": "deny",
 }
 
+# Two safety pins, written into the same managed fragment, so managed-wins makes them
+# hold on every profile. Both only tighten.
+#  - security.allow_lazy_installs: false. Since v0.23.2 the default-plugin pass
+#    installs the catalog's `default: true` plugins (read from the live upstream
+#    catalog) into every profile, and pm installs on demand. Nothing is fetched while
+#    this is off (hermes_cli/default_plugins.py fetch_policy, pm/install.py
+#    lazy_installs_allowed).
+#  - delegation.max_iterations: 250. The step cap of every subagent
+#    (agent/subagents/spawn.py takes only the config value, never a caller's).
+#    Hermes' default is 250 now; upstream v1.0.0 removes it. A profile that declares
+#    a lower cap is refused (_refuse_raised_delegation_cap): the managed 250 would
+#    raise it.
+_SAFETY_PINS_MANAGED: dict[str, Any] = {
+    "security.allow_lazy_installs": False,
+    "delegation.max_iterations": 250,
+}
+
 # Reserved sibling directory under out_root for the managed fragment. A coworker
 # type named 'managed' is rejected so its profile dir cannot collide with it.
 _MANAGED_FRAGMENT_DIR = "managed"
@@ -3534,11 +3551,24 @@ def _enforce_deny_floor(config: dict[str, Any]) -> None:
     approvals["deny"] = list(_GOV_APPROVALS_DENY_FLOOR)
 
 
+def _refuse_raised_delegation_cap(config: dict[str, Any], profile: str) -> None:
+    """Refuse a profile whose ``delegation.max_iterations`` is an int below the managed
+    cap: the managed fragment wins at load, so it would raise that profile's cap. A
+    higher, null or absent cap is left as it is; the managed cap keeps or lowers it."""
+    cap = _get_dotted(config, "delegation.max_iterations")
+    pinned = _SAFETY_PINS_MANAGED["delegation.max_iterations"]
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap < pinned:
+        raise CompositionError(
+            f"{profile}: delegation.max_iterations {cap} is below the managed cap {pinned}, "
+            f"which wins at load and would raise it; drop the per-profile cap")
+
+
 def _build_managed_fragment(profile_roles: dict[str, str],
                             expected_ssh_host: Optional[dict[str, str]] = None,
                             *, disable_install_scan: bool = False) -> dict[str, Any]:
     """Build the machine-wide managed-scope fragment: the eight fleet-uniform
-    approval keys (GOV-F23) plus the FLEET-F62 fleet role map. The operator installs
+    approval keys (GOV-F23), the two safety pins (_SAFETY_PINS_MANAGED) and the
+    FLEET-F62 fleet role map. The operator installs
     this one file to ``$HERMES_MANAGED_DIR/config.yaml`` (else
     ``/etc/hermes/config.yaml``); native ``_load_config_impl`` deep-merges it
     (managed-wins) onto every profile.
@@ -3562,7 +3592,7 @@ def _build_managed_fragment(profile_roles: dict[str, str],
     fleet (plain-host/container, and an openshell fleet outside that lane) leaves the flag
     unset so scanning stays ON."""
     fragment: dict[str, Any] = {}
-    for dotted, value in _GOV_APPROVALS_MANAGED.items():
+    for dotted, value in (*_GOV_APPROVALS_MANAGED.items(), *_SAFETY_PINS_MANAGED.items()):
         _set_dotted(fragment, dotted, value)
     _set_dotted(fragment, f"{_FLEET_GATES_SETTINGS}.profile_roles", dict(profile_roles))
     if expected_ssh_host:
@@ -5602,6 +5632,12 @@ def compose(spec: str, out: str) -> dict[str, str]:
             _forbid_bridge_no_proxy(presolved["config"], pname)
             if openshell_trust is not None:
                 _validate_openshell_trust_profile(presolved["config"], pname)
+
+    # Safety pins: a declared subagent cap the managed one would raise is refused here,
+    # before Phase B writes anything.
+    for pname, pconfig in [*((t, r["config"]) for t, r in resolved_by_type.items()),
+                           (default_profile, default_config)]:
+        _refuse_raised_delegation_cap(pconfig, pname)
 
     # Shared-learnings clone (MEM-F43) — enforced per coworker type below, never on
     # the DEFAULT/multiplexer gateway root. Mount composition (ISO-F13) owns each

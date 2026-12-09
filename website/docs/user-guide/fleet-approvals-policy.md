@@ -92,6 +92,17 @@ rendered profile config (the disjoint split), emptied `approvals` /
 `security.approval` / `security` mappings pruned so no empty dict is written and an
 unrelated `security.*` sibling survives.
 
+The fragment also carries two safety pins. They are not approval keys and are not
+stripped from profile configs; the managed value wins at load:
+
+| key | rendered value | why |
+|---|---|---|
+| `security.allow_lazy_installs` | `false` | Since v0.23.2 the default-plugin pass installs the catalog's `default: true` plugins (read from the live upstream catalog) into every profile, and pm installs on demand. Nothing is fetched while this is off. |
+| `delegation.max_iterations` | `250` | The step cap of every subagent. It is Hermes' default now; upstream v1.0.0 removes it. A profile that declares a lower cap is refused at render, because the managed 250 would raise it. |
+
+Unlike the eight keys, `allow_lazy_installs: false` is not the stock default, so it
+holds only where the fragment is installed.
+
 ### 2. `command_allowlist` (per-role passthrough) + `approvals.deny` (render-enforced floor)
 
 Each profile config carries two per-profile keys — one a spec passthrough, one a
