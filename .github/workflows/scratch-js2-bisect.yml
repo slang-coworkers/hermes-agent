@@ -12,11 +12,11 @@ permissions:
 
 jobs:
   probe:
-    name: bisect (file ${{ matrix.group }})
+    name: bisect (${{ matrix.group }})
     strategy:
       fail-fast: false
       matrix:
-        group: ['57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70']
+        group: [probe-after-65, probe-alone, sidebar-after-65-x3]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -53,22 +53,14 @@ jobs:
           nproc
           free -g
           node -e 'console.log("availableParallelism", require("os").availableParallelism())'
-      - name: Predecessors then chat-sidebar, one worker
+      - name: Worker state after terminal-drop
         working-directory: apps/desktop
         run: |
+          T=src/app/right-sidebar/terminal/terminal-drop.test.ts
+          P=src/zz-scratch/worker-state-probe.test.tsx
+          C=src/app/chat/sidebar/chat-sidebar.integration.test.tsx
           case "${{ matrix.group }}" in
-            all) L=$(sed -n '1,82p' ../../.github/scratch-js2/pre.txt) ;;
-            G1) L=$(sed -n '1,14p' ../../.github/scratch-js2/pre.txt) ;;
-            G2) L=$(sed -n '15,28p' ../../.github/scratch-js2/pre.txt) ;;
-            G3) L=$(sed -n '29,42p' ../../.github/scratch-js2/pre.txt) ;;
-            G4) L=$(sed -n '43,56p' ../../.github/scratch-js2/pre.txt) ;;
-            G5) L=$(sed -n '57,70p' ../../.github/scratch-js2/pre.txt) ;;
-            G6) L=$(sed -n '71,82p' ../../.github/scratch-js2/pre.txt) ;;
-            none) L="" ;;
-            *) L=$(sed -n "${{ matrix.group }}p" ../../.github/scratch-js2/pre.txt) ;;
+            probe-after-65) pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$P" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'WORKER-STATE|^ (✓|❯|×) +ui' ;;
+            probe-alone) pnpm exec vitest run --project ui --maxWorkers=1 "$P" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'WORKER-STATE|^ (✓|❯|×) +ui' ;;
+            sidebar-after-65-x3) for i in 1 2 3; do pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$C" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E -A1 '(✓|❯|×) +ui +src/app/chat/sidebar/chat-sidebar' | sed "s/^/  run$i /"; done ;;
           esac
-          echo "files: $(echo $L | wc -w) predecessors"
-          pnpm exec vitest run --project ui --maxWorkers=1 --logHeapUsage $L src/app/chat/sidebar/chat-sidebar.integration.test.tsx > "$RUNNER_TEMP/b.log" 2>&1 || echo "vitest exit $?"
-          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E '^ (✓|❯|×) +ui +src/' | awk '{print NR": "$0}' | tail -6
-          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E -A8 '(✓|❯) +ui +src/app/chat/sidebar/chat-sidebar.integration' || true
-          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E 'Test Files|Duration' || true
