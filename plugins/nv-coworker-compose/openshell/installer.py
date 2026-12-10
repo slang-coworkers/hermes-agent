@@ -298,6 +298,16 @@ def _require_home() -> Path:
     raise ValueError("HERMES_HOME is not set; the installer refuses to resolve paths to the wrong home")
 
 
+def _home_file(home: Any, name: str) -> Path:
+    """home/name with every link resolved, refused (ValueError) unless that real path stays inside the real
+    profile home: a planted link must never send the installer's read or write outside the home. Fail closed."""
+    root = os.path.realpath(home)
+    target = os.path.realpath(os.path.join(root, name))
+    if target == root or os.path.commonpath([root, target]) != root:
+        raise ValueError(f"{name} does not resolve inside the profile home; refusing to read or write it")
+    return Path(target)
+
+
 def _managed_dir() -> Optional[str]:
     """The managed-config dir, via Hermes's resolver (``HERMES_MANAGED_DIR`` then the
     POSIX ``/etc/hermes`` default, existence-gated) when importable, else the env var.
@@ -2104,8 +2114,8 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         parker = ctx.get("parker")
         if parker is None:
             raise ValueError("non-fleet profiles cannot be parked: apply() was given no park dispatcher")
+        record = _home_file(home, _PARKED_RECORD)  # checked before any profile is parked
         parked = parker(list((step.data or {}).get("roster") or []))
-        record = home / _PARKED_RECORD
         listed = record.read_text(encoding="utf-8-sig").split() if record.exists() else []
         new = [name for name in parked if name not in listed]
         if new:
