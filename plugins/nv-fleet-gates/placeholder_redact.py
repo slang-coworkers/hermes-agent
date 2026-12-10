@@ -66,12 +66,12 @@ def _may_hold_candidate(text: str) -> bool:
 _logged = False
 
 
-def _log_once() -> None:
+def _log_once(exc: BaseException) -> None:
     global _logged
     if not _logged:
         _logged = True
         logger.warning("nv-fleet-gates placeholder redaction failed; text passed through unchanged",
-                       exc_info=True)
+                       exc_info=exc)
 
 
 def redact_count(text):
@@ -80,9 +80,9 @@ def redact_count(text):
         if not isinstance(text, str) or not text or not _may_hold_candidate(text):
             return text, 0
         return _CANDIDATE.subn(REPLACEMENT, text)
-    except Exception:
+    except Exception as exc:
         logger.debug("placeholder redaction failed", exc_info=True)
-        _log_once()
+        _log_once(exc)
         return text, 0
 
 
