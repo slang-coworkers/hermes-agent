@@ -259,7 +259,8 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     assert _installed(_only(f"{gates}.expected_ssh_host")) is False  # no expected_ssh_host
     assert _installed(_only(f"{gates}.expected_ssh_host", {**hosts, served[0]: "old-host"})) is False  # a stale host
     assert _installed(_only("approvals.mode")) is False            # approval floor: no approvals.mode
-    assert _installed(_only("security.approval")) is False         # approval floor: no approval transport
+    assert _installed(_only("security.approval")) is False         # approval floor: no approval mapping
+    assert _installed(_only("security.approval.transport")) is False  # approval floor: no approval transport
     assert _installed(_only("plugins.scan_on_install")) is False   # no §D6 scan guard (F64-P2)
     assert _installed(_only("plugins.scan_on_install", True)) is False  # the scan guard switched on
     pre_pin = _full()
