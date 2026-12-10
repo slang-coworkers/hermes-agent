@@ -48,8 +48,11 @@ def _compose_of(loaded):
     return sys.modules[f"{loaded.module.__name__}.compose"]
 
 
-def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_dir: Path | None = None):
-    """``_load``, also returning the PluginManager. ``managed_dir`` is HERMES_MANAGED_DIR while register() runs."""
+def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_dir: Path | None = None,
+                       owner: list | None = None):
+    """``_load``, also returning the PluginManager. ``managed_dir`` is HERMES_MANAGED_DIR while register() runs.
+    ``owner``: the caller's list of managers to unload at teardown; the manager joins it as soon as it exists, before
+    discovery, so a load that fails after the package import is still the caller's to purge and unload."""
     home = tmp_path / "hermes-home"
     (home / "plugins").mkdir(parents=True)
     shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
@@ -63,6 +66,8 @@ def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_
     if managed_dir is not None:
         monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
     manager = PluginManager()
+    if owner is not None:
+        owner.append(manager)
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]
     assert loaded.enabled is True and loaded.module is not None, getattr(loaded, "error", None)
@@ -392,6 +397,7 @@ def _installer():
 
 def _rendered_fragment() -> dict:
     return {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": CAP},
+            "dashboard": {"sessions": "legacy"},
             "plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": {"builder": "worker"}}}}}}
 
 
@@ -512,6 +518,9 @@ def test_a_reinstall_of_a_box_installed_before_the_pins_writes_them(box):
     assert any(step.tag == "managed_write" for step in inst.build_plan(state, str(spec_path), "a" * 40))
     old["security"]["allow_lazy_installs"] = False
     old["delegation"] = {"max_iterations": CAP}
+    (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
+    assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is False  # v1.0.0 pin still missing
+    old["dashboard"] = {"sessions": "legacy"}
     (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
     assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is True
 
@@ -762,7 +771,7 @@ def test_r2_6_phase_a_still_runs_a_valid_install(tmp_path, monkeypatch):
 
 
 def _installed_box(box) -> tuple:
-    """A box installed before the floor marker existed: the OSH-F64 spec's fleet fragment with both pins in place."""
+    """A box installed before the floor marker existed: the OSH-F64 spec's fleet fragment with every pin in place."""
     inst, ctx, home, managed = box
     (home / "plugins").mkdir(exist_ok=True)
     spec_path = ROOT / "tests" / "e2e-scenarios" / "OSH-F64" / "spec" / "coworker-types.yaml"
@@ -770,7 +779,7 @@ def _installed_box(box) -> tuple:
     roles, hosts = inst._managed_fleet_maps(spec)
     frag = {"approvals": {"mode": "smart"}, "security": {"approval": {"transport": "builtin"},
                                                          "allow_lazy_installs": False},
-            "delegation": {"max_iterations": CAP},
+            "delegation": {"max_iterations": CAP}, "dashboard": {"sessions": "legacy"},
             "plugins": {"scan_on_install": False,
                         "entries": {"nv-fleet-gates": {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}
     (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")

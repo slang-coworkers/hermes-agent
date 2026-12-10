@@ -478,10 +478,11 @@ def _managed_expected_ssh_host():
     return hosts
 
 
-# The two safety pins nv-coworker-compose renders into the managed fragment (its _SAFETY_PINS_MANAGED) and the
+# The safety pins nv-coworker-compose renders into the managed fragment (its _SAFETY_PINS_MANAGED) and the
 # marker its fleet installer writes into the Hermes root once that fragment is in force (its MANAGED_FLOOR_MARKER).
 # Stated here because the plugins load apart; a test keeps the copies equal.
-_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250}
+_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250,
+                "dashboard.sessions": "legacy"}
 _FLOOR_MARKER = ".nv-fleet-managed-floor"
 
 

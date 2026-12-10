@@ -192,9 +192,14 @@ _GOV_APPROVALS_MANAGED: dict[str, Any] = {
 #    Hermes' default is 250 now; upstream v1.0.0 removes it. A profile that declares
 #    a lower cap is refused (_refuse_raised_delegation_cap): the managed 250 would
 #    raise it.
+#  - dashboard.sessions: legacy. Desktop chats stay in the serve process. Upstream
+#    v1.0.0 adds the key (unset = gateway): serve would relay every Desktop socket to
+#    the profile's gateway and start an on-demand `gateway run --sessions-only` when
+#    none answers (hermes_cli/web_server_session_relay.py). No reader before v1.0.0.
 _SAFETY_PINS_MANAGED: dict[str, Any] = {
     "security.allow_lazy_installs": False,
     "delegation.max_iterations": 250,
+    "dashboard.sessions": "legacy",
 }
 
 # Reserved sibling directory under out_root for the managed fragment. A coworker
@@ -3695,7 +3700,7 @@ def _build_managed_fragment(profile_roles: dict[str, str],
                             expected_ssh_host: Optional[dict[str, str]] = None,
                             *, disable_install_scan: bool = False) -> dict[str, Any]:
     """Build the machine-wide managed-scope fragment: the eight fleet-uniform
-    approval keys (GOV-F23), the two safety pins (_SAFETY_PINS_MANAGED) and the
+    approval keys (GOV-F23), the safety pins (_SAFETY_PINS_MANAGED) and the
     FLEET-F62 fleet role map. The operator installs
     this one file to ``$HERMES_MANAGED_DIR/config.yaml`` (else
     ``/etc/hermes/config.yaml``); native ``_load_config_impl`` deep-merges it

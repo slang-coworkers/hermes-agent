@@ -12,6 +12,8 @@ security:
   allow_lazy_installs: false
 delegation:
   max_iterations: 250
+dashboard:
+  sessions: legacy
 plugins:
   entries:
     nv-fleet-gates:

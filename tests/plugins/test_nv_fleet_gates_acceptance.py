@@ -949,7 +949,8 @@ def test_a2a_f18_claim_holds_for_an_assignee_stored_as_written(tmp_path, monkeyp
 
 
 # The two safety pins nv-coworker-compose renders into the managed fragment.
-_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250}}
+_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250},
+         "dashboard": {"sessions": "legacy"}}
 _FLEET = {"plugins": {"entries": {PLUGIN_KEY: {"settings": {"profile_roles": {"worker-a": "worker"}}}}}}
 
 
