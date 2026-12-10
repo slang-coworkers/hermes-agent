@@ -1,8 +1,9 @@
 name: scratch js2 bisect
 
-# Diagnostic only (scratch branch, never merged): run chat-sidebar.integration after the files
-# that precede it in the CI start order (ui shard 2/2, size order), all in ONE worker with
-# isolate:false, to find a file whose leftover worker state slows it.
+# Diagnostic only (scratch branch, never merged): fail-first pair for the reset-desktop-state
+# fix. On ONE runner, run the same checks with the pre-fix reset (HEAD~2's file) and then
+# with the fixed reset (HEAD's file): the new unit test, the worker state terminal-drop
+# leaves for the next file, and chat-sidebar after terminal-drop in one worker (x3).
 on:
   push:
     branches: [scratch/js2-probe]
@@ -16,13 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [probe-after-65, probe-alone, sidebar-after-65-x3]
+        group: [fail-first]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Set up the locked JS build toolchain
         id: node
         uses: ./.github/actions/setup-pm
@@ -53,14 +54,20 @@ jobs:
           nproc
           free -g
           node -e 'console.log("availableParallelism", require("os").availableParallelism())'
-      - name: Worker state after terminal-drop
+      - name: Fail-first pair (pre-fix reset, then fixed reset)
         working-directory: apps/desktop
         run: |
+          F=src/test/reset-desktop-state.ts
+          U=src/test/reset-desktop-state.test.tsx
           T=src/app/right-sidebar/terminal/terminal-drop.test.ts
           P=src/zz-scratch/worker-state-probe.test.tsx
           C=src/app/chat/sidebar/chat-sidebar.integration.test.tsx
-          case "${{ matrix.group }}" in
-            probe-after-65) pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$P" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'WORKER-STATE|^ (✓|❯|×) +ui' ;;
-            probe-alone) pnpm exec vitest run --project ui --maxWorkers=1 "$P" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'WORKER-STATE|^ (✓|❯|×) +ui' ;;
-            sidebar-after-65-x3) for i in 1 2 3; do pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$C" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E -A1 '(✓|❯|×) +ui +src/app/chat/sidebar/chat-sidebar' | sed "s/^/  run$i /"; done ;;
-          esac
+          clean() { sed -E 's/\x1b\[[0-9;]*m//g'; }
+          for phase in before after; do
+            if [ "$phase" = before ]; then git show HEAD~2:apps/desktop/$F > $F; else git show HEAD:apps/desktop/$F > $F; fi
+            echo "=== $phase: reset file sha $(git hash-object $F)"
+            pnpm exec vitest run --project ui --maxWorkers=1 "$U" 2>&1 | clean | grep -E '(✓|×|❯) |Tests +[0-9]|AssertionError|expected' | head -20 | sed "s/^/  [$phase unit] /" || true
+            pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$P" 2>&1 | clean | grep -E 'WORKER-STATE|^ (✓|❯|×) +ui' | sed "s/^/  [$phase probe] /" || true
+            for i in 1 2 3; do pnpm exec vitest run --project ui --maxWorkers=1 "$T" "$C" 2>&1 | clean | grep -E -A1 '(✓|❯|×) +ui +src/app/(chat/sidebar/chat-sidebar|right-sidebar/terminal/terminal-drop)' | sed "s/^/  [$phase pair run$i] /" || true; done
+          done
+          git diff --stat
