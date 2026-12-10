@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,15 @@ def _load(name: str):
     sys.modules[full] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(autouse=True)
+def _unload_loaded_modules():
+    """What a test loaded from the plugin through ``_load`` leaves ``sys.modules`` after it, with any alias of one
+    (the product-hook registry publishes itself as ``nv_fleet_gates_product_hooks``), so each test loads its own."""
+    yield
+    for key in _of_package(PACKAGE):
+        del sys.modules[key]
 
 
 @pytest.fixture
@@ -213,15 +224,14 @@ def test_cron_delivery_refuses_a_broadcast_to_slack(cron):
     ({}, ""),                                             # a routed profile with no home set
     ({"SLACK_HOME_CHANNEL": "D0ROUTED"}, "D0ROUTED"),     # a routed profile's own home
 ])
-def test_slack_home_reads_the_routed_profile_s_own_home(tmp_path, monkeypatch, scope, expected):
+def test_slack_home_reads_the_routed_profile_s_own_home(tmp_path, fleet_gates, monkeypatch, scope, expected):
     """The cron gate's Slack home is the scheduler's (env var, then config ``home_channel``). When core answers
     nothing (the Slack adapter is not registered in this process) the fallback reads the env var through the
     active profile's secret scope, the way the scheduler's own lookup does: a routed profile with no home of
     its own never borrows the launch profile's home DM from the process environment."""
     from agent.secret_scope import reset_secret_scope, set_secret_scope
-    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
 
-    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    module = fleet_gates
     monkeypatch.setenv("SLACK_HOME_CHANNEL", "D0LAUNCH")
     monkeypatch.setattr("cron.scheduler_delivery._get_home_target_chat_id", lambda platform: "")
     if scope is None:
@@ -234,14 +244,56 @@ def test_slack_home_reads_the_routed_profile_s_own_home(tmp_path, monkeypatch, s
         reset_secret_scope(token)
 
 
-def test_slack_home_reads_a_config_only_home_through_the_scheduler(tmp_path, monkeypatch):
+@contextlib.contextmanager
+def _fleet_gates_package():
+    """The real plugin package (``__init__.py``) loaded under a name unique to this use. On exit it and every
+    submodule it loaded leave ``sys.modules``, including any alias of one (the product-hook registry publishes itself
+    as ``nv_fleet_gates_product_hooks`` when no copy owns that name yet), so no test sees another test's copy."""
+    name = f"nv_fleet_gates_slack_home_{uuid.uuid4().hex}"
+
+    def ours(module) -> bool:
+        owner = getattr(module, "__name__", "")
+        return isinstance(owner, str) and (owner == name or owner.startswith(f"{name}."))
+
+    spec = importlib.util.spec_from_file_location(name, PLUGIN / "__init__.py",
+                                                  submodule_search_locations=[str(PLUGIN)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        for key in [k for k, m in list(sys.modules.items()) if ours(m) or k == name or k.startswith(f"{name}.")]:
+            del sys.modules[key]
+
+
+@pytest.fixture
+def fleet_gates():
+    with _fleet_gates_package() as module:
+        yield module
+
+
+def _of_package(name: str) -> list[str]:
+    """Every sys.modules key that is the package ``name``, one of its submodules, or an alias of one."""
+    return sorted(k for k, m in list(sys.modules.items()) if k == name or k.startswith(f"{name}.")
+                  or str(getattr(m, "__name__", "")) == name or str(getattr(m, "__name__", "")).startswith(f"{name}."))
+
+
+def test_the_fleet_gates_package_leaves_no_module_behind():
+    published = sys.modules.get("nv_fleet_gates_product_hooks")
+    with _fleet_gates_package() as module:
+        name = module.__name__
+        assert len(_of_package(name)) > 1  # the package and the submodules it imports
+    assert _of_package(name) == []
+    assert sys.modules.get("nv_fleet_gates_product_hooks") is published
+
+
+def test_slack_home_reads_a_config_only_home_through_the_scheduler(fleet_gates, monkeypatch):
     """No SLACK_HOME_CHANNEL anywhere: the home the scheduler keeps in config.yaml (``home_channel``, what
     ``/sethome`` writes) is the cron gate's Slack home too."""
     from types import SimpleNamespace
 
-    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
-
-    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    module = fleet_gates
     monkeypatch.delenv("SLACK_HOME_CHANNEL", raising=False)
     monkeypatch.setattr("cron.scheduler_delivery._env_home_target_chat_id", lambda platform: "")
     monkeypatch.setattr("cron.scheduler_delivery._get_config_home_channel",
@@ -249,14 +301,14 @@ def test_slack_home_reads_a_config_only_home_through_the_scheduler(tmp_path, mon
     assert module._slack_home_chat() == "D0CONFIG"
 
 
-def test_slack_home_falls_back_to_the_routed_profile_s_env_without_the_scheduler_resolver(tmp_path, monkeypatch):
+def test_slack_home_falls_back_to_the_routed_profile_s_env_without_the_scheduler_resolver(tmp_path, fleet_gates,
+                                                                                         monkeypatch):
     """A core without ``cron.scheduler_delivery._get_home_target_chat_id`` (the import fails): the gate reads
     SLACK_HOME_CHANNEL through the active profile's secret scope, never the launch profile's process env."""
     from agent.secret_scope import reset_secret_scope, set_secret_scope
     from cron import scheduler_delivery
-    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
 
-    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    module = fleet_gates
     monkeypatch.setenv("SLACK_HOME_CHANNEL", "D0LAUNCH")
     monkeypatch.delattr(scheduler_delivery, "_get_home_target_chat_id")
     token = set_secret_scope({"SLACK_HOME_CHANNEL": "D0ROUTED"}, profile_home=str(tmp_path / "routed-profile"))
