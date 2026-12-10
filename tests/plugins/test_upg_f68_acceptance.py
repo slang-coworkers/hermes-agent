@@ -1694,3 +1694,49 @@ def _with_redrive(world, monkeypatch):
         return json.loads(content if isinstance(content, str) else content[0]["text"])
 
     return send
+
+
+# ---- SCRATCH (scratch/upg-f68-macos-*, never merge): step timing trace for the macOS stall hunt ----
+def _scratch_trace_install():
+    import functools
+    import time
+
+    path = "/tmp/upg-f68-trace.log"
+
+    def log(msg):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{time.time():.3f} {os.getpid()} {os.environ.get('PYTEST_CURRENT_TEST', '?')} {msg}\n")
+
+    def wrap(name, fn):
+        @functools.wraps(fn)
+        def inner(*a, **k):
+            t = time.monotonic()
+            hint = next((x for x in a if isinstance(x, str)), "")[:60]
+            log(f"> {name} {hint}")
+            try:
+                return fn(*a, **k)
+            finally:
+                log(f"< {name} {time.monotonic() - t:.2f}s {hint}")
+        return inner
+
+    g = globals()
+    for name in ("_wait_for", "_completions", "_send", "_receipt", "_admissions_for", "_runner_admitted", "_target_db"):
+        g[name] = wrap(name, g[name])
+    real = g["_real_authority"]
+
+    class _Requests(list):
+        def append(self, item):
+            log(f"model request: chat={bool(item.get('messages'))} stream={item.get('stream')} n={len(self) + 1}")
+            super().append(item)
+
+    @functools.wraps(real)
+    def real_authority(world, reply):
+        a = real(world, reply)
+        a.start = wrap("authority.start", a.start)
+        a.kill = wrap("authority.kill", a.kill)
+        a.model.requests = _Requests(a.model.requests)
+        return a
+    g["_real_authority"] = real_authority
+
+
+_scratch_trace_install()

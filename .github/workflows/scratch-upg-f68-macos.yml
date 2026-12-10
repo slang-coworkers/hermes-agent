@@ -60,6 +60,7 @@ jobs:
           fi
           "$HERMES_PYTHON" .github/scratch-upg-f68/watch.py "$D" 3600 &
           W=$!
+          rm -f /tmp/upg-f68-trace.log
           run() {
             local tag="$1"; shift
             echo "=== $tag start $(date -u +%H:%M:%S)" | tee -a "$D/timeline.txt"
@@ -75,6 +76,8 @@ jobs:
           wait "$W"
           for p in ${BURN[@]+"${BURN[@]}"}; do kill "$p"; done
           cat "$D/timeline.txt"
+          cp /tmp/upg-f68-trace.log "$D/" || true
+          cat /tmp/upg-f68-trace.log || true
 
       - name: Upload diagnostics
         if: always()
