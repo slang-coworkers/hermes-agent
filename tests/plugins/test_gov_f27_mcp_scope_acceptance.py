@@ -680,11 +680,14 @@ def test_ac_gov_f27_7(tmp_path, monkeypatch):
     rendered = _render(module, spec, tmp_path / "out")
     stanza = _servers(rendered, "reviewer")["docs-ro"]
 
-    import tools.mcp.client as mcp_core  # _server_trust_levels lives on the core module in both trees
-
-    from tools.mcp.registration import _register_server_tools  # v0.23.6: was tools.mcp_tool_registration
-    import tools.mcp.registration as reg_mod
+    # v1.0.0: registration and trust recording live in tools.mcp.handlers, the trust map on the runtime store
+    # (v0.23.6: tools.mcp.registration + tools.mcp.client._server_trust_levels).
+    import tools.mcp.handlers as reg_mod
+    from tools.mcp.handlers import _register_server_tools
+    from tools.mcp.models import get_runtime_store
     from tools.registry import ToolRegistry
+
+    store = get_runtime_store()
 
     def _tool(name):
         return SimpleNamespace(
@@ -700,15 +703,17 @@ def test_ac_gov_f27_7(tmp_path, monkeypatch):
     reg = ToolRegistry()
     with (
         patch("tools.registry.registry", reg),
-        patch.object(
-            reg_mod, "_track_mcp_tool_server", lambda *a, **k: None, create=True
-        ),
-        patch.dict(mcp_core._server_trust_levels, {}, clear=True),
+        patch.object(reg_mod, "_track_mcp_tool_server", lambda *a, **k: None),
+        patch.object(reg_mod, "_write_schema_cache", lambda *a, **k: None),
+        patch.dict(store.trust_levels, {}, clear=True),
+        patch.dict(store.cost_policies, {}, clear=True),
+        patch.dict(store.tool_read_only_hints, {}, clear=True),
+        patch.dict(store.tool_scopes, {}, clear=True),
     ):
         _register_server_tools(
             "docs-ro", server, stanza
         )  # raw server key; only the tool NAME is sanitized
-        trust_seen = dict(mcp_core._server_trust_levels)
+        trust_seen = {reg_mod._key_name(k): v for k, v in store.trust_levels.items()}
 
     registered = sorted(
         n for n in reg.get_all_tool_names() if n.startswith("mcp__docs_ro__")

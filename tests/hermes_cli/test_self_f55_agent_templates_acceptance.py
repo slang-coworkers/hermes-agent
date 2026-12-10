@@ -23,7 +23,7 @@ from hermes_cli.plugins import PluginManager
 from hermes_cli.plugins_cmd import cmd_install
 from hermes_cli.plugins_manifest import _portable_slug
 from hermes_cli.profile_distribution import install_distribution, update_distribution
-from tools.mcp.config import _load_mcp_config
+from tools.mcp.transport import _load_mcp_config  # v1.0.0: was tools.mcp.config
 from cron.jobs import is_job_runnable
 
 # The six paths the requirement fixes as distribution-owned (asserted as the contract, not
