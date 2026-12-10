@@ -420,6 +420,10 @@ OVERLAY_ERRORS = [
      "targets workflow 'build', which is not one of its workflows"),
     ("body not a string", "applies-to: [reviewer]\ntarget-workflow: review\nbody: [x]\n", "'body' must be a string"),
     ("body absent", "applies-to: [reviewer]\ntarget-workflow: review\n", "'body' must be a string"),
+    ("body empty on the selected role", "applies-to: [reviewer]\ntarget-workflow: review\nbody: ''\n",
+     "reviewer: overlay 'gate': 'body' must not be empty for a role it selects"),
+    ("body blank on the selected role", "applies-to: [reviewer]\ntarget-workflow: review\nbody: \"  \\n\\t\"\n",
+     "reviewer: overlay 'gate': 'body' must not be empty for a role it selects"),
 ]
 
 
@@ -445,6 +449,15 @@ def test_overlay_for_a_role_of_another_fleet_selects_nobody(module, tmp_path):
     body = "applies-to: [other-fleet-reviewer]\ntarget-workflow: \"\"\nbody: EXTRA\n"
     rendered = module.compose(str(_write(tmp_path, _overlay_spec(), overlays={"gate": body})), str(tmp_path / "out"))
     assert "EXTRA" not in (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8-sig")
+
+
+def test_an_empty_overlay_body_that_selects_no_role_here_is_allowed(module, tmp_path):
+    """The empty-body refusal is for a role the overlay selects: a shared overlay file that selects nobody in
+    this fleet still loads, and nothing is spliced."""
+    body = "applies-to: [other-fleet-reviewer]\ntarget-workflow: review\nbody: ''\n"
+    rendered = module.compose(str(_write(tmp_path, _overlay_spec(), overlays={"gate": body})), str(tmp_path / "out"))
+    review = (Path(rendered["reviewer"]) / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8-sig")
+    assert review == (tmp_path / "spec" / "workflows" / "review" / "SKILL.md").read_text(encoding="utf-8-sig")
 
 
 @pytest.mark.parametrize("case,body,message", OVERLAY_ERRORS, ids=[e[0] for e in OVERLAY_ERRORS])
