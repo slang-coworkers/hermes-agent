@@ -21,6 +21,7 @@ Pure planner surface (no side effects):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import contextvars
 import copy
 import functools
@@ -28,6 +29,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -296,6 +298,38 @@ def _require_home() -> Path:
     except Exception:
         logger.debug("_require_home failed", exc_info=True)
     raise ValueError("HERMES_HOME is not set; the installer refuses to resolve paths to the wrong home")
+
+
+def _read_home_record(home_fd: int, name: str) -> list[str]:
+    """The names in <home>/name, read relative to the real profile home's descriptor; refused (ValueError) unless
+    the file is absent or a plain file with one link: a planted link (symbolic, looping or hard) or a special file
+    is never read or written through. Fail closed."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ValueError(f"{name} in the profile home is not a plain file ({exc.strerror}); refusing it") from None
+    with os.fdopen(fd, encoding="utf-8-sig") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError(f"{name} in the profile home is not a plain file with one link; refusing it")
+        return fh.read().split()
+
+
+def _replace_home_record(home_fd: int, name: str, text: str) -> None:
+    """Write text to a new file beside <home>/name and rename it over name, both relative to the real profile
+    home's descriptor: whatever is at name by then (a link included) is replaced, never followed or truncated."""
+    tmp = f".{name}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=home_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, name, src_dir_fd=home_fd, dst_dir_fd=home_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=home_fd)
+        raise
 
 
 def _managed_dir() -> Optional[str]:
@@ -2104,12 +2138,15 @@ def _execute_step(step: Step, ctx: dict[str, Any]) -> None:
         parker = ctx.get("parker")
         if parker is None:
             raise ValueError("non-fleet profiles cannot be parked: apply() was given no park dispatcher")
-        parked = parker(list((step.data or {}).get("roster") or []))
-        record = home / _PARKED_RECORD
-        listed = record.read_text(encoding="utf-8-sig").split() if record.exists() else []
-        new = [name for name in parked if name not in listed]
-        if new:
-            record.write_text("".join(f"{name}\n" for name in [*listed, *new]), encoding="utf-8")
+        home_fd = os.open(os.path.realpath(home), os.O_RDONLY | os.O_DIRECTORY)  # the real home, pinned
+        try:
+            listed = _read_home_record(home_fd, _PARKED_RECORD)  # refused before any profile is parked
+            parked = parker(list((step.data or {}).get("roster") or []))
+            new = [name for name in parked if name not in listed]
+            if new:
+                _replace_home_record(home_fd, _PARKED_RECORD, "".join(f"{name}\n" for name in [*listed, *new]))
+        finally:
+            os.close(home_fd)
     elif tag == "route_scripts":
         cfg_path = home / "config.yaml"
         current = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {} if cfg_path.exists() else {}

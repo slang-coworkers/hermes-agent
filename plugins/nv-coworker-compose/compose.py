@@ -3926,14 +3926,19 @@ def park_non_fleet_profiles(roster: list[str]) -> list[str]:
     from hermes_cli.profiles import parked_marker_path, profiles_to_serve
 
     fleet = set(roster)
-    parked: list[str] = []
+    todo: list[tuple[str, Path]] = []
     for name, home in profiles_to_serve(True, include_parked=True):
         if name == "default" or name in fleet:
             continue
         marker = parked_marker_path(home)
         if not marker.exists():
-            marker.touch()
-            parked.append(name)
+            if marker.is_symlink():  # dangling: touch() would create its target, wherever it points
+                raise ValueError(f"profile {name}: {marker.name} is a dangling link; refusing to park any profile")
+            todo.append((name, marker))
+    parked: list[str] = []
+    for name, marker in todo:  # O_EXCL never follows a link, so one planted meanwhile fails here (fail closed)
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+        parked.append(name)
     return parked
 
 

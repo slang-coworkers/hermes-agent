@@ -376,3 +376,37 @@ def test_malformed_resume_allowlist_resumes_nothing(module, tmp_path, monkeypatc
     assert result == {"ok": True, "resumed_cron_jobs": [], "kept_paused_cron_jobs": _all_kept()}, result
     assert _job("orchestrator", "supervise-issues")["state"] == "paused"
     assert any("onboard_resume_cron_jobs" in r.getMessage() for r in caplog.records)
+
+
+def test_park_refuses_a_dangling_marker_link(module, tmp_path):
+    """A live non-fleet profile whose gateway.parked is a dangling link is refused (ValueError) before any
+    profile is parked: touching that marker would create the link's target, wherever it points."""
+    import os
+    from hermes_cli.profiles import profile_is_parked
+
+    profiles_root = Path(os.environ["HERMES_HOME"]) / "profiles"
+    for name in ("stray-a", "stray-b"):
+        (profiles_root / name).mkdir(parents=True)
+        (profiles_root / name / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    outside = tmp_path / "elsewhere" / "made"
+    outside.parent.mkdir()
+    (profiles_root / "stray-b" / "gateway.parked").symlink_to(outside)
+    with pytest.raises(ValueError):
+        module.park_non_fleet_profiles(["orchestrator"])
+    assert not outside.exists()
+    assert not profile_is_parked(profiles_root / "stray-a")
+
+
+def test_park_leaves_a_linked_existing_marker_alone(module, tmp_path):
+    """A marker link whose target exists already reads as parked (core's profile_is_parked follows it): the
+    parker leaves it alone, as before."""
+    import os
+
+    profiles_root = Path(os.environ["HERMES_HOME"]) / "profiles"
+    (profiles_root / "stray").mkdir(parents=True)
+    (profiles_root / "stray" / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    target = tmp_path / "marker-target"
+    target.write_text("", encoding="utf-8")
+    (profiles_root / "stray" / "gateway.parked").symlink_to(target)
+    assert module.park_non_fleet_profiles(["orchestrator"]) == []
+    assert (profiles_root / "stray" / "gateway.parked").is_symlink()
