@@ -173,8 +173,6 @@ jobs:
       - name: Run all workspace checks
         env:
           OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}
-        # --isolate-ui (fork CI only): one fresh jsdom per desktop UI test file; see ISOLATED_UNITS
-        # in .github/scripts/run-workspace-checks.mjs for the leak it keeps out of later files.
         run: just check-js-ci --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --concurrency 2 --isolate-ui
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that

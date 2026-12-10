@@ -16,10 +16,9 @@
 // This also runs on a laptop: `node .github/scripts/run-workspace-checks.mjs`.
 // `--concurrency N` sets the limit. `--list` prints the units and exits.
 // `--shard i/n` (or `--shard=i/n`) runs the i-th of n disjoint parts (see
-// UNIT_COSTS); together the n parts run every unit exactly once.
-// `--isolate-ui` runs the units in ISOLATED_UNITS with vitest `--isolate` (see
-// there). Any other argument is an error: an option this script ignored would
-// run every unit in every shard and still report green.
+// UNIT_COSTS); together the n parts run every unit exactly once. Any other
+// argument is an error: an option this script ignored would run every unit in
+// every shard and still report green.
 
 import { execFileSync, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -51,16 +50,6 @@ const UNIT_COSTS = {
   'apps/bootstrap-installer :: check': { seconds: 6 },
 }
 const DEFAULT_COST = { seconds: 30 }
-
-// Fork CI only (UPG-F72): what `--isolate-ui` gives a fresh environment per test
-// file. The desktop UI project runs with isolate:false, so a file inherits the
-// jsdom document of the file before it in the same worker. jsdom 29.1.1 keeps
-// the sheet of a <style> nested in a removed subtree, and terminal-drop.test.ts
-// (29 real xterm terminals) leaves 309 sheets / 81,782 rules behind; a later
-// chat-sidebar.integration in that worker then takes 9-23 s instead of ~1 s and
-// hit its 30 s timeout on the 4-vCPU fork runners. The upstream fix for the
-// leak is a test-support change (kept off this line); this flag is the fork's.
-const ISOLATED_UNITS = new Set(['apps/desktop :: check:test:ui'])
 
 /** @param {{pkg: string, script: string}} unit */
 const labelOf = (unit) => `${unit.pkg} :: ${unit.script}`
@@ -203,10 +192,17 @@ async function main() {
     process.exit(1)
   }
 
-  const sharded = shard ? shardUnits(discovered, shard) : discovered.map((unit) => ({ ...unit, args: [] }))
-  const units = options['isolate-ui']
-    ? sharded.map((unit) => (ISOLATED_UNITS.has(labelOf(unit)) ? { ...unit, args: [...unit.args, '--isolate'] } : unit))
-    : sharded
+  const units = shard ? shardUnits(discovered, shard) : discovered.map((unit) => ({ ...unit, args: [] }))
+  // Fork CI only (UPG-F72): `--isolate-ui` adds vitest `--isolate` to the desktop UI unit, which vitest applies
+  // over the project's isolate:false, so each test file gets a fresh jsdom. jsdom 29.1.1 keeps the sheet of a
+  // <style> nested in a removed subtree; terminal-drop.test.ts (29 real xterm terminals) leaves 309 sheets /
+  // 81,782 rules in its worker, and a later chat-sidebar.integration in that worker took 9-23 s instead of ~1 s
+  // and hit its 30 s timeout on the 4-vCPU fork runners.
+  if (options['isolate-ui']) {
+    for (const unit of units) {
+      if (labelOf(unit) === 'apps/desktop :: check:test:ui') unit.args = [...unit.args, '--isolate']
+    }
+  }
   if (units.length === 0) {
     console.error(`::error::Shard ${options.shard} has no checks — refusing to report green having run nothing.`)
     process.exit(1)
