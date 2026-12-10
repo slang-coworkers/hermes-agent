@@ -1211,12 +1211,17 @@ def _assert_refused(module, why: str, tmp_path: Path) -> None:
 @pytest.mark.parametrize(("raw", "why"), [(b"security: [unclosed\n", "cannot be read or parsed"),
                                           (b"- a\n- list\n", "is not a mapping")])
 def test_a_malformed_fragment_is_refused_at_start(gate, caplog, tmp_path, raw, why):
-    """codex r1 #2: core ignores a malformed fragment (fail-open); the plugin refuses at start."""
+    """codex r1 #2: a malformed fragment never starts the fleet; the plugin refuses at start. v0.23.6 core
+    ignores a non-mapping fragment and the plugin names it; v1.0.0 core raises "the top level must be a mapping"
+    and the plugin reports that it cannot read the fragment. Either way it refuses."""
     managed, start = gate
     (managed / "config.yaml").write_bytes(raw)
     caplog.set_level(logging.ERROR)
     manager = start()
-    assert any(why in m for m in _start_errors(caplog)), caplog.text
+    errors = _start_errors(caplog)
+    if why == "is not a mapping" and not any(why in m for m in errors):
+        why = "must be a mapping"  # the v1.0.0 core reader's own words, inside the plugin's refusal
+    assert any(why in m for m in errors), caplog.text
     _assert_no_veto(manager)
     _assert_refused(manager._plugins[PLUGIN_KEY].module, why, tmp_path)
 

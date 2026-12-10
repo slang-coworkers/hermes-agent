@@ -19,6 +19,7 @@ from agent import anthropic_adapter, anthropic_credentials
 from agent.credential_pool import PooledCredential, load_pool
 from agent.prompt_cache_clock import context_witness
 from agent.prompt_cache_lifecycle.warmer import PromptCacheWarmer, _Budget, _Run
+from agent.prompt_cache_lifecycle.economics import CacheWarmingDecision
 from run_agent import AIAgent
 
 ARMED = "sk-ant-oat01-armed-test-only"
@@ -78,6 +79,10 @@ def _armed(agent) -> tuple[PromptCacheWarmer, _Run]:
         refresh_deadline_at=time.time() + 600,
         billing={"session_id": None, "source": "cli", "provider": "anthropic", "base_url": _BASE,
                  "model": agent.model, "api_mode": "anthropic_messages", "api_key": ARMED, "reset_epoch": 0},
+        # The decision ``_refresh`` sets before it calls ``_send``: the port's warmer reserves each keep-alive's
+        # budget against it (UPG-F71). Free here, so the reservation never refuses.
+        decision=CacheWarmingDecision(warm_cost=0.0, miss_cost=1.0, expected_savings=1.0, economics_available=True,
+                                      action="warm"),
     )
     return warmer, warmer._run
 
