@@ -62,7 +62,8 @@ def _open_gate(gate_db_path=None) -> sqlite3.Connection:
         conn = sqlite3.connect(str(gate_db_path), timeout=30)
         # Hermes's WAL helper falls back to DELETE on WAL-incompatible
         # filesystems and SQLite builds with the WAL-reset corruption bug.
-        from hermes_state import apply_wal_with_fallback
+        # sqlite_support, not the hermes_state stand-in (deprecated, removed in v0.27.0).
+        from sqlite_support import apply_wal_with_fallback
 
         apply_wal_with_fallback(conn, db_label="loop-f40-ci-gate.db")
     conn.isolation_level = None
