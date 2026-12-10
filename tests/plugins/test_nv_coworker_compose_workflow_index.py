@@ -277,10 +277,11 @@ def test_index_the_soul_loader_would_truncate_fails_in_phase_a(module, tmp_path)
     assert list(out.iterdir()) == []
 
 
-def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_path):
+def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_path, monkeypatch):
     """Codex rounds 3 and 4: a fenced copy of the empty-state section in the identity, context before the real
     section and a long messaging section after it. The loader keeps the head and the tail and cuts the middle,
-    where the real section is, so the loaded text holds the fenced copy only. Compose must still fail."""
+    where the real section is, so the loaded text holds the fenced copy only. Compose must still fail, and on the
+    whole-file comparison: the role's own cap admits the file, so the cap check cannot be what refuses it."""
     from agent.prompt_builder import load_soul_md
 
     block = "## Workflows\n\nThis role has no workflow and no skill."
@@ -292,6 +293,7 @@ def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_pa
     reviewer.update(workflows=[], skills=[], workflow_index={})
     reviewer["identity"] = f"REVIEWER\n\n```\n{block}\n```"
     reviewer["context"] = [f"{i:03d} " + "z" * 200 for i in range(70)]  # distinct: context dedups
+    reviewer["config"]["context_file_max_chars"] = 40_000  # the role cap admits the file
     path = _write(tmp_path, spec, spine={})
 
     # The file compose writes for reviewer, loaded the way the runtime loads it.
@@ -308,10 +310,23 @@ def test_a_copy_of_the_index_text_cannot_hide_a_truncated_section(module, tmp_pa
     assert written.index("## Context") < real < written.index("## Your team")  # context before it, messaging after
     assert "[...truncated SOUL.md" in loaded
     assert loaded.count(block) == 1 and loaded.index(block) < loaded.index("## Context")  # only the fenced copy
+    assert 20_000 < len(written.strip()) <= 40_000  # over the loader's floor, within the role's own cap
 
+    # Compose's preview load returns that truncated text for reviewer's SOUL.md, whatever the host's config says.
+    served = []
+
+    def preview_load(*, home_override, **kwargs):
+        if (home_override / "SOUL.md").read_text(encoding="utf-8-sig") == written:
+            served.append(home_override)
+            return loaded
+        return load_soul_md(home_override=home_override, **kwargs)
+
+    monkeypatch.setattr("agent.prompt_builder.load_soul_md", preview_load)
     out = tmp_path / "out"
-    with pytest.raises(module.CompositionError, match="reviewer: "):
+    with pytest.raises(module.CompositionError,
+                       match=r"reviewer: the SOUL\.md loader does not deliver this SOUL\.md whole"):
         module.compose(str(path), str(out))
+    assert len(served) == 1  # compose previewed the same file and got the truncated text
     assert list(out.iterdir()) == []
 
 
