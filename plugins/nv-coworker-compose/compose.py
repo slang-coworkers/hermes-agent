@@ -5214,8 +5214,9 @@ def _render_cron_jobs(cron_dir: Path, profile: str, cron_jobs: list[Any]) -> Non
 
 def _load_overlays(tname: str, names: list[Any], overlays_root: Path, workflows: list[Any]) -> list[dict[str, Any]]:
     """Phase A: load and check every overlay a role names. A missing or malformed file, or a target workflow the
-    role does not have when the overlay selects it, is an error (each used to splice nothing, silently). An
-    `applies-to` may name roles of other fleets (a shared overlay file): those simply select nobody here."""
+    role does not have or an empty body when the overlay selects it, is an error (each used to splice nothing,
+    silently). An `applies-to` may name roles of other fleets (a shared overlay file): those simply select nobody
+    here."""
     out = []
     for name in names:
         name = _safe_name("overlay", name)
@@ -5231,8 +5232,12 @@ def _load_overlays(tname: str, names: list[Any], overlays_root: Path, workflows:
         target = ov.get("target-workflow")
         if not isinstance(target, str):
             raise CompositionError(f"{tname}: overlay {name!r}: 'target-workflow' must be a workflow name")
-        if not isinstance(ov.get("body"), str):
+        body = ov.get("body")
+        if not isinstance(body, str):
             raise CompositionError(f"{tname}: overlay {name!r}: 'body' must be a string")
+        if tname in applies and not body.strip():
+            raise CompositionError(f"{tname}: overlay {name!r}: 'body' must not be empty for a role it selects "
+                                   f"(an empty body splices nothing)")
         if tname in applies and target not in [str(w) for w in workflows]:
             raise CompositionError(f"{tname}: overlay {name!r} targets workflow {target!r}, "
                                    f"which is not one of its workflows")
