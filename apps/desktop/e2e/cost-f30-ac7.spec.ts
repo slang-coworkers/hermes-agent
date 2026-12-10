@@ -2,6 +2,9 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
+import { startMockServer } from '../../../tests-js/scripts/mock-server'
+
 import {
   buildAppEnv,
   createSandbox,
@@ -9,8 +12,6 @@ import {
   type MockBackendFixture,
   waitForAppReady
 } from './fixtures'
-import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
-import { startMockServer } from '../../../tests-js/scripts/mock-server'
 import { expect, test } from './test'
 
 // AC-COST-F30-7 (desktop): the merged nv-cost-cap plugin's desktop half renders the
@@ -88,7 +89,9 @@ async function apiFetch(page: MockBackendFixture['page'], method: string, url: s
     }).hermesDesktop.getConnection('default')
   )
   const headers: Record<string, string> = { 'X-Hermes-Session-Token': conn.token }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+  }
   const response = await fetch(conn.baseUrl + url, {
     method,
     headers,

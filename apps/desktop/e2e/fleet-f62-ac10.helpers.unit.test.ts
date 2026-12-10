@@ -43,9 +43,10 @@ vi.mock('./test', () => ({
   expect: () => ({ toBeVisible: async () => undefined, toHaveCount: async () => undefined })
 }))
 
+import { startMockServer } from '../../../tests-js/scripts/mock-server'
+
 import { createSandbox, launchDesktop, waitForAppReady } from './fixtures'
 import { bootFleetDesktop } from './fleet-f62-ac10.helpers'
-import { startMockServer } from '../../../tests-js/scripts/mock-server'
 
 beforeEach(() => {
   vi.clearAllMocks()
