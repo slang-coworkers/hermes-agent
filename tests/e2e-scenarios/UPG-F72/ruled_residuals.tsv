@@ -26,3 +26,4 @@ tests/plugins/test_nv_coworker_compose_safety_pins.py	268b1d53745cefeca85228a084
 tests/plugins/test_nv_fleet_gates_acceptance.py	c2eef0d40017f11beccabd07f929e48469422b15bfa6ea7bcd675443e7ccf42e	UPG-F72 (dashboard.sessions pin): the hand-built installed fragment carries the dashboard.sessions pin
 tests/plugins/test_nv_ingress_acceptance.py	d7295f6fafed3b3217ad9dc1177eba1a1626edc3efa09864f79ca8b402cb0cc1	UPG-F72 (dashboard.sessions pin): the hand-built installed fragment carries the dashboard.sessions pin
 tests/plugins/test_upg_f69_s_a_acceptance.py	d7295f6fafed3b3217ad9dc1177eba1a1626edc3efa09864f79ca8b402cb0cc1	UPG-F72 (dashboard.sessions pin): the hand-built installed fragment carries the dashboard.sessions pin
+apps/desktop/e2e/rt-f03-ac9.spec.ts	a318c24216defe206feeb73ef5be00033fa9c4a74d0b967f6532a26ca5906d3b	UPG-F72 (test only): v1.0.0's desktop lint groups parent imports before sibling imports (blank line between) and wants braces after an if
