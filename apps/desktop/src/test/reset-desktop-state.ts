@@ -391,6 +391,26 @@ function clearStorageSafely(storage: Storage | undefined): void {
   }
 }
 
+// jsdom keeps the sheet of a <style> that is INSIDE a removed subtree (not the removed node
+// itself) in `document.styleSheets`: removal runs the descendants' detach steps before it
+// clears their cached tree root, so the <style> still reads as connected and re-adds its
+// sheet. xterm's renderer nests three <style>s per Terminal, so a file that opens real
+// terminals leaves hundreds of sheets (tens of thousands of rules) behind, and every later
+// getComputedStyle / *ByRole query in the same isolate:false worker scans them all.
+// Running the <style>'s update steps again, now that it really is disconnected, drops the
+// sheet; the empty text node leaves the <style>'s own content unchanged.
+function dropDetachedStyleSheets(): void {
+  for (const sheet of [...document.styleSheets]) {
+    const owner = sheet.ownerNode
+
+    if (owner instanceof HTMLStyleElement && !owner.isConnected) {
+      const nudge = document.createTextNode('')
+      owner.append(nudge)
+      nudge.remove()
+    }
+  }
+}
+
 function resetDomTree(baseline: WorkerBaselineState, fullReset: boolean): void {
   if (typeof document === 'undefined') {
     return
@@ -407,6 +427,8 @@ function resetDomTree(baseline: WorkerBaselineState, fullReset: boolean): void {
   document.documentElement.removeAttribute('style')
 
   if (!fullReset) {
+    dropDetachedStyleSheets()
+
     return
   }
 
@@ -431,6 +453,8 @@ function resetDomTree(baseline: WorkerBaselineState, fullReset: boolean): void {
   while (document.head.childNodes.length > baseline.headChildCount) {
     document.head.lastChild?.remove()
   }
+
+  dropDetachedStyleSheets()
 }
 
 function clearHermesGlobals(): void {
