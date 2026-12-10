@@ -876,6 +876,9 @@ class PromptCacheWarmer:
         except _AdmissionRefused:
             raise  # refused at dispatch: the run is already stopped or replaced; nothing to renew or resend
         except Exception as exc:
+            # A failed send renewed no cache entry: its in-flight mark goes now, so a resend refused at
+            # dispatch leaves none behind (the reservation and ``run.sent`` stay: the send reached the wire).
+            self._clear_in_flight(run)
             # A late 401 (the turn cancelled or replaced this run, or its deadline passed) is the turn's
             # to answer: the keep-alive neither renews the credential nor resends.
             if not (self._still_admitted(run) and self._renewed_after_401(exc, issued) and self._still_admitted(run)):
