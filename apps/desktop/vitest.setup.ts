@@ -1,7 +1,7 @@
 import { setTimeout as nodeSetTimeout } from 'node:timers'
 
 import { configure } from '@testing-library/react'
-import { afterAll, afterEach, vi } from 'vitest'
+import { afterAll, afterEach, expect, vi } from 'vitest'
 
 import { InertResizeObserver } from './src/test/jsdom'
 import {
@@ -10,6 +10,18 @@ import {
   resetDesktopFileState,
   resetDesktopTestState
 } from './src/test/reset-desktop-state'
+
+// SCRATCH (leak survey, never merged): the jsdom sheets a file leaves after the per-file reset.
+// Registered first, so with the default `stack` hook order it runs after every other afterAll.
+const surveyStart = typeof document === 'undefined' ? 0 : document.styleSheets.length
+afterAll(() => {
+  if (typeof document === 'undefined') return
+  let rules = 0
+  for (const sheet of Array.from(document.styleSheets)) rules += sheet.cssRules.length
+  const end = document.styleSheets.length
+  const file = (expect.getState().testPath ?? '?').replace(/^.*apps\/desktop\//, '')
+  console.log(`SHEETS-LEFT ${end - surveyStart} start=${surveyStart} end=${end} rules=${rules} ${file}`)
+})
 
 // Shared tooltips measure their arrow through Radix's useSize hook.
 // Geometry assertions still belong in a real browser, not this inert observer. Assigned,

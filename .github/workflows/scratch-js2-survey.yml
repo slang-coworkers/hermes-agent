@@ -1,0 +1,55 @@
+name: scratch js2 leak survey
+
+# Diagnostic only (scratch branch, never merged): every desktop ui test file, shared workers as in
+# CI (isolate:false), logging the jsdom style sheets each file leaves after the per-file reset.
+on:
+  push:
+    branches: [scratch/js2-leak-survey]
+
+permissions:
+  contents: read
+
+jobs:
+  survey:
+    name: survey (ui ${{ matrix.shard }}/2)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - name: Set up the locked JS build toolchain
+        id: node
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '[]'
+          test-environment: 'true'
+      - name: Restore node_modules
+        id: node-modules-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            ui-tui/node_modules
+            ui-tui/packages/*/node_modules
+            tests-js/node_modules
+            web/node_modules
+          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-pnpm${{ steps.node.outputs.pnpm-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
+      - uses: ./.github/actions/retry
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        with:
+          command: just js-install
+      - name: Survey
+        working-directory: apps/desktop
+        run: |
+          rc=0
+          pnpm exec vitest run --project ui --shard=${{ matrix.shard }}/2 > "$RUNNER_TEMP/s.log" 2>&1 || rc=$?
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/s.log" | grep -E '^SHEETS-LEFT' | sort -k2,2nr > "$RUNNER_TEMP/left.txt" || true
+          echo "files logged: $(wc -l < "$RUNNER_TEMP/left.txt"), vitest exit=$rc"
+          echo "files that left sheets:"; awk '$2 > 0' "$RUNNER_TEMP/left.txt"
+          echo "max end-of-file sheets in any worker:"; sort -t= -k3,3nr "$RUNNER_TEMP/left.txt" | head -3
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/s.log" | grep -E 'Test Files|Duration' || true
