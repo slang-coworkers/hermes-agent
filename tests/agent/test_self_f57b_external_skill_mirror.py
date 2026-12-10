@@ -154,8 +154,9 @@ def test_ac_self_f57_b_3_real_signature(tmp_path, monkeypatch):
 
     The held-signature test above proves the TTL bound; this one proves the other refresh path:
     v1.0.0's signature sees the SKILL.md stamp, so a cache entry whose signature differs is never
-    served, even while it is young. Directory mtimes are restored, so only the file's own stamp
-    (its size changes) can move the signature.
+    served, even while it is young. The directory mtimes and the file's own mtime are restored, so
+    no mtime moves the signature: the edit must be seen through the rest of the file's stamp (its
+    size changes; ctime cannot be held from user space).
     """
     shared = tmp_path / "shared-skills"
     shared.mkdir()
@@ -175,9 +176,12 @@ def test_ac_self_f57_b_3_real_signature(tmp_path, monkeypatch):
     child_before = skill_dir.stat()
     edited = "---\nname: self-f57b-stamp\ndescription: v2, edited in place\n---\n\n# self-f57b-stamp\n\nBody.\n"
     md = skill_dir / "SKILL.md"
-    size_before = md.stat().st_size
+    file_before = md.stat()
     md.write_text(edited, encoding="utf-8")
-    assert md.stat().st_size != size_before
+    # The file's own mtime is put back too: the edit must be seen without any mtime moving.
+    os.utime(md, ns=(file_before.st_atime_ns, file_before.st_mtime_ns))
+    assert md.stat().st_mtime_ns == file_before.st_mtime_ns
+    assert md.stat().st_size != file_before.st_size
     os.utime(shared, ns=(root_before.st_atime_ns, root_before.st_mtime_ns))
     os.utime(skill_dir, ns=(child_before.st_atime_ns, child_before.st_mtime_ns))
 
