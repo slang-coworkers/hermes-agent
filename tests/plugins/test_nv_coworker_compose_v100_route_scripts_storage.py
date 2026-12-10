@@ -35,7 +35,6 @@ class _HermesStateTripwire:
         if fullname == "hermes_state" or fullname.startswith("hermes_state."):
             self.attempts.append(fullname)
             raise ModuleNotFoundError(f"No module named {fullname!r} (test tripwire)", name=fullname)
-        return None
 
 
 @pytest.fixture
