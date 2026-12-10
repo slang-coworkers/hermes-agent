@@ -1,49 +1,77 @@
 """v1.0.0 risk 2 (debt before v0.27.0): the CI-gate route scripts take the WAL helper from ``sqlite_support``, not
 from the ``hermes_state`` stand-in. v1.0.0 keeps ``hermes_state`` (byte-identical to v0.23.6) only as a deprecated
 forwarder that is removed in v0.27.0; each use emits a DeprecationWarning naming ``sqlite_support``.
+
+Both ways a route script opens its gate store run for real with ``hermes_state`` unimportable: an explicit path
+(tests, local runs) and the production store under the profile's plugin data.
 """
-import ast
+import importlib.util
+import os
+import sqlite3
 import sys
-import types
 import warnings
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
+import sqlite_support
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "plugins" / "nv-coworker-compose" / "route_scripts"
+GATE_DB = "loop-f40-ci-gate.db"
 
 
-def _imports(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module} | {
-        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-
-
-@pytest.mark.parametrize("name", ["check_gate.py", "pr_ci_gate.py"])
-def test_no_route_script_imports_hermes_state(name):
-    assert "hermes_state" not in _imports(SCRIPTS / name)
-
-
-class _Tripwire(types.ModuleType):
-    # hermes_state warns only once per process (_first_warning), so a warnings filter alone depends on test
-    # order. Any name read from this stand-in fails the test instead.
-    def __getattr__(self, name):
-        raise AssertionError(f"route script read hermes_state.{name}")
-
-
-@pytest.mark.parametrize("name", ["check_gate", "pr_ci_gate"])
-def test_the_gate_db_opens_in_wal_without_a_deprecation(tmp_path, monkeypatch, name):
-    import importlib.util
-    monkeypatch.setitem(sys.modules, "hermes_state", _Tripwire("hermes_state"))
+def _load(name: str, monkeypatch):
+    # ``None`` in sys.modules makes every ``import hermes_state`` / ``from hermes_state import ...`` raise
+    # ImportError, at load and at call time, static or dynamic.
+    monkeypatch.setitem(sys.modules, "hermes_state", None)
     spec = importlib.util.spec_from_file_location(f"v100_{name}", SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _open(module, path):
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        conn = module._open_gate(tmp_path / "gate.db")
+        return module._open_gate(path)
+
+
+def _main_file(conn: sqlite3.Connection) -> str:
+    return next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+
+
+def _assert_gate_store(conn: sqlite3.Connection) -> None:
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in ("wal", "delete")
+    assert conn.execute("SELECT count(*) FROM pr_gate").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM green").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("name", ["check_gate", "pr_ci_gate"])
+def test_an_explicit_gate_path_opens_through_sqlite_supports_wal_helper(tmp_path, monkeypatch, name):
+    module = _load(name, monkeypatch)
+    spy = mock.Mock(wraps=sqlite_support.apply_wal_with_fallback)
+    monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", spy)
+    conn = _open(module, tmp_path / "gate.db")
     try:
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in ("wal", "delete")
-        assert conn.execute("SELECT count(*) FROM pr_gate").fetchone()[0] == 0
+        spy.assert_called_once_with(conn, db_label=GATE_DB)
+        assert os.path.realpath(_main_file(conn)) == os.path.realpath(tmp_path / "gate.db")
+        _assert_gate_store(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("name", ["check_gate", "pr_ci_gate"])
+def test_the_production_gate_store_opens_without_hermes_state(monkeypatch, name):
+    from plugins.plugin_storage import plugin_data_dir
+
+    module = _load(name, monkeypatch)
+    conn = _open(module, None)
+    try:
+        expected = plugin_data_dir("nv-coworker-compose") / GATE_DB
+        assert os.path.realpath(_main_file(conn)) == os.path.realpath(expected)
+        assert str(expected).startswith(os.environ["HERMES_HOME"])  # the test's isolated home, never a real one
+        _assert_gate_store(conn)
     finally:
         conn.close()
