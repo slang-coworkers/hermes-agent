@@ -48,8 +48,8 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pick_python() {
   local py
   for py in "${HERMES_PYTHON:-}" "$DIR/../../../.venv/bin/python" "$DIR/../../../.venv/bin/python3" python3 python; do
-    [ -n "$py" ] || continue
-    if { command -v "$py" >/dev/null 2>&1 || [ -x "$py" ]; } && "$py" -c 'import hermes_yaml' >/dev/null 2>&1; then
+    [[ -n "$py" ]] || continue
+    if { command -v "$py" >/dev/null 2>&1 || [[ -x "$py" ]]; } && "$py" -c 'import hermes_yaml' >/dev/null 2>&1; then
       printf '%s\n' "$py"
       return 0
     fi
@@ -65,7 +65,7 @@ GATEWAY_URL=""
 POLICY_ROOT=""
 FORK_SOURCE=""
 MODE_ARGS=()
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref) REF="${2:-}"; shift 2 ;;
     --gateway-url) GATEWAY_URL="${2:-}"; shift 2 ;;
@@ -73,25 +73,25 @@ while [ $# -gt 0 ]; do
     --fork-source) FORK_SOURCE="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --openshell-mode|--broker-addr|--broker-token-file)
-      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "$1 needs a value" >&2; exit 2; }
       MODE_ARGS+=("$1" "$2"); shift 2 ;;
     --allow-plaintext-broker) MODE_ARGS+=("$1"); shift ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
-    *) if [ -z "$SPEC" ]; then SPEC="$1"; shift; else echo "unexpected arg: $1" >&2; exit 2; fi ;;
+    *) if [[ -z "$SPEC" ]]; then SPEC="$1"; shift; else echo "unexpected arg: $1" >&2; exit 2; fi ;;
   esac
 done
 
-if [ -z "$SPEC" ] || [ -z "$REF" ]; then
+if [[ -z "$SPEC" ]] || [[ -z "$REF" ]]; then
   echo "usage: install-into-sandbox.sh <coworker-types.yaml> --ref <40-char-sha> [--gateway-url <ws-url>] [--policy-root <host dir>] [--fork-source <git url|path>] [--dry-run] [--openshell-mode local|remote] [--broker-addr <tcp://...>] [--broker-token-file <path>] [--allow-plaintext-broker]" >&2
   exit 2
 fi
 
 FORK_ARGS=()
-[ -z "$FORK_SOURCE" ] || FORK_ARGS=(--fork-source "$FORK_SOURCE")
+[[ -z "$FORK_SOURCE" ]] || FORK_ARGS=(--fork-source "$FORK_SOURCE")
 ROOT_ARGS=()
-[ -z "$POLICY_ROOT" ] || ROOT_ARGS=(--policy-root "$POLICY_ROOT")
+[[ -z "$POLICY_ROOT" ]] || ROOT_ARGS=(--policy-root "$POLICY_ROOT")
 
-if [ "$DRY_RUN" -eq 1 ]; then
+if [[ "$DRY_RUN" -eq 1 ]]; then
   exec "$PY" "$DIR/installer.py" plan --spec "$SPEC" --ref "$REF" ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} ${FORK_ARGS[@]+"${FORK_ARGS[@]}"} \
     ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}
 fi
@@ -99,7 +99,7 @@ fi
 # A 0.1 fleet's gateway must not run inside an OpenShell workload (see header). The spec is read
 # with hermes_yaml (PyYAML is not a core dependency); a spec that cannot be read refuses the run
 # rather than reading as "not a 0.1 fleet".
-if [ -n "${OPENSHELL_SANDBOX:-}" ]; then
+if [[ -n "${OPENSHELL_SANDBOX:-}" ]]; then
   API_RC=0
   "$PY" - "$SPEC" <<'PYSPEC' || API_RC=$?
 import sys
@@ -127,13 +127,13 @@ fi
 # Both phases operate on the sandbox's OWN Hermes home (the installer's _require_home()
 # refuses to fall back to the platform default). Surface a missing HERMES_HOME here with a
 # clear message rather than a mid-Phase-A traceback.
-if [ -z "${HERMES_HOME:-}" ]; then
+if [[ -z "${HERMES_HOME:-}" ]]; then
   echo "install-into-sandbox.sh: HERMES_HOME must be set to the target sandbox's Hermes home" >&2
   exit 2
 fi
 # Phase B probes and creates the fleet rooms against the LIVE gateway, so a real run needs a
 # loopback gateway credential URL (unused by --dry-run above).
-if [ -z "$GATEWAY_URL" ]; then
+if [[ -z "$GATEWAY_URL" ]]; then
   echo "install-into-sandbox.sh: --gateway-url <loopback ?token/?ticket ws URL> is required for a real run" >&2
   exit 2
 fi
