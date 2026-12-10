@@ -342,8 +342,8 @@ def _inventory() -> list[dict]:
 
 
 def test_ac_upg_f69_c_8():
-    """(derived, D4) The UPG-F69 replay checker, run with the bump of record (`tests/e2e-scenarios/UPG-F71/bump.json`, the fork's current re-pin) against the port head, exits 0 with no `FAIL` line."""
-    record = REPO_ROOT / "tests" / "e2e-scenarios" / "UPG-F71"
+    """(derived, D4) The UPG-F69 replay checker, run with the bump of record (`tests/e2e-scenarios/UPG-F72/bump.json`, the fork's current re-pin) against the port head, exits 0 with no `FAIL` line."""
+    record = REPO_ROOT / "tests" / "e2e-scenarios" / "UPG-F72"
     bump = json.loads((record / "bump.json").read_text(encoding="utf-8-sig"))
     result = subprocess.run(
         [sys.executable, str(F69 / "replay_check.py"), "--repo", str(REPO_ROOT), "--from", bump["from"],

@@ -23,16 +23,16 @@ from tests.fixtures.storage_seed import seed_session
 REPO = Path(__file__).resolve().parents[2]
 SCEN = REPO / "tests" / "e2e-scenarios" / "UPG-F69"
 CHECKER = SCEN / "replay_check.py"
-# The bump of record: the checker's data for the fork's current re-pin (UPG-F71, v0.22.5 -> v0.23.6). UPG-F69/ keeps
-# the v0.22.5 record it was written for; a record inside the fork's own delta could not rule its own residual.
-RECORD = REPO / "tests" / "e2e-scenarios" / "UPG-F71"
+# The bump of record: the checker's data for the fork's current re-pin (UPG-F72, v0.23.6 -> v1.0.0). UPG-F69/ and
+# UPG-F71/ keep the records they were written for; a record inside the fork's own delta could not rule its own residual.
+RECORD = REPO / "tests" / "e2e-scenarios" / "UPG-F72"
 # The bump the record must name, pinned here so a stale record cannot pick the release these tests verify:
-# from the v0.22.5 release, onto the v0.23.6 release, replaying the v0.22.5 fork head (release/v0.22.5-e2e-fixed at
-# #101's merge: the last fork change made on the v0.22.5 line).
+# from the v0.23.6 release, onto the v1.0.0 release, replaying the v0.23.6 fork head (release/v0.23.6-e2e-fixed at
+# #111's merge: the last fork change made on the v0.23.6 line).
 EXPECTED_BUMP = {
-    "from": "bf0203a794a07aac3ff764972ab9087baa4e4f4e",
-    "onto": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
-    "head": "b4d745474d123b9cf2bf36e7fcd489322315d0be",
+    "from": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
+    "onto": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+    "head": "b4c388bd4645f6faf6326cf17c3e9d1ec00f7f7a",
 }
 CHECKOUT_PIN = "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a"
 RUNNER_LABEL = re.compile(r"blacksmith-\d|-latest-32-(?:arm-)?core")
@@ -79,7 +79,7 @@ def _walk(node, key=None):
 
 
 def test_ac_upg_f69_1():
-    """The re-pinned replay checker, run on the candidate with the bump of record (`UPG-F71/bump.json`: from v0.22.5 `bf0203a7`, onto v0.23.6 `a6d60eda`, head = the v0.22.5 fork head it replays), exits 0: every path changed between onto and candidate has exactly one inventory row; every core and fork-ci row has an authority; every core scope and file has an empty residual, a ruled residual or an `absorbed` disposition; every overlap scope carries a matching ruling."""
+    """The re-pinned replay checker, run on the candidate with the bump of record (`UPG-F72/bump.json`: from v0.23.6 `a6d60eda`, onto v1.0.0 `2e0157dd`, head = the v0.23.6 fork head it replays), exits 0: every path changed between onto and candidate has exactly one inventory row; every core and fork-ci row has an authority; every core scope and file has an empty residual, a ruled residual or an `absorbed` disposition; every overlap scope carries a matching ruling."""
     assert json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig")) == EXPECTED_BUMP
     result = _run_checker(REPO, EXPECTED_BUMP["from"], EXPECTED_BUMP["onto"], EXPECTED_BUMP["head"], "HEAD", RECORD)
     findings = [ln for ln in result.stdout.splitlines() if ln.startswith("FAIL ")]
@@ -277,7 +277,7 @@ def test_ac_upg_f69_2(synthetic, mutation):
 
 
 def test_ac_upg_f69_3():
-    """The candidate is the record's `onto` plus exactly the inventoried fork delta: the bump of record's `bump.json` names exactly the pinned expected bump (`from` v0.22.5 `bf0203a7`, `onto` v0.23.6 `a6d60eda`, `head` the v0.22.5 fork head `b4d74547`), the merge base of HEAD and that `onto` is that `onto`, and every path that differs between onto and HEAD is an inventory row of that record (all other paths are byte-identical to the release it pins)."""
+    """The candidate is the record's `onto` plus exactly the inventoried fork delta: the bump of record's `bump.json` names exactly the pinned expected bump (`from` v0.23.6 `a6d60eda`, `onto` v1.0.0 `2e0157dd`, `head` the v0.23.6 fork head `b4c388bd`), the merge base of HEAD and that `onto` is that `onto`, and every path that differs between onto and HEAD is an inventory row of that record (all other paths are byte-identical to the release it pins)."""
     assert json.loads((RECORD / "bump.json").read_text(encoding="utf-8-sig")) == EXPECTED_BUMP
     onto = EXPECTED_BUMP["onto"]
     assert _git(REPO, "merge-base", "HEAD", onto).stdout.strip() == onto
