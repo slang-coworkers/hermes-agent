@@ -612,3 +612,54 @@ def test_sandbox_exists_reads_list_name_column(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _fake_run)
     assert inst._sandbox_exists("osh-f64-builder") is True
     assert inst._sandbox_exists("osh-f64-tester") is False
+
+
+def _park_step(inst):
+    return inst.Step("# park non-fleet profiles", "park", {"roster": ["orchestrator"], "profiles": ["stray"]})
+
+
+def test_park_record_linked_out_of_the_home_is_refused(tmp_path):
+    """The park record is home/<record>. A record that is a link to a file outside the profile home is never read
+    or written through: the step refuses (ValueError) before any profile is parked, and the outside file is
+    unchanged."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+    (home / inst._PARKED_RECORD).symlink_to(outside)
+    parked = []
+
+    def _parker(roster):
+        parked.append(list(roster))
+        return ["stray"]
+
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _parker})
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+    assert parked == [], "no profile may be parked when the record cannot be written inside the home"
+
+
+def test_park_record_dangling_link_out_of_the_home_is_refused(tmp_path):
+    """A dangling link that would create the record outside the profile home is refused too: nothing is created."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "elsewhere" / "record"
+    outside.parent.mkdir()
+    (home / inst._PARKED_RECORD).symlink_to(outside)
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": lambda roster: ["stray"]})
+    assert not outside.exists()
+
+
+def test_park_record_in_a_linked_home_is_written(tmp_path):
+    """A profile home that is itself a link (the real home elsewhere) is the expected root: the record is written
+    inside the real home, as before."""
+    inst = _installer()
+    real = tmp_path / "real-home"
+    real.mkdir()
+    home = tmp_path / "home"
+    home.symlink_to(real, target_is_directory=True)
+    inst._execute_step(_park_step(inst), {"home": str(home), "parker": lambda roster: ["stray"]})
+    assert (real / inst._PARKED_RECORD).read_text(encoding="utf-8") == "stray\n"
