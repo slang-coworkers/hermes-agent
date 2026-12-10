@@ -11,6 +11,8 @@ import os
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from tools import skills_tool
 from tools.skills_tool import find_all_skills
 from agent.skill_utils import _external_dirs_cache_clear
@@ -102,13 +104,15 @@ def test_ac_self_f57_b_2(tmp_path, monkeypatch):
     )
 
 
-def test_ac_self_f57_b_3(tmp_path, monkeypatch):
+@pytest.mark.parametrize("signature", ["stamp", "held"])
+def test_ac_self_f57_b_3(tmp_path, monkeypatch, signature):
     """A skill edited in place in an external dir is picked up within the 30 s index-cache TTL, without a restart.
 
-    An in-place SKILL.md edit bumps only the file mtime, which the scan signature (root +
-    immediate-child dir mtimes, tools/skills_tool.py:107-137) cannot see — so the refresh
-    is bounded by _SKILLS_CACHE_TTL_SECONDS (30 s, tools/skills_tool.py:102). We drive the
-    cache clock (time.monotonic, tools/skills_tool.py:728) to prove the bound deterministically.
+    v1.0.0's scan signature keys on each SKILL.md's stamp, so the real signature ("stamp") may
+    surface the edit on the next scan, and must by the TTL. With the signature held constant
+    ("held") only _SKILLS_CACHE_TTL_SECONDS can refresh the cache: the old text stays until the
+    TTL and the new text shows at it. We drive the cache clock (time.monotonic) to prove the
+    bound deterministically.
     """
     shared = tmp_path / "shared-skills"
     shared.mkdir()
@@ -120,6 +124,8 @@ def test_ac_self_f57_b_3(tmp_path, monkeypatch):
 
     clock = {"t": 1000.0}
     monkeypatch.setattr(skills_tool.time, "monotonic", lambda: clock["t"])
+    if signature == "held":
+        monkeypatch.setattr(skills_tool, "_skills_scan_signature", lambda dirs, disabled: ("held",))
 
     # Prime the cache at t=1000: description is "v1".
     primed = {s["name"]: s for s in find_all_skills()}
@@ -136,10 +142,11 @@ def test_ac_self_f57_b_3(tmp_path, monkeypatch):
     os.utime(shared, ns=(root_before.st_atime_ns, root_before.st_mtime_ns))
     os.utime(skill_dir, ns=(child_before.st_atime_ns, child_before.st_mtime_ns))
 
-    # Just under the 30 s bound (age 29 s): signature unchanged -> still cached "v1".
+    # Just under the 30 s bound (age 29 s): a held signature still serves the cached "v1";
+    # the real signature may already see the edit.
     clock["t"] = 1029.0
     within = {s["name"]: s for s in find_all_skills()}
-    assert within["self-f57b-ttl"]["description"] == "v1"
+    assert within["self-f57b-ttl"]["description"] in ({"v1"} if signature == "held" else {"v1", "v2"})
 
     # At the 30 s bound (age 30 s, not < 30): cache is stale -> rescan surfaces "v2",
     # no restart, no clear. Pins the exact TTL, not a looser 31-40 s window.
