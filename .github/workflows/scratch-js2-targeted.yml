@@ -1,0 +1,65 @@
+name: scratch js2 targeted
+
+# Diagnostic only (scratch branch, never merged): evidence for the targeted --isolate-ui.
+# guard: the runner's partition guard passes on the real tree and fails on a planted UI file whose
+#   path contains an isolated entry (vitest filters match by substring, so it lands in both runs).
+# full-a / full-b: two replicas of the real JS & TS checks job (both shards) with --isolate-ui.
+on:
+  push:
+    branches: [scratch/js2-targeted]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: guard (clean tree, then a planted file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - name: Set up the locked JS build toolchain
+        id: node
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '[]'
+          test-environment: 'true'
+      - name: Restore node_modules
+        id: node-modules-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            ui-tui/node_modules
+            ui-tui/packages/*/node_modules
+            tests-js/node_modules
+            web/node_modules
+          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-pnpm${{ steps.node.outputs.pnpm-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
+      - uses: ./.github/actions/retry
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        with:
+          command: just js-install
+      - name: Guard on the clean tree, then on a planted file
+        run: |
+          for s in 1 2; do
+            rc=0; t=$(date +%s)
+            node .github/scripts/run-workspace-checks.mjs --list --shard $s/2 --isolate-ui > "$RUNNER_TEMP/l.txt" 2>&1 || rc=$?
+            echo "clean tree, shard $s/2: exit=$rc in $(( $(date +%s) - t ))s"; cut -c1-200 "$RUNNER_TEMP/l.txt"
+          done
+          P=apps/desktop/src/zz-planted/src/app/right-sidebar/terminal/terminal-drop.test.tsx
+          mkdir -p "$(dirname "$P")"
+          printf "import { it } from 'vitest'\n\nit('planted', () => {})\n" > "$P"
+          rc=0
+          node .github/scripts/run-workspace-checks.mjs --list --shard 1/2 --isolate-ui > "$RUNNER_TEMP/p.txt" 2>&1 || rc=$?
+          echo "planted $P, shard 1/2: exit=$rc"; cut -c1-400 "$RUNNER_TEMP/p.txt"
+          rm -rf apps/desktop/src/zz-planted
+
+  full-a:
+    name: full-a
+    uses: ./.github/workflows/js-tests.yml
+
+  full-b:
+    name: full-b
+    uses: ./.github/workflows/js-tests.yml
