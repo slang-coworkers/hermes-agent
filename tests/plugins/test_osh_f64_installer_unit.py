@@ -223,25 +223,56 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     served = [t for t in spec["types"] if t != spec.get("default_profile", "default")]
     roles = {r: ("orchestrator" if r == spec["orchestrator_profile"] else "worker") for r in served}
     hosts = {r: f"openshell-{spec['project']}-{r}" for r in served}
-    base = {"plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": roles}}}}}
-    assert _installed(base) is False                               # no expected_ssh_host
-    base["plugins"]["entries"]["nv-fleet-gates"]["settings"]["expected_ssh_host"] = hosts
-    assert _installed(base) is False                               # roles+host but no approval floor
-    base["approvals"] = {"mode": "smart"}
-    base["security"] = {"approval": {"transport": "builtin"}}
-    assert _installed(base) is False                               # roles+host+approvals but no §D6 scan guard (F64-P2)
-    base["plugins"]["scan_on_install"] = False
-    assert _installed(base) is False                               # no safety pins (a pre-pin fragment)
-    base["security"]["allow_lazy_installs"] = False
-    assert _installed(base) is False                               # one pin only
-    base["delegation"] = {"max_iterations": "250"}
-    assert _installed(base) is False                               # a pin of the wrong type
-    base["delegation"] = {"max_iterations": 250}
-    assert _installed(base) is False                               # no dashboard.sessions pin (a pre-v1.0.0 fragment)
-    base["dashboard"] = {"sessions": "gateway"}
-    assert _installed(base) is False                               # the pin at the wrong value
-    base["dashboard"] = {"sessions": "legacy"}
-    assert _installed(base) is True                                # roles + host + approval floor + scan guard + pins
+
+    def _full() -> dict:
+        """A fresh, fully pinned fragment: roles + host + approval floor + scan guard + every safety pin."""
+        return {
+            "plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": dict(roles),
+                                                                    "expected_ssh_host": dict(hosts)}}},
+                        "scan_on_install": False},
+            "approvals": {"mode": "smart"},
+            "security": {"approval": {"transport": "builtin"}, "allow_lazy_installs": False},
+            "delegation": {"max_iterations": 250},
+            "dashboard": {"sessions": "legacy"},
+        }
+
+    _ABSENT = object()
+
+    def _only(path: str, value=_ABSENT) -> dict:
+        """``_full()`` with only the field at ``path`` removed (no value) or set to ``value``."""
+        cfg = _full()
+        *parents, leaf = path.split(".")
+        node = cfg
+        for part in parents:
+            node = node[part]
+        if value is _ABSENT:
+            del node[leaf]
+        else:
+            node[leaf] = value
+        return cfg
+
+    gates = "plugins.entries.nv-fleet-gates.settings"
+    assert _installed(_full()) is True                             # the control: every field in place
+    # Each case starts from a fully pinned fragment and removes or corrupts ONE field only.
+    assert _installed(_only(f"{gates}.profile_roles")) is False    # no role map
+    assert _installed(_only(f"{gates}.profile_roles", {**roles, served[0]: "stale"})) is False  # a stale role map
+    assert _installed(_only(f"{gates}.expected_ssh_host")) is False  # no expected_ssh_host
+    assert _installed(_only(f"{gates}.expected_ssh_host", {**hosts, served[0]: "old-host"})) is False  # a stale host
+    assert _installed(_only("approvals.mode")) is False            # approval floor: no approvals.mode
+    assert _installed(_only("security.approval")) is False         # approval floor: no approval transport
+    assert _installed(_only("plugins.scan_on_install")) is False   # no §D6 scan guard (F64-P2)
+    assert _installed(_only("plugins.scan_on_install", True)) is False  # the scan guard switched on
+    pre_pin = _full()
+    del pre_pin["security"]["allow_lazy_installs"], pre_pin["delegation"], pre_pin["dashboard"]
+    assert _installed(pre_pin) is False                            # no safety pins (a pre-pin fragment)
+    assert _installed(_only("security.allow_lazy_installs")) is False  # no lazy-installs pin
+    assert _installed(_only("security.allow_lazy_installs", True)) is False  # the lazy-installs pin lifted
+    assert _installed(_only("delegation.max_iterations")) is False  # no step-cap pin
+    assert _installed(_only("delegation.max_iterations", "250")) is False  # a pin of the wrong type
+    assert _installed(_only("delegation.max_iterations", 100000)) is False  # the cap lifted
+    assert _installed(_only("dashboard.sessions")) is False        # no dashboard.sessions pin (a pre-v1.0.0 fragment)
+    assert _installed(_only("dashboard.sessions", "gateway")) is False  # the pin at the wrong value
+    assert _installed(_full()) is True                             # roles + host + approval floor + scan guard + pins
 
 
 def test_room_steps_carry_payload_and_execute_via_creator():

@@ -8,6 +8,7 @@ On v0.23.6 the key has no reader, so the pin changes nothing there.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -44,16 +45,29 @@ def _hostile(spec: dict, spine: dict) -> None:
     spec["default_config"]["dashboard"] = {"sessions": "gateway"}
 
 
+@contextlib.contextmanager
+def _compose_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """``load(managed_dir=None)``: load compose through its own PluginManager. Every manager is owned from the moment
+    it exists (before discovery), so a load that fails after the package import is purged and unloaded on exit too."""
+    managers: list = []
+
+    def load(managed_dir: Path | None = None):
+        return _load_with_manager(tmp_path, monkeypatch, managed_dir=managed_dir, owner=managers)
+
+    try:
+        yield load
+    finally:
+        _unload(managers)
+
+
 @pytest.fixture
 def rendered(tmp_path, monkeypatch) -> Path:
-    manager, loaded = _load_with_manager(tmp_path, monkeypatch)
-    try:
+    with _compose_loads(tmp_path, monkeypatch) as load:
+        _, loaded = load()
         out = tmp_path / "out"
         out.mkdir()
         loaded.module.compose(str(_spec(tmp_path, _hostile)), str(out))
         yield out
-    finally:
-        _unload([manager])
 
 
 def _run(tmp_path: Path, out_root: Path, identity: str, strip_pin: bool = False) -> dict:
@@ -124,17 +138,15 @@ def floor_start(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
     invalidate_managed_cache()
-    managers = []
-
-    def start():
-        invalidate_managed_cache()
-        managers.append(_load_with_manager(tmp_path, monkeypatch, managed_dir=managed)[0])
-        return managers[-1]
-
     try:
-        yield managed, start
+        with _compose_loads(tmp_path, monkeypatch) as load:
+
+            def start():
+                invalidate_managed_cache()
+                return load(managed)[0]
+
+            yield managed, start
     finally:
-        _unload(managers)
         invalidate_managed_cache()
 
 
@@ -147,6 +159,26 @@ def test_the_compose_start_check_refuses_a_floor_without_the_pin(floor_start, ca
     assert any("does not pin dashboard.sessions" in m for m in _start_errors(caplog)), caplog.text
     # The refusal is enforced, not only logged: every on-demand install is off and onboarding refuses.
     _assert_refused(manager._plugins[PLUGIN_KEY].module, "does not pin dashboard.sessions", tmp_path)
+
+
+def test_a_compose_load_that_fails_after_the_import_is_still_purged_and_unloaded(tmp_path, monkeypatch):
+    """The fixtures' loader owns each manager before discovery: when register() raises after the package import
+    (so the enabled check fails), the imported package and submodules still leave sys.modules on exit."""
+    import tests.plugins.test_nv_coworker_compose_safety_pins as pins
+
+    broken = tmp_path / "broken-compose"
+    shutil.copytree(pins.PLUGIN_SRC, broken)
+    init = broken / "__init__.py"
+    init.write_text(init.read_text(encoding="utf-8") + "\n\ndef register(ctx):  # replaces the real one\n"
+                    "    raise RuntimeError('register fails after the package import')\n", encoding="utf-8")
+    monkeypatch.setattr(pins, "PLUGIN_SRC", broken)
+    package = "hermes_plugins.nv_coworker_compose"
+    with _compose_loads(tmp_path, monkeypatch) as load:
+        with pytest.raises(AssertionError, match="register fails after the package import"):
+            load()
+        left = sorted(n for n in sys.modules if n == package or n.startswith(package + "."))
+        assert package in left and f"{package}.compose" in left, left  # the import happened: something to purge
+    assert not [n for n in left if n in sys.modules]
 
 
 @pytest.fixture

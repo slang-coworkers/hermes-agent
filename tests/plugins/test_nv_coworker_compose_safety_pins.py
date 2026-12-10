@@ -48,8 +48,11 @@ def _compose_of(loaded):
     return sys.modules[f"{loaded.module.__name__}.compose"]
 
 
-def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_dir: Path | None = None):
-    """``_load``, also returning the PluginManager. ``managed_dir`` is HERMES_MANAGED_DIR while register() runs."""
+def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_dir: Path | None = None,
+                       owner: list | None = None):
+    """``_load``, also returning the PluginManager. ``managed_dir`` is HERMES_MANAGED_DIR while register() runs.
+    ``owner``: the caller's list of managers to unload at teardown; the manager joins it as soon as it exists, before
+    discovery, so a load that fails after the package import is still the caller's to purge and unload."""
     home = tmp_path / "hermes-home"
     (home / "plugins").mkdir(parents=True)
     shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
@@ -63,6 +66,8 @@ def _load_with_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_
     if managed_dir is not None:
         monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
     manager = PluginManager()
+    if owner is not None:
+        owner.append(manager)
     manager.discover_and_load()
     loaded = manager._plugins[PLUGIN_KEY]
     assert loaded.enabled is True and loaded.module is not None, getattr(loaded, "error", None)
