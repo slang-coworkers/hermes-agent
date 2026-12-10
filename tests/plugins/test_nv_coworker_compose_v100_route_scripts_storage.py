@@ -50,9 +50,10 @@ def _assert_gate_store(conn: sqlite3.Connection) -> None:
 
 @pytest.mark.parametrize("name", ["check_gate", "pr_ci_gate"])
 def test_an_explicit_gate_path_opens_through_sqlite_supports_wal_helper(tmp_path, monkeypatch, name):
-    module = _load(name, monkeypatch)
+    # The spy is in place before the script loads, so a module-scope import of the helper is seen too.
     spy = mock.Mock(wraps=sqlite_support.apply_wal_with_fallback)
     monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", spy)
+    module = _load(name, monkeypatch)
     conn = _open(module, tmp_path / "gate.db")
     try:
         spy.assert_called_once_with(conn, db_label=GATE_DB)
