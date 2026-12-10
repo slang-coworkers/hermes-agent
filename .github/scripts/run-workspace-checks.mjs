@@ -59,7 +59,12 @@ function parseOptions(argv) {
   try {
     return parseArgs({
       args: argv,
-      options: { concurrency: { type: 'string' }, list: { type: 'boolean' }, shard: { type: 'string' } },
+      options: {
+        concurrency: { type: 'string' },
+        'isolate-ui': { type: 'boolean' },
+        list: { type: 'boolean' },
+        shard: { type: 'string' },
+      },
     }).values
   } catch (err) {
     console.error(`::error::${err.message}`)
@@ -146,7 +151,7 @@ function discoverUnits() {
 function runUnit(unit) {
   return new Promise((resolve) => {
     const started = Date.now()
-    const child = spawn(PNPM, ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {
+    const child = spawn(PNPM, unit.exec ?? ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {
       // Buffer, and do not inherit. Children that share one stdout
       // interleave their lines, and a failure is then hard to read.
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -172,7 +177,7 @@ function runUnit(unit) {
 }
 
 /** @param {{pkg: string, script: string, args: string[]}} unit */
-const describe = (unit) => [labelOf(unit), ...unit.args].join(' ')
+const describe = (unit) => unit.note ?? [labelOf(unit), ...unit.args].join(' ')
 
 async function main() {
   const options = parseOptions(process.argv.slice(2))
@@ -188,6 +193,89 @@ async function main() {
   }
 
   const units = shard ? shardUnits(discovered, shard) : discovered.map((unit) => ({ ...unit, args: [] }))
+  // Fork CI only (UPG-F72): `--isolate-ui` runs the desktop UI test files that leave jsdom state behind in their
+  // own `vitest --isolate` invocation, and every other UI file in the shared (isolate:false) run as before. jsdom
+  // 29.1.1 keeps the sheet of a <style> nested in a removed subtree: terminal-drop.test.ts (29 real xterm
+  // terminals) leaves 309 sheets / 81,782 rules in its worker, and a later chat-sidebar.integration there took
+  // 20-25 s instead of ~2 s, past its 30 s timeout on the 4-vCPU fork runners. ISOLATED_UI_FILES: every UI file a
+  // CI survey (shared workers, both shards) saw leave style sheets after the per-file reset; terminal-drop left
+  // 309 sheets / 81,784 rules, the other 27 files 1-16 sheets of a few rules. Both file sets derive from `vitest
+  // list --project ui` (the project's own glob); the job fails unless each UI file runs in exactly one of them.
+  if (options['isolate-ui']) {
+    const ISOLATED_UI_FILES = [
+      'src/app/capabilities/index.test.tsx',
+      'src/app/capabilities/plugins/plugins-page-header.test.tsx',
+      'src/app/capabilities/skills/skills-tab.test.tsx',
+      'src/app/chat/preview-tile-live-body.test.tsx',
+      'src/app/chat/sidebar/ia-metrics.test.tsx',
+      'src/app/chat/sidebar/simplified-new-session.test.tsx',
+      'src/app/right-sidebar/terminal/terminal-drop.test.ts',
+      'src/app/routines/routines.test.tsx',
+      'src/app/settings/config-settings.test.tsx',
+      'src/app/settings/delegation-model-provider-field.test.tsx',
+      'src/app/settings/delegation-route-regressions.test.tsx',
+      'src/app/settings/delegation-settings-integration.test.tsx',
+      'src/app/settings/delegation/model-route-dialog.test.tsx',
+      'src/app/settings/gateway-settings.test.tsx',
+      'src/app/settings/model-settings.test.tsx',
+      'src/app/settings/plugin-install-modal.test.tsx',
+      'src/app/settings/simplified-agent-feedback.test.tsx',
+      'src/app/webhooks/index.test.tsx',
+      'src/components/assistant-ui/catalog-install-tool.test.tsx',
+      'src/components/pane-shell/tree/renderer/keep-alive-panes.test.tsx',
+      'src/components/pane-shell/tree/renderer/route-collapse.test.tsx',
+      'src/components/ui/dialog-dismiss-repro.test.tsx',
+      'src/components/ui/dialog-portal-context.test.tsx',
+      'src/i18n/bots-cron.test.tsx',
+      'src/lib/find-in-page-scope.test.ts',
+      'src/plugins/hermes-bots/create-agent-lazy-profile.test.tsx',
+      'src/plugins/hermes-bots/create-agent-warnings.test.tsx',
+      'src/plugins/hermes-bots/cron-create-dialog.test.tsx',
+    ]
+    const ui = units.findIndex((unit) => labelOf(unit) === 'apps/desktop :: check:test:ui')
+    const desktop = join(process.cwd(), 'apps/desktop')
+    const { tmpdir } = await import('node:os')
+    const vitest = ['--dir', 'apps/desktop', 'exec', 'vitest']
+    const uiFiles = (filters) => {
+      const out = join(tmpdir(), `ui-files-${process.pid}-${Date.now()}.json`)
+      execFileSync(PNPM, [...vitest, 'list', '--project', 'ui', '--filesOnly', `--json=${out}`, ...filters], {
+        stdio: ['ignore', 'ignore', 'inherit'],
+        shell: process.platform === 'win32',
+      })
+      const files = JSON.parse(readFileSync(out, 'utf-8'))
+      return files.map((entry) => relative(desktop, entry.file).split('\\').join('/'))
+    }
+    const script = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf-8')).scripts['check:test:ui']
+    const all = uiFiles([])
+    const shared = all.filter((file) => !ISOLATED_UI_FILES.includes(file))
+    const inShared = new Set(uiFiles(shared))
+    const inIsolated = new Set(ISOLATED_UI_FILES.length > 0 ? uiFiles(ISOLATED_UI_FILES) : [])
+    const wrong = [
+      ...all.filter((file) => inShared.has(file) === inIsolated.has(file)),
+      ...ISOLATED_UI_FILES.filter((file) => !all.includes(file)),
+    ]
+    if (ui === -1 || script !== 'vitest run --project ui' || wrong.length > 0) {
+      console.error(
+        `::error::--isolate-ui: each desktop UI test file must run in exactly one of the shared and isolated ` +
+          `invocations (check:test:ui must be 'vitest run --project ui'); not so for: ${wrong.join(', ') || script}`,
+      )
+      process.exit(1)
+    }
+    const { args } = units[ui]
+    units[ui] = {
+      ...units[ui],
+      exec: [...vitest, 'run', '--project', 'ui', ...args, ...shared],
+      note: `apps/desktop :: check:test:ui ${args.join(' ')} (shared: ${shared.length} of ${all.length} files)`.trim(),
+    }
+    if (ISOLATED_UI_FILES.length > 0 && (!shard || shard.index === 1)) {
+      units.push({
+        ...units[ui],
+        args: [],
+        exec: [...vitest, 'run', '--project', 'ui', '--isolate', ...ISOLATED_UI_FILES],
+        note: `apps/desktop :: check:test:ui --isolate ${ISOLATED_UI_FILES.join(' ')}`,
+      })
+    }
+  }
   if (units.length === 0) {
     console.error(`::error::Shard ${options.shard} has no checks — refusing to report green having run nothing.`)
     process.exit(1)
