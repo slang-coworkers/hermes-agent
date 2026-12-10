@@ -12,11 +12,11 @@ permissions:
 
 jobs:
   probe:
-    name: bisect (${{ matrix.group }})
+    name: bisect (file ${{ matrix.group }})
     strategy:
       fail-fast: false
       matrix:
-        group: [all, G1, G2, G3, G4, G5, G6, none]
+        group: ['57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70']
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -65,6 +65,7 @@ jobs:
             G5) L=$(sed -n '57,70p' ../../.github/scratch-js2/pre.txt) ;;
             G6) L=$(sed -n '71,82p' ../../.github/scratch-js2/pre.txt) ;;
             none) L="" ;;
+            *) L=$(sed -n "${{ matrix.group }}p" ../../.github/scratch-js2/pre.txt) ;;
           esac
           echo "files: $(echo $L | wc -w) predecessors"
           pnpm exec vitest run --project ui --maxWorkers=1 --logHeapUsage $L src/app/chat/sidebar/chat-sidebar.integration.test.tsx > "$RUNNER_TEMP/b.log" 2>&1 || echo "vitest exit $?"
