@@ -192,15 +192,18 @@ def test_2_a_human_auto_chat_sends_5m_until_its_first_long_pause_then_1h_for_goo
     _respond(agent, _request("5m"), at=t0 + 240)
     assert not maybe_upgrade_cache_tier(agent, now=t0 + 240 + 299), "the TTL changed while the 5m entry was warm"
     warmer = pcl.get_prompt_cache_warmer(agent)
-    warmer.last_sent_at = t0 + 240 + 250  # a keep-alive whose reply is still due
-    assert not maybe_upgrade_cache_tier(agent, now=t0 + 240 + 301), "the TTL changed under an in-flight refresh"
+    in_flight = []
 
-    def _unreachable(_run):
-        raise ConnectionError("refresh never reached the provider")
+    def _unreachable(run):
+        # Dispatch marks this keep-alive in flight, as the real send does: its reply is still due.
+        warmer._set_in_flight(run, t0 + 240 + 250)
+        in_flight.append(maybe_upgrade_cache_tier(agent, now=t0 + 240 + 301))
+        raise ConnectionError("the keep-alive's provider call failed")
     monkeypatch.setattr(warmer, "_send", _unreachable)
     with monkeypatch.context() as at_send:
         at_send.setattr(time, "time", lambda: t0 + 240 + 250)
         _fire(warmer)  # that keep-alive fails: it renewed nothing, so it stops counting as a touch
+    assert in_flight == [False], "the TTL changed under an in-flight refresh"
 
     assert maybe_upgrade_cache_tier(agent, now=t0 + 240 + 301)  # the first pause past five minutes
     assert _markers(agent) == {"1h"}

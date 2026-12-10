@@ -259,6 +259,25 @@ def test_workflow_requires_the_crash_journey_manifest(tmp_path, monkeypatch):
         "install: ok\nmid_fetch: failed\n")
 
 
+def test_plan_fails_when_the_crash_journey_is_missing(tmp_path):
+    """The plan refuses a matrix without the crash journey: its manifest check runs only in that
+    journey's job, so a plan that drops the file would let the other journeys pass alone."""
+    from tests.ci import workflow_steps
+
+    yaml = pytest.importorskip("hermes_yaml")
+    wf = yaml.safe_load((_REPO / ".github/workflows/windows-install-update-e2e.yml").read_text(encoding="utf-8-sig"))
+    plan = next(s for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan")
+    suite = tmp_path / _SUITE
+    suite.mkdir(parents=True)
+    for journey in (_REPO / _SUITE).glob("test_*.py"):
+        if journey.name != Path(crash.__file__).name:
+            (suite / journey.name).write_text("", encoding="utf-8")
+    with pytest.raises(AssertionError, match="required crash journey missing"):
+        workflow_steps.outputs(plan, {"inputs": {}}, tmp_path)
+    (suite / Path(crash.__file__).name).write_text("", encoding="utf-8")
+    assert Path(crash.__file__).name in json.loads(workflow_steps.outputs(plan, {"inputs": {}}, tmp_path)["shards"])
+
+
 # Review 5411223855 (crash-cell timing): while the hold filter blocks git, the op and index.lock
 # cannot move, so a starved runner must get more wall time, never fewer looks, before the verdict.
 def test_mid_git_hold_verdict_needs_looks_as_well_as_seconds(tmp_path, monkeypatch):

@@ -180,6 +180,7 @@ async def run_process_watcher_case(monkeypatch, tmp_path, request, surface_a, ow
                 _transfer_to_parent(rig, leg)
             if ticks >= 2 or (path == "agent" and owner != "live_handoff"):
                 leg.proc.mark_exited(2)
+                leg.proc._completion_event.set()
 
         with monkeypatch.context() as clock:
             clock.setattr(asyncio, "sleep", tick)
