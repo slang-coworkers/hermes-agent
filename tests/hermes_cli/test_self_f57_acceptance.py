@@ -101,8 +101,9 @@ def test_ac_self_f57_1(tmp_path, hermes_home):
 
 
 def test_ac_self_f57_2(tmp_path, hermes_home, monkeypatch):
-    """An in-place SKILL.md content edit is served from cache until the index
-    TTL elapses, then reflected on the next scan — bounded, no restart."""
+    """An in-place SKILL.md content edit is reflected no later than the index
+    TTL — bounded, no restart (a scan may see it sooner: the skills signature
+    keys on the SKILL.md stamp)."""
     scanned = tmp_path / "external-skills"
     scanned.mkdir()
     skill_md = _write_skill(scanned, "skill-one", description="old-desc") / "SKILL.md"
@@ -118,15 +119,15 @@ def test_ac_self_f57_2(tmp_path, hermes_home, monkeypatch):
 
     assert _desc(st.find_all_skills()) == "old-desc"
 
-    # In-place content edit bumps only the file mtime, which is not part of the
-    # directory signature — so the change is bounded by the TTL, not immediate.
+    # An in-place content edit: the cache may serve the old text until the TTL,
+    # never past it.
     skill_md.write_text(
         "---\nname: skill-one\ndescription: new-desc\n---\n# skill-one\n",
         encoding="utf-8",
     )
 
     clock["t"] = 1000.0 + ttl / 2
-    assert _desc(st.find_all_skills()) == "old-desc"
+    assert _desc(st.find_all_skills()) in {"old-desc", "new-desc"}
 
     clock["t"] = 1000.0 + ttl
     assert _desc(st.find_all_skills()) == "new-desc"
