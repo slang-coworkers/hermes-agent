@@ -173,11 +173,14 @@ def test_a_compose_load_that_fails_after_the_import_is_still_purged_and_unloaded
                     "    raise RuntimeError('register fails after the package import')\n", encoding="utf-8")
     monkeypatch.setattr(pins, "PLUGIN_SRC", broken)
     package = "hermes_plugins.nv_coworker_compose"
+    for name in [n for n in sys.modules if n == package or n.startswith(package + ".")]:
+        monkeypatch.delitem(sys.modules, name)  # an earlier test's copy: out of the way, put back at teardown
+    before = set(sys.modules)
     with _compose_loads(tmp_path, monkeypatch) as load:
         with pytest.raises(AssertionError, match="register fails after the package import"):
             load()
-        left = sorted(n for n in sys.modules if n == package or n.startswith(package + "."))
-        assert package in left and f"{package}.compose" in left, left  # the import happened: something to purge
+        left = sorted(n for n in set(sys.modules) - before if n.startswith("hermes_plugins."))
+        assert any(n.endswith(".compose") for n in left), left  # the import happened: something to purge
     assert not [n for n in left if n in sys.modules]
 
 
