@@ -1,0 +1,85 @@
+name: SCRATCH upg-f68 macOS diag
+
+# SCRATCH branch only (scratch/upg-f68-macos-*): never merge. Runs tests/plugins/test_upg_f68_acceptance.py
+# on macOS exactly as the OS-specific lane does (scripts/run_tests.sh, -m "platforms and not integration"),
+# but with a long per-file bound so a stall shows how long it lasts, plus stack dumps of every Python
+# process in the test tree, ps snapshots and the authority/runner logs.
+
+on:
+  push:
+    branches: ['scratch/upg-f68-macos-*']
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: diag ${{ matrix.mode }} ${{ matrix.rep }}
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {mode: alone, rep: 1}
+          - {mode: alone, rep: 2}
+          - {mode: loaded, rep: 1}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          packages: 'ripgrep,pnpm'
+          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
+          test-environment: 'true'
+          prune-python-cache: true
+          save-tools-cache: 'false'
+          save-python-cache: 'false'
+          save-node-cache: 'false'
+
+      - name: Run the file with diagnostics
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+          HERMES_TEST_WORKERS: '16'
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          set -uo pipefail
+          D="$RUNNER_TEMP/diag"
+          mkdir -p "$D/reg" "$D/fh" "$D/snap"
+          SP="$("$HERMES_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          "$HERMES_PYTHON" .github/scratch-upg-f68/install_hooks.py "$D" "$SP"
+          { sysctl hw.ncpu hw.memsize; sw_vers; ulimit -a; echo "TMPDIR=${TMPDIR:-}"; } > "$D/host.txt" 2>&1
+          BURN=()
+          if [ "$MODE" = loaded ]; then
+            for i in 1 2 3 4 5 6; do yes > /dev/null & BURN+=($!); done
+          fi
+          "$HERMES_PYTHON" .github/scratch-upg-f68/watch.py "$D" 3600 &
+          W=$!
+          run() {
+            local tag="$1"; shift
+            echo "=== $tag start $(date -u +%H:%M:%S)" | tee -a "$D/timeline.txt"
+            local t0; t0=$(date +%s)
+            scripts/run_tests.sh --files tests/plugins/test_upg_f68_acceptance.py --file-timeout 1200 --file-retries 0 -- \
+              -m "platforms and not integration" -v --tb=short --durations=0 "$@" 2>&1 | tee "$D/run-$tag.log"
+            echo "=== $tag rc=${PIPESTATUS[0]} wall=$(( $(date +%s) - t0 ))s" | tee -a "$D/timeline.txt"
+          }
+          run full
+          run transient_alone -k "test_ac_upg_f68_19 and transient_retry"
+          run midturn_alone -k "test_ac_upg_f68_19 and restart_mid_turn"
+          touch "$D/STOP"
+          wait "$W"
+          for p in ${BURN[@]+"${BURN[@]}"}; do kill "$p"; done
+          cat "$D/timeline.txt"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: upg-f68-diag-${{ matrix.mode }}-${{ matrix.rep }}
+          path: ${{ runner.temp }}/diag
+          retention-days: 5
