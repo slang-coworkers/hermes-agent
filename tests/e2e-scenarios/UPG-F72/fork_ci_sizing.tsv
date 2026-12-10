@@ -1,3 +1,4 @@
 workflow	job	key	value	authority
 tests.yml	test	timeout-minutes	90	msg-602
+tests.yml	e2e	timeout-minutes	90	UPG-F72: ubuntu-latest has 4 vCPU (upstream's 8); v1.0.0's e2e suite outgrew 30 minutes on it (dispatch runs 48490681966 and 48491843053 timed out)
 windows-install-update-e2e.yml	install-update	timeout-minutes	45	msg-3924 superseded by the UPG-F71 re-pin: upstream now shards one journey per runner at 45 min, so the fork's 2-slice/150-min disk workaround is dropped (CONFLICTS-v0.23.6.md, windows-install-update-e2e.yml [HAND]) [codex r1+r2]
