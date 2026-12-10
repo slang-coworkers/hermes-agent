@@ -648,7 +648,9 @@ sys.exit(main())
 
 
 class _ModelStub:
-    """An OpenAI-compatible loopback endpoint. Each request blocks on `gate` and answers `reply`."""
+    """An OpenAI-compatible loopback endpoint. Each chat request blocks on `gate` and answers `reply`. Any other
+    POST (the daemon's model-metadata probes, e.g. Ollama's `/api/show`) gets an immediate 404, as from a real
+    OpenAI-compatible server: the gate holds the delivery's turn, never the daemon's startup or preflight."""
 
     def __init__(self, reply):
         self.reply, self.gate, self.served, self.requests = reply, threading.Event(), threading.Event(), []
@@ -659,7 +661,12 @@ class _ModelStub:
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 stub.requests.append(request)
-                if stub.errors and request.get("messages"):
+                if not request.get("messages"):
+                    # Held on the gate, each probe cost the daemon its probe client's 5 s timeout (two per start,
+                    # more before the turn's first call) on every start made with the gate shut.
+                    self.send_error(404)
+                    return
+                if stub.errors:
                     raw = json.dumps({"error": {"message": "rate limit exceeded", "type": "rate_limit"}}).encode()
                     self.send_response(stub.errors.pop(0))
                     self.send_header("Content-Type", "application/json")
