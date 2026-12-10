@@ -18,9 +18,8 @@ from pathlib import Path
 
 import pytest
 
-# gate is a fixture, used by name.
 from tests.plugins.test_nv_coworker_compose_safety_pins import (
-    ROOT, _load, _read, _rendered_fragment, _spec, _start_errors, gate)
+    ROOT, _load, _load_with_manager, _read, _rendered_fragment, _spec, _start_errors)
 
 import hermes_yaml as yaml
 
@@ -102,9 +101,28 @@ def _floor_without_the_pin(dashboard) -> dict:
     return frag
 
 
+@pytest.fixture
+def floor_start(tmp_path, monkeypatch):
+    """A managed dir and ``start``: load compose through Hermes' PluginManager with HERMES_MANAGED_DIR at that dir,
+    so register() runs the start-time check (the safety-pins suite's ``gate``, without its fragment)."""
+    from hermes_cli.managed_scope import invalidate_managed_cache
+    managed = tmp_path / "managed-dir"
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
+    invalidate_managed_cache()
+
+    def start():
+        invalidate_managed_cache()
+        return _load_with_manager(tmp_path, monkeypatch, managed_dir=managed)[0]
+
+    yield managed, start
+    invalidate_managed_cache()
+
+
 @pytest.mark.parametrize("dashboard", _WITHOUT_THE_PIN)
-def test_the_compose_start_check_refuses_a_floor_without_the_pin(gate, caplog, dashboard):
-    managed, start = gate
+def test_the_compose_start_check_refuses_a_floor_without_the_pin(floor_start, caplog, dashboard):
+    managed, start = floor_start
     (managed / "config.yaml").write_text(yaml.safe_dump(_floor_without_the_pin(dashboard)), encoding="utf-8")
     caplog.set_level(logging.ERROR)
     start()
