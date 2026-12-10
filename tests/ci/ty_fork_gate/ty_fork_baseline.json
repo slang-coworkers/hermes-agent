@@ -1,9 +1,19 @@
 {
-  "schema": 1,
-  "purpose": "Baseline of the blocking ty gate on this fork line: the ty result of the previous fork line, scanned from baseline_sha with the gate's pinned ty (ty_fork_gate.py). blocking_errors and key_digest are written by `ty_fork_gate.py baseline --write`.",
-  "baseline_ref": "release/v0.23.6-e2e-fixed",
-  "baseline_sha": "b4c388bd4645f6faf6326cf17c3e9d1ec00f7f7a",
+  "schema": 2,
+  "purpose": "Baselines of the blocking ty gate on this fork line (ty_fork_gate.py). A HEAD error passes only when its stable key (rule, path, message) is in the upstream result OR in the fork_line result. upstream = the pure upstream tag this line is built on (plugin-only port: upstream's own errors are excused, not fixed); fork_line = the previous fork line. Each blocking_errors and key_digest is written by `ty_fork_gate.py baseline --write`.",
   "ty_version": "1.1.0",
-  "blocking_errors": 14378,
-  "key_digest": "a26265e49a9ae37c3f99deba86e54b14afd72691f98f421b2ecd81fd5efebf64"
+  "baselines": {
+    "upstream": {
+      "ref": "v1.0.0",
+      "sha": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+      "blocking_errors": 12111,
+      "key_digest": "159129dc1a9cd9514a95109d1f2d8810e357f694b1afbe0fe9330c04901014b2"
+    },
+    "fork_line": {
+      "ref": "release/v0.23.6-e2e-fixed",
+      "sha": "b4c388bd4645f6faf6326cf17c3e9d1ec00f7f7a",
+      "blocking_errors": 14378,
+      "key_digest": "a26265e49a9ae37c3f99deba86e54b14afd72691f98f421b2ecd81fd5efebf64"
+    }
+  }
 }

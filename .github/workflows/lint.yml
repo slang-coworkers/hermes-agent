@@ -192,9 +192,9 @@ jobs:
           fi
           exit "$rc"
 
-      # Fork line: the blocking ty gate compares HEAD with the previous fork line's ty result (pinned in
-      # tests/ci/ty_fork_gate/ty_fork_baseline.json), not with the PR base, whose report above stays advisory.
-      - name: ty gate (fork line) against the previous fork line
+      # Fork line: the blocking ty gate excuses a HEAD error only when pure upstream OR the previous fork line has its
+      # key (both pinned in tests/ci/ty_fork_gate/ty_fork_baseline.json); the PR-base report above stays advisory.
+      - name: ty gate (fork line) against upstream and the previous fork line
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         run: python tests/ci/ty_fork_gate/ty_fork_gate.py gate --summary "$GITHUB_STEP_SUMMARY"
 
