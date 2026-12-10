@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.plugins.test_nv_coworker_compose_safety_pins import (
-    ROOT, _load, _load_with_manager, _read, _rendered_fragment, _spec, _start_errors)
+    PLUGIN_KEY, ROOT, _assert_refused, _load_with_manager, _read, _rendered_fragment, _spec, _start_errors)
 
 import hermes_yaml as yaml
 
@@ -46,11 +46,14 @@ def _hostile(spec: dict, spine: dict) -> None:
 
 @pytest.fixture
 def rendered(tmp_path, monkeypatch) -> Path:
-    loaded = _load(tmp_path, monkeypatch)
-    out = tmp_path / "out"
-    out.mkdir()
-    loaded.module.compose(str(_spec(tmp_path, _hostile)), str(out))
-    return out
+    manager, loaded = _load_with_manager(tmp_path, monkeypatch)
+    try:
+        out = tmp_path / "out"
+        out.mkdir()
+        loaded.module.compose(str(_spec(tmp_path, _hostile)), str(out))
+        yield out
+    finally:
+        _unload([manager])
 
 
 def _run(tmp_path: Path, out_root: Path, identity: str, strip_pin: bool = False) -> dict:
@@ -101,6 +104,16 @@ def _floor_without_the_pin(dashboard) -> dict:
     return frag
 
 
+def _unload(managers: list) -> None:
+    """A standalone PluginManager is not one the suite reset visits: purge its plugin package and submodules from
+    sys.modules, then unload it, while the test's environment is still in place."""
+    from hermes_cli.plugins import _clear_plugin_submodules
+
+    for manager in managers:
+        _clear_plugin_submodules(manager)
+        manager.unload()
+
+
 @pytest.fixture
 def floor_start(tmp_path, monkeypatch):
     """A managed dir and ``start``: load compose through Hermes' PluginManager with HERMES_MANAGED_DIR at that dir,
@@ -111,40 +124,68 @@ def floor_start(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
     invalidate_managed_cache()
+    managers = []
 
     def start():
         invalidate_managed_cache()
-        return _load_with_manager(tmp_path, monkeypatch, managed_dir=managed)[0]
+        managers.append(_load_with_manager(tmp_path, monkeypatch, managed_dir=managed)[0])
+        return managers[-1]
 
-    yield managed, start
-    invalidate_managed_cache()
+    try:
+        yield managed, start
+    finally:
+        _unload(managers)
+        invalidate_managed_cache()
 
 
 @pytest.mark.parametrize("dashboard", _WITHOUT_THE_PIN)
-def test_the_compose_start_check_refuses_a_floor_without_the_pin(floor_start, caplog, dashboard):
+def test_the_compose_start_check_refuses_a_floor_without_the_pin(floor_start, caplog, tmp_path, dashboard):
     managed, start = floor_start
     (managed / "config.yaml").write_text(yaml.safe_dump(_floor_without_the_pin(dashboard)), encoding="utf-8")
     caplog.set_level(logging.ERROR)
-    start()
+    manager = start()
     assert any("does not pin dashboard.sessions" in m for m in _start_errors(caplog)), caplog.text
+    # The refusal is enforced, not only logged: every on-demand install is off and onboarding refuses.
+    _assert_refused(manager._plugins[PLUGIN_KEY].module, "does not pin dashboard.sessions", tmp_path)
 
 
-@pytest.mark.parametrize("dashboard", [*_WITHOUT_THE_PIN, pytest.param({"sessions": "legacy"}, id="pinned")])
-def test_nv_fleet_gates_refuses_a_subagent_under_a_floor_without_the_pin(tmp_path, monkeypatch, dashboard):
+@pytest.fixture
+def fleet_gates_under(tmp_path, monkeypatch):
+    """``load(floor)``: write ``floor`` as the managed fragment, point HERMES_MANAGED_DIR at it BEFORE plugin
+    discovery, and load nv-fleet-gates through Hermes' PluginManager; the manager is unloaded at teardown, and the
+    product-hook registry's published name is put back as it was (a first load publishes its own copy there)."""
     from hermes_cli.managed_scope import invalidate_managed_cache
     from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
 
     managed = tmp_path / "managed-dir"
     managed.mkdir()
-    (managed / "config.yaml").write_text(yaml.safe_dump(_floor_without_the_pin(dashboard)), encoding="utf-8")
-    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
-    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
-    invalidate_managed_cache()
-    try:
-        reason = module._delegation_floor_refusal()
-    finally:
+    managers = []
+    monkeypatch.setitem(sys.modules, "nv_fleet_gates_product_hooks", sys.modules.get("nv_fleet_gates_product_hooks"))
+    if sys.modules["nv_fleet_gates_product_hooks"] is None:
+        monkeypatch.delitem(sys.modules, "nv_fleet_gates_product_hooks")
+
+    def load(floor: dict):
+        (managed / "config.yaml").write_text(yaml.safe_dump(floor), encoding="utf-8")
+        monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
         invalidate_managed_cache()
+        managers.append(load_fleet_gates(tmp_path, monkeypatch))
+        return managers[-1]
+
+    try:
+        yield load
+    finally:
+        _unload(managers)
+        invalidate_managed_cache()
+
+
+@pytest.mark.parametrize("dashboard", [*_WITHOUT_THE_PIN, pytest.param({"sessions": "legacy"}, id="pinned")])
+def test_nv_fleet_gates_refuses_a_subagent_under_a_floor_without_the_pin(fleet_gates_under, dashboard):
+    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _act, _gate, _loaded, _msg
+
+    manager = fleet_gates_under(_floor_without_the_pin(dashboard))
+    _loaded(manager)  # enabled, no load error, and its pre_tool_call veto is registered
+    directive = _gate(manager, "delegate_task", {"goal": "summarise the open issues"})
     if dashboard == {"sessions": "legacy"}:
-        assert reason is None
+        assert directive is None, directive
     else:
-        assert reason and "does not pin dashboard.sessions" in reason, reason
+        assert _act(directive) == "block" and "does not pin dashboard.sessions" in _msg(directive), directive
