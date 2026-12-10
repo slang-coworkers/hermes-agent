@@ -24,7 +24,7 @@ Fail-closed (exit 2): a missing or unreadable spec, a duplicate key anywhere in 
 with any other, a baseline SHA other than the pinned one, a spec for another ty version than the gate pins, a ty
 binary that is not that version (or whose ``--version`` probe fails), a baseline commit that cannot be read, a ty
 configuration that differs between HEAD and a baseline commit, an untracked ty config file at a scanned root, a ty
-report entry that is not a well-formed diagnostic, a file with a diagnostic that cannot be parsed for its scope, or a
+report entry that is not a well-formed diagnostic or whose line is past the end of its file, a file with a diagnostic that cannot be parsed for its scope, or a
 baseline scan whose count or key digest differs from the spec. ``TY_CONFIG_FILE`` is cleared and user-level config
 discovery points at an empty directory for every scan. The spec's counts and digests are written by
 ``ty_fork_gate.py baseline --write``, never by hand.
@@ -132,7 +132,7 @@ def ty_config_digest(root: Path) -> str:
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
     tracked = [os.fsdecode(raw) for raw in lb._git_bytes(root, "ls-files", "-z").split(b"\0") if raw]
     for name in _TY_CONFIG_NAMES:
-        if (root / name).exists() and name not in tracked:
+        if name not in tracked and ((root / name).exists() or (root / name).is_symlink()):
             raise BaselineUnavailable(f"untracked ty config {name} at {root}: remove it before running the gate")
     h = hashlib.sha256(json.dumps(pyproject.get("tool", {}).get("ty"), sort_keys=True).encode("utf-8"))
     for rel in sorted(r for r in tracked if r.rsplit("/", 1)[-1] in _TY_CONFIG_NAMES):
@@ -164,7 +164,8 @@ def _validate_report(data: object) -> list[dict]:
         raise BaselineUnavailable("ty report is not a list")
     for e in data:
         loc = e.get("location") if isinstance(e, dict) else None
-        begin = ((loc.get("positions") or {}).get("begin") or {}) if isinstance(loc, dict) else {}
+        positions = loc.get("positions") if isinstance(loc, dict) else None
+        begin = positions.get("begin") if isinstance(positions, dict) else None
         line = begin.get("line") if isinstance(begin, dict) else None
         if not (
             isinstance(e, dict)
@@ -181,10 +182,12 @@ def _validate_report(data: object) -> list[dict]:
     return data
 
 
-def _scopes(root: Path, rel: str) -> list[tuple[int, int, str]]:
-    """``(first_line, last_line, qualname)`` of every class and function in ``root/rel``, decorators included."""
+def _scopes(root: Path, rel: str) -> tuple[list[tuple[int, int, str]], int]:
+    """``(scopes, line_count)``: ``(first_line, last_line, qualname)`` of every class and function in ``root/rel``,
+    decorators included, and the file's number of lines."""
     try:
-        tree = ast.parse((root / rel).read_bytes(), filename=rel)
+        source = (root / rel).read_bytes()
+        tree = ast.parse(source, filename=rel)
     except (OSError, SyntaxError, ValueError) as exc:
         raise BaselineUnavailable(f"cannot parse {rel} to find a diagnostic's enclosing scope: {exc}") from exc
     out: list[tuple[int, int, str]] = []
@@ -200,7 +203,7 @@ def _scopes(root: Path, rel: str) -> list[tuple[int, int, str]]:
                 walk(child, prefix)
 
     walk(tree, "")
-    return out
+    return out, len(source.splitlines())
 
 
 def scope_of(scopes: list[tuple[int, int, str]], line: int) -> str:
@@ -215,11 +218,15 @@ def blocking(raw: str, root: Path) -> list[dict]:
     data = _validate_report(json.loads(raw))
     ignore, prefixes = frozenset(lb.DEFAULT_TY_IGNORE_RULES), lb.DEFAULT_TY_EXCLUDE_PREFIXES
     entries = [e for e in lint_diff._normalize_ty(data) if lint_diff._is_blocking_ty(e, ignore, prefixes)]
-    cache: dict[str, list[tuple[int, int, str]]] = {}
+    cache: dict[str, tuple[list[tuple[int, int, str]], int]] = {}
     for e in entries:
         if e["path"] not in cache:
             cache[e["path"]] = _scopes(root, e["path"])
-        e["scope"] = scope_of(cache[e["path"]], int(e["line"]))
+        scopes, line_count = cache[e["path"]]
+        line = int(e["line"])
+        if line > max(line_count, 1):
+            raise BaselineUnavailable(f"diagnostic line {line} is past the end of {e['path']} ({line_count} lines)")
+        e["scope"] = scope_of(scopes, line)
     return entries
 
 

@@ -38,6 +38,12 @@ def _wrapped_ty(tmp_path: Path, ty_bin: str) -> str:
         "                                 check=True).stdout)\n"
         "if (cwd / 'EMIT_NULL').exists():\n"
         "    data = [None]\n"
+        "if (cwd / 'LINE_PAST_END').exists():\n"
+        "    for e in data:\n"
+        "        if e['location']['path'] == 'pkg/existing.py':\n"
+        "            e['location']['positions']['begin']['line'] = 999\n"
+        "if (cwd / 'POSITIONS_LIST').exists():\n"
+        "    data[0]['location']['positions'] = [1]\n"
         "if (cwd / 'RULE_SWAP').exists():\n"
         "    for e in data:\n"
         "        if e['location']['path'] == 'pkg/existing.py':\n"
@@ -178,7 +184,8 @@ def test_scope_of_names_the_innermost_class_or_function(tmp_path):
         "w = 3\n"  # 11
     )
     (tmp_path / "m.py").write_text(src, encoding="utf-8")
-    scopes = ty_fork_gate._scopes(tmp_path, "m.py")
+    scopes, line_count = ty_fork_gate._scopes(tmp_path, "m.py")
+    assert line_count == 11
     got = {line: ty_fork_gate.scope_of(scopes, line) for line in range(1, 12)}
     assert got == {1: "<module>", 2: "A", 3: "A.m", 4: "A.m", 5: "A.m.inner", 6: "A.m.inner", 7: "A.m", 8: "A",
                    9: "f", 10: "f", 11: "<module>"}
@@ -310,6 +317,11 @@ def test_scans_ignore_outside_ty_config_and_fail_closed_on_an_untracked_one(tmp_
         (repo / name).write_text("[rules]\n", encoding="utf-8")
         assert _gate(repo, ty_bin) == 2, name
         (repo / name).unlink()
+        # ... and so does a dangling symlink by that name.
+        (repo / name).symlink_to("missing.toml")
+        assert not (repo / name).exists()
+        assert _gate(repo, ty_bin) == 2, f"dangling {name}"
+        (repo / name).unlink()
     assert _gate(repo, ty_bin) == 0
 
 
@@ -318,6 +330,14 @@ def test_a_malformed_report_or_an_unparsable_file_fails_closed(tmp_path, monkeyp
     (repo / "EMIT_NULL").write_text("", encoding="utf-8")
     assert _gate(repo, ty_bin) == 2
     (repo / "EMIT_NULL").unlink()
+    # A grandfathered module-level error reported past the end of its one-line file is not that error.
+    (repo / "LINE_PAST_END").write_text("", encoding="utf-8")
+    assert _gate(repo, ty_bin) == 2
+    (repo / "LINE_PAST_END").unlink()
+    # positions as a list is not a diagnostic: exit 2, not a traceback.
+    (repo / "POSITIONS_LIST").write_text("", encoding="utf-8")
+    assert _gate(repo, ty_bin) == 2
+    (repo / "POSITIONS_LIST").unlink()
     (repo / "pkg/broken.py").write_text("B = 1  # PLANTED_TY\ndef (:\n", encoding="utf-8")
     assert _gate(repo, ty_bin) == 2
     (repo / "pkg/broken.py").unlink()
