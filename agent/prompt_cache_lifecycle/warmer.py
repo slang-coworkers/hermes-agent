@@ -169,7 +169,10 @@ class _Run:
     #: the provider returned (``reply``), the reservation and send time admission made right before it
     #: (``reserved`` / ``sent_at``), whether admission refused it there (``refused``), and whether the request
     #: differs from the replay built for this prefix (``replaced``: its reply certifies nothing on the clock).
+    #: ``dispatches`` counts the provider calls this keep-alive made (a 401 resend is the second): each attempt
+    #: between the auxiliary hooks reads it to tell whether that attempt itself reached the provider.
     sent_kwargs: Optional[dict[str, Any]] = None
+    dispatches: int = 0
     #: The decision admission reserves against (set by ``_refresh`` before the send).
     decision: Any = None
     reply: Any = None
@@ -671,6 +674,7 @@ class PromptCacheWarmer:
         run.request_id, run.sent, run.priced = f"cache-warm-{uuid.uuid4().hex}", False, None
         run.sent_kwargs, run.reply, run.reserved, run.sent_at = None, None, 0.0, 0.0
         run.refused = run.replaced = False
+        run.dispatches = 0
         run.decision = decision
         try:
             self._send(run)
@@ -956,8 +960,9 @@ class PromptCacheWarmer:
 
     def _dispatch(self, run: _Run, prepare: Callable[[], Callable[[], Any]]) -> Any:
         """The provider call itself, after the ``pre_auxiliary_call`` hooks: admission is checked once more
-        (a slow hook may have outlasted the deadline or seen the run cancelled; refused, the reservation is
-        given back and nothing is sent), then ``prepare`` does the call's local work and returns the provider
+        (a slow hook may have outlasted the deadline or seen the run cancelled; refused, nothing is sent, and
+        the reservation is given back unless an earlier attempt of this keep-alive (a 401 resend's first send)
+        already reached the provider on it), then ``prepare`` does the call's local work and returns the provider
         call (a failure there sends nothing: the run is not marked sent, so its reservation is given back and
         its post hook counts no provider call), then the send time and, for the unchanged replay, the
         in-flight mark are set, and the reply is frozen (a middleware returning it may change it in place)."""
@@ -972,7 +977,8 @@ class PromptCacheWarmer:
                 if reason is None and self.warming_disabled:
                     reason = WARMING_DISABLED
             if reason is not None:
-                self._unreserve(run, run.reserved)
+                if not run.sent:  # a resend refused here keeps the reservation its first send spent
+                    self._unreserve(run, run.reserved)
                 if reason:
                     self._stop(reason)
                 run.refused = True
@@ -980,6 +986,7 @@ class PromptCacheWarmer:
             raise _AdmissionRefused()
         provider_call = prepare()
         run.sent, run.sent_at = True, time.time()
+        run.dispatches += 1
         if not run.replaced:  # a changed request renews nothing this run tracks
             self._set_in_flight(run, run.sent_at)
         reply = provider_call()
@@ -1003,8 +1010,10 @@ class PromptCacheWarmer:
     def _with_aux_hooks(self, run: _Run, client: Any, kwargs: dict[str, Any], call: Callable[[], Any]) -> Any:
         """One keep-alive attempt between ``pre_auxiliary_call`` and ``post_auxiliary_call``
         (``aux_task="cache_warm"``), so observers that meter auxiliary spend see every refresh.
-        The observers read the request; the bytes sent are unchanged. A keep-alive refused at dispatch, or
-        one whose local preparation failed, reports ``api_call_count=0``: it never reached the provider."""
+        The observers read the request; the bytes sent are unchanged. An attempt refused at dispatch, or one
+        whose local preparation failed, reports ``api_call_count=0``: that attempt never reached the provider
+        (also when it is a 401 resend whose first send did). Both attempts carry the keep-alive's one request
+        id: the spend it books is one keep-alive's."""
         from agent.auxiliary_hooks import finish_aux_call_hooks, start_aux_call_hooks
 
         hooks = start_aux_call_hooks(
@@ -1015,10 +1024,11 @@ class PromptCacheWarmer:
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
             api_mode=run.api_mode, streaming=False,
         )
+        dispatches = run.dispatches
         try:
             response = call()
         except BaseException as exc:
-            if hooks is not None and not run.sent:
+            if hooks is not None and run.dispatches == dispatches:
                 # Refused at dispatch, or failed in its local preparation: the attempt made no provider call.
                 hooks.base["api_call_count"] = 0
             finish_aux_call_hooks(hooks, error=exc)
