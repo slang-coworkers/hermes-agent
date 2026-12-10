@@ -4,8 +4,7 @@ name: scratch js2 probe
 # integration test's duration depend on the shuffled test order inside its file
 # (single), or on the file order of the whole ui shard under a fixed seed (11..66)?
 on:
-  push:
-    branches: [scratch/js2-probe]
+  workflow_dispatch:
 
 permissions:
   contents: read

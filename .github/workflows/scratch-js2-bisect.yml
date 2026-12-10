@@ -1,0 +1,73 @@
+name: scratch js2 bisect
+
+# Diagnostic only (scratch branch, never merged): run chat-sidebar.integration after the files
+# that precede it in the CI start order (ui shard 2/2, size order), all in ONE worker with
+# isolate:false, to find a file whose leftover worker state slows it.
+on:
+  push:
+    branches: [scratch/js2-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: bisect (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [all, G1, G2, G3, G4, G5, G6, none]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Set up the locked JS build toolchain
+        id: node
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '[]'
+          test-environment: 'true'
+      - name: Restore node_modules
+        id: node-modules-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            ui-tui/node_modules
+            ui-tui/packages/*/node_modules
+            tests-js/node_modules
+            web/node_modules
+          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-pnpm${{ steps.node.outputs.pnpm-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
+      - name: Drop vitest run history
+        run: rm -rf node_modules/.vite/vitest apps/*/node_modules/.vite/vitest
+      - uses: ./.github/actions/retry
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        with:
+          command: just js-install
+      - name: Runner size
+        run: |
+          nproc
+          free -g
+          node -e 'console.log("availableParallelism", require("os").availableParallelism())'
+      - name: Predecessors then chat-sidebar, one worker
+        working-directory: apps/desktop
+        run: |
+          case "${{ matrix.group }}" in
+            all) L=$(sed -n '1,82p' ../../.github/scratch-js2/pre.txt) ;;
+            G1) L=$(sed -n '1,14p' ../../.github/scratch-js2/pre.txt) ;;
+            G2) L=$(sed -n '15,28p' ../../.github/scratch-js2/pre.txt) ;;
+            G3) L=$(sed -n '29,42p' ../../.github/scratch-js2/pre.txt) ;;
+            G4) L=$(sed -n '43,56p' ../../.github/scratch-js2/pre.txt) ;;
+            G5) L=$(sed -n '57,70p' ../../.github/scratch-js2/pre.txt) ;;
+            G6) L=$(sed -n '71,82p' ../../.github/scratch-js2/pre.txt) ;;
+            none) L="" ;;
+          esac
+          echo "files: $(echo $L | wc -w) predecessors"
+          pnpm exec vitest run --project ui --maxWorkers=1 --logHeapUsage $L src/app/chat/sidebar/chat-sidebar.integration.test.tsx > "$RUNNER_TEMP/b.log" 2>&1 || echo "vitest exit $?"
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E '^ (✓|❯|×) +ui +src/' | awk '{print NR": "$0}' | tail -6
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E -A8 '(✓|❯) +ui +src/app/chat/sidebar/chat-sidebar.integration' || true
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.log" | grep -E 'Test Files|Duration' || true
