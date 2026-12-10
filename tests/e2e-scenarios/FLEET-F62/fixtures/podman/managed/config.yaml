@@ -1,0 +1,26 @@
+approvals:
+  mode: smart
+  timeout: 300
+  cron_mode: deny
+  single_query_mode: deny
+  unattended_mode: deny
+  denial_breaker_threshold: 3
+security:
+  approval:
+    transport: builtin
+    transport_fallback: deny
+  allow_lazy_installs: false
+delegation:
+  max_iterations: 250
+plugins:
+  entries:
+    nv-fleet-gates:
+      settings:
+        profile_roles:
+          orchestrator: orchestrator
+          architect: worker
+          builder: worker
+          tester: worker
+          reviewer: worker
+proxy:
+  enabled: false

@@ -18,7 +18,8 @@ import pytest
 from agent import anthropic_adapter, anthropic_credentials
 from agent.credential_pool import PooledCredential, load_pool
 from agent.prompt_cache_clock import context_witness
-from agent.prompt_cache_lifecycle.warmer import PromptCacheWarmer, _Budget, _Run
+from agent.prompt_cache_lifecycle.warmer import PromptCacheWarmer, _AdmissionRefused, _Budget, _Run
+from agent.prompt_cache_lifecycle.economics import CacheWarmingDecision
 from run_agent import AIAgent
 
 ARMED = "sk-ant-oat01-armed-test-only"
@@ -78,6 +79,10 @@ def _armed(agent) -> tuple[PromptCacheWarmer, _Run]:
         refresh_deadline_at=time.time() + 600,
         billing={"session_id": None, "source": "cli", "provider": "anthropic", "base_url": _BASE,
                  "model": agent.model, "api_mode": "anthropic_messages", "api_key": ARMED, "reset_epoch": 0},
+        # The decision ``_refresh`` sets before it calls ``_send``: the port's warmer reserves each keep-alive's
+        # budget against it (UPG-F71). Free here, so the reservation never refuses.
+        decision=CacheWarmingDecision(warm_cost=0.0, miss_cost=1.0, expected_savings=1.0, economics_available=True,
+                                      action="warm"),
     )
     return warmer, warmer._run
 
@@ -238,3 +243,89 @@ def test_a_relayed_connect_failure_401_is_not_a_rejected_key(monkeypatch):
     with pytest.raises(Exception, match="connection attempts failed"):
         warmer._send(run)
     assert len(sent) == 1 and agent._anthropic_api_key == ARMED
+
+
+def test_a_resend_refused_at_dispatch_keeps_the_first_sends_reservation(wire, monkeypatch):
+    """The 401's first send reached the provider; the resend, after the renewal, is refused at dispatch (a slow
+    ``pre_auxiliary_call`` hook outlasted the refresh deadline). The keep-alive's one reservation stays booked
+    (it was spent on the wire), nothing more is sent, and the refused attempt's post hook counts no provider
+    call while the first attempt's counts one."""
+    import agent.auxiliary_hooks as aux_hooks
+
+    sent, accepted = wire
+    accepted.add(RENEWED)
+    monkeypatch.setattr(anthropic_credentials, "resolve_anthropic_token", lambda **_: ARMED)
+    monkeypatch.setattr(anthropic_credentials, "refresh_anthropic_token_for_failed_key", lambda failed: RENEWED)
+    agent = _agent()
+    warmer, run = _armed(agent)
+    run.decision = CacheWarmingDecision(warm_cost=0.25, miss_cost=1.0, expected_savings=0.75,
+                                        economics_available=True, action="warm")
+    run.request_id = "cache-warm-test"  # set by ``_refresh`` before it calls ``_send``
+    attempts, finished = [], []
+
+    class _Hooks:
+        def __init__(self, **kw):
+            self.base, self.request_id = {"api_call_count": 1}, kw["metadata"]["api_request_id"]
+
+    def start(**kw):
+        attempts.append(_Hooks(**kw))
+        if len(attempts) == 2:  # the resend's pre hook ran past the refresh deadline
+            run.refresh_deadline_at = time.time() - 1
+        return attempts[-1]
+
+    monkeypatch.setattr(aux_hooks, "start_aux_call_hooks", start)
+    monkeypatch.setattr(aux_hooks, "finish_aux_call_hooks",
+                        lambda hooks, *a, **k: finished.append(hooks.base["api_call_count"]))
+
+    with pytest.raises(_AdmissionRefused):
+        warmer._send(run)
+
+    assert [r.headers["Authorization"] for r in sent] == [f"Bearer {ARMED}"]
+    assert run.sent and run.refused
+    assert (run.budget.used, run.budget.spent_usd) == (1, 0.25)
+    assert finished == [1, 0]
+    assert attempts[0].request_id == attempts[1].request_id == run.request_id
+
+
+def test_a_refresh_whose_resend_is_refused_leaves_no_in_flight_mark(wire, monkeypatch):
+    """The same refused resend, through the timer's ``_refresh``: the 401's first send set the in-flight mark,
+    but a 401 renews no cache entry, so once the resend is refused the mark is gone (a kept mark tells
+    ``prompt_cache_is_cold`` an expired prefix is still in use). The reservation and the hook counts stay as
+    the first send left them."""
+    import agent.auxiliary_hooks as aux_hooks
+
+    sent, accepted = wire
+    accepted.add(RENEWED)
+    monkeypatch.setattr(anthropic_credentials, "resolve_anthropic_token", lambda **_: ARMED)
+    monkeypatch.setattr(anthropic_credentials, "refresh_anthropic_token_for_failed_key", lambda failed: RENEWED)
+    agent = _agent()
+    warmer, run = _armed(agent)
+    decision = CacheWarmingDecision(warm_cost=0.25, miss_cost=1.0, expected_savings=0.75,
+                                    economics_available=True, action="warm")
+    monkeypatch.setattr(warmer, "_evaluate", lambda _run: decision)
+    attempts, finished, marks = [], [], []
+
+    class _Hooks:
+        def __init__(self, **kw):
+            self.base, self.request_id = {"api_call_count": 1}, kw["metadata"]["api_request_id"]
+
+    def start(**kw):
+        attempts.append(_Hooks(**kw))
+        if len(attempts) == 2:  # the resend's pre hook ran past the refresh deadline
+            run.refresh_deadline_at = time.time() - 1
+        return attempts[-1]
+
+    monkeypatch.setattr(aux_hooks, "start_aux_call_hooks", start)
+    monkeypatch.setattr(aux_hooks, "finish_aux_call_hooks",
+                        lambda hooks, *a, **k: finished.append(hooks.base["api_call_count"]))
+    sent.on_send = lambda: marks.append(warmer.last_sent_at)  # the mark while the first send is on the wire
+
+    warmer._refresh(run)
+
+    assert [r.headers["Authorization"] for r in sent] == [f"Bearer {ARMED}"]
+    assert run.sent and run.refused
+    assert marks and marks[0] is not None  # the first send set the mark
+    assert warmer.last_sent_at is None and warmer._in_flight_owner is None
+    assert (run.budget.used, run.budget.spent_usd) == (1, 0.25)
+    assert finished == [1, 0]
+    assert attempts[0].request_id == attempts[1].request_id == run.request_id

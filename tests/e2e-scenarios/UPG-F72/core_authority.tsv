@@ -1,0 +1,45 @@
+# UPG-F72 core paths changed a6d60eda→b4c388bd ∪ 2e0157dd→candidate (ADR §D2 rule 1-4).
+# Carried paths keep their UPG-F68/F69/F71 authority; UPG-F72's own reason follows `;`.
+key	authority	disposition
+agent/api_request_hooks.py	owner ruling 2026-11-21 14:36Z (AskUserQuestion, COST-F31): Yes, fork only - the core change in the fork, and the AI service's reported price for calls Hermes cannot price, on the listed host only (CORE-CHANGE; record: website/docs/developer-guide/plugins/nv-cost-cap.md, Core change (COST-F31))	replay
+agent/auxiliary_hooks.py	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [owner ruling 2026-12-07: keep, carry to Astra; closes codex r2 #8]	replay
+agent/prompt_cache_lifecycle/warmer.py	UPG-F71 codex round-1 finding 2 (PR #103): a prompt-cache keep-alive goes through the llm_execution middleware so the COST-F31 cost cap can hold it, and reports its booked price on post_auxiliary_call; extends the COST-F31 CORE-CHANGE (owner ruling 2026-11-21 14:36Z) to the keep-alive path; dd6ab8c1fd4 keep-alive passes the llm_execution gate and reports its booked price (codex 2) [owner ruling 2026-12-07: keep, carry to Astra; closes codex r2 #8]	replay
+agent/session_persistence.py	GOV-F25 (UPG-F68 carry)	replay
+agent/turn_facade.py	GOV-F25 (UPG-F68 carry)	replay
+agent/turn_finalizer.py	GOV-F25 (UPG-F68 carry)	replay
+agent/turn_usage.py	owner ruling 2026-11-21 14:36Z (AskUserQuestion, COST-F31): Yes, fork only - the core change in the fork, and the AI service's reported price for calls Hermes cannot price, on the listed host only (CORE-CHANGE; record: website/docs/developer-guide/plugins/nv-cost-cap.md, Core change (COST-F31))	replay
+agent/usage_pricing.py	owner ruling 2026-11-21 14:36Z (AskUserQuestion, COST-F31): Yes, fork only - the core change in the fork, and the AI service's reported price for calls Hermes cannot price, on the listed host only (CORE-CHANGE; record: website/docs/developer-guide/plugins/nv-cost-cap.md, Core change (COST-F31))	replay
+bots/dm_delivery.py	F62.g (UPG-F68 carry); MSG-DELIV carried: v0.23.6 moved tools/bot_mode_dm.py to bots/dm_delivery.py (upstream leaves a shim); the fork's lines moved with it (UPG-F71 re-pin a6cac8ad17c (v0.22.5 fork delta onto v0.23.6; conflicts ruled in CONFLICTS-v0.23.6.md)). Cross-file residuals cancel: the fork's `*.signal` cleanup line and `persist_on_release=True` leave tools/bot_mode_dm.py and land in bots/dm_delivery.py; upstream renamed REPLY_COMPLETION_CHARS to the local `completion_chars`, which the fork's added kwarg line now follows [codex r1+r2]	replay
+gateway/kanban_watchers.py	GOV-F25,GOV-F25.b (UPG-F68 carry)	replay
+gateway/kanban_watchers_notifier.py	GOV-F25,GOV-F25.b (UPG-F68 carry)	replay
+gateway/outbound/send.py	UPG-F71 codex round-2 finding 7 (PR #103; coordinator brief 2026-12-07: fix #1-#7): profile_outbound_scope, one narrow published outbound seam that binds a local profile's whole scope so a plugin delivers as that profile, replacing the private bind_profile_scope import in nv-cost-cap	replay
+gateway/platforms/api_server.py	GOV-F25,GOV-F25.b,WP-D1 (UPG-F68 carry)	replay
+gateway/platforms/api_server_openai_routes.py	GOV-F25,GOV-F25.b (UPG-F68 carry); ADR §D1 union + 1a/msg-206 + E1.4 + architect msg 38 (UPG-F69 ack)	replay
+gateway/platforms/api_server_runs.py	WP-D1 (UPG-F68 carry); 1a/msg-206 + E1.4 + architect msg 38 (UPG-F69 ack)	replay
+gateway/run_notifications.py	FLEET-F62.h (UPG-F68 carry); 2a/msg-206 + E2.1 re-cut (UPG-F69 F62.h-recut); decision-g1-waiver-drop-2026-10-26 (3f19efc4); user msg 1790 (orch msg 214): DN-E4-15 option 1, the waiver line on _run_process_watcher (UPG-F69 F62.h-recut)	replay
+gateway/wake.py	GOV-F25,GOV-F25.b,WP-D1 (UPG-F68 carry)	replay
+hermes_cli/data/plugin_api.json	UPG-F71 codex round-2 finding 7 (PR #103; coordinator brief 2026-12-07: fix #1-#7): publishes gateway.outbound.send:profile_outbound_scope	replay
+hermes_cli/kanban_db.py	GOV-F25,GOV-F25.b (UPG-F68 carry)	replay
+hermes_cli/kanban_db_connect.py	GOV-F25,GOV-F25.b (UPG-F68 carry)	replay
+hermes_cli/kanban_db_notify.py	GOV-F25,GOV-F25.b (UPG-F68 carry)	replay
+locales/af.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/ar.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/de.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/en.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/es.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/fr.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/ga.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/hu.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/it.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/ja.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/ko.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/pt.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/ru.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/tr.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/uk.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/zh-hant.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+locales/zh.yaml	FLEET-F62.h (UPG-F68 carry)	replay
+scripts/boundary_lint_baseline.json	UPG-F71 a849885c8d8: scripts/boundary_lint.py is new in v0.23.6; `--update` recorded the 154 imports that fork plugins (nv-approval-ledger, nv-artifact, nv-cost-cap, nv-coworker-compose, nv-delivery-redrive, nv-fleet-gates, nv-ingress, hello, podman-onecli) already made into core. Entries only added, none removed, core_to_module unchanged: no new core change [codex r1+r2]	ruled
+scripts/common_drift.py	DN-21 msg 36 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D3, the common-path drift files; carried by UPG-F71 re-pin a6cac8ad17c (v0.22.5 fork delta onto v0.23.6; conflicts ruled in CONFLICTS-v0.23.6.md) [codex r1+r2]	replay
+terminal_backends/process_registry.py	A1 (UPG-F68 carry); user msg 306 (UPG-F69 E2); F62.h/MSG-DELIV carried: v0.23.6 moved tools/process_registry.py to terminal_backends/process_registry.py (upstream leaves a shim); the fork's keyword-only `notify_on_complete`/`completion_output_chars` on spawn_local/spawn_via_env moved with it (UPG-F71 re-pin a6cac8ad17c (v0.22.5 fork delta onto v0.23.6; conflicts ruled in CONFLICTS-v0.23.6.md)). Cross-file residuals cancel line for line, except that the fork's signature lines now also carry upstream's new `restore_login_path` parameter [codex r1+r2]	replay
+tools/terminal_tool_background.py	A1 (UPG-F68 carry)	replay
