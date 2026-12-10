@@ -1,7 +1,8 @@
 name: scratch js2 probe
 
 # Diagnostic only (scratch branch, never merged): does the chat-sidebar
-# integration test's duration depend on the shuffled test order inside its file?
+# integration test's duration depend on the shuffled test order inside its file
+# (single), or on the file order of the whole ui shard under a fixed seed (11..66)?
 on:
   push:
     branches: [scratch/js2-probe]
@@ -11,6 +12,11 @@ permissions:
 
 jobs:
   probe:
+    name: probe (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [single, '11', '22', '33', '44', '55', '66']
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -48,6 +54,7 @@ jobs:
           free -g
           node -e 'console.log("availableParallelism", require("os").availableParallelism())'
       - name: Single file, 30 shuffle seeds
+        if: matrix.mode == 'single'
         working-directory: apps/desktop
         run: |
           F=src/app/chat/sidebar/chat-sidebar.integration.test.tsx
@@ -60,9 +67,17 @@ jobs:
             sed 's/^/    /' "$RUNNER_TEMP/probe/s$s.tests"
           done
       - name: Single file, declared order (no shuffle), 3 times
+        if: matrix.mode == 'single'
         working-directory: apps/desktop
         run: |
           F=src/app/chat/sidebar/chat-sidebar.integration.test.tsx
           for i in 1 2 3; do
             pnpm exec vitest run --project ui "$F" --sequence.shuffle=false --reporter=verbose 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '^ +(✓|×|↓) ' | sed "s/^/  run$i /" || true
           done
+      - name: Full ui shard 2/2 alone on the runner, fixed seed
+        if: matrix.mode != 'single'
+        working-directory: apps/desktop
+        run: |
+          pnpm exec vitest run --project ui --shard=2/2 --sequence.seed=${{ matrix.mode }} > "$RUNNER_TEMP/shard.log" 2>&1 || echo "vitest exit $?"
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/shard.log" | grep -E -A8 '(✓|❯) +ui +src/app/chat/sidebar/chat-sidebar.integration' || true
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/shard.log" | grep -E 'Test Files|Duration|FAIL ' | head -20 || true
