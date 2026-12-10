@@ -897,6 +897,7 @@ A	tests/plugins/test_nv_coworker_compose_mounts_unit.py	in-surface	replay	F68
 A	tests/plugins/test_nv_coworker_compose_openshell_v01_unit.py	in-surface	new	UNIFY-F70	request msg 26 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D2, the common nv-* plugins reconcile
 A	tests/plugins/test_nv_coworker_compose_redrive_wiring.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_coworker_compose_retention.py	in-surface	new	UNIFY-F70	request msg 26 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D2, the common nv-* plugins reconcile
+A	tests/plugins/test_nv_coworker_compose_safety_pins.py	in-surface	new	UPG-F71	v0.23.6 safety pins in the managed fragment (security.allow_lazy_installs false, delegation.max_iterations 250)
 A	tests/plugins/test_nv_coworker_compose_session_driver_acceptance.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_coworker_compose_session_modes_acceptance.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_coworker_compose_transport.py	in-surface	replay	F68	
