@@ -667,7 +667,8 @@ class _ModelStub:
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                stub.gate.wait(120)
+                if request.get("messages"):
+                    stub.gate.wait(120)
                 message = {"role": "assistant", "content": stub.reply}
                 body = {"id": "chatcmpl-r8", "object": "chat.completion", "created": 1, "model": "test-model",
                         "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
