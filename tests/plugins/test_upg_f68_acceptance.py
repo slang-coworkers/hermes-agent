@@ -1735,6 +1735,22 @@ def _scratch_trace_install():
         a.start = wrap("authority.start", a.start)
         a.kill = wrap("authority.kill", a.kill)
         a.model.requests = _Requests(a.model.requests)
+        handler = a.model.server.RequestHandlerClass
+
+        class Traced(handler):
+            def do_POST(self):
+                t = time.monotonic()
+                log(f"model POST {self.path} start")
+                try:
+                    return super().do_POST()
+                finally:
+                    log(f"model POST {self.path} done {time.monotonic() - t:.2f}s")
+
+            def do_GET(self):
+                log(f"model GET {self.path}")
+                self.send_error(501)
+
+        a.model.server.RequestHandlerClass = Traced
         return a
     g["_real_authority"] = real_authority
 
