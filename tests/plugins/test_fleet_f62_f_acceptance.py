@@ -28,7 +28,8 @@ import pytest
 import hermes_yaml as yaml
 
 # nv-coworker-compose writes these into every render's managed fragment (compose._SAFETY_PINS_MANAGED).
-_RENDERED_SAFETY_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250}}
+_RENDERED_SAFETY_PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250},
+                         "dashboard": {"sessions": "legacy"}}
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_KEY = "nv-coworker-compose"
