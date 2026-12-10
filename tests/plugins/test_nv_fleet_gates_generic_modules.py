@@ -232,3 +232,35 @@ def test_slack_home_reads_the_routed_profile_s_own_home(tmp_path, monkeypatch, s
         assert module._slack_home_chat() == expected
     finally:
         reset_secret_scope(token)
+
+
+def test_slack_home_reads_a_config_only_home_through_the_scheduler(tmp_path, monkeypatch):
+    """No SLACK_HOME_CHANNEL anywhere: the home the scheduler keeps in config.yaml (``home_channel``, what
+    ``/sethome`` writes) is the cron gate's Slack home too."""
+    from types import SimpleNamespace
+
+    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
+
+    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    monkeypatch.delenv("SLACK_HOME_CHANNEL", raising=False)
+    monkeypatch.setattr("cron.scheduler_delivery._env_home_target_chat_id", lambda platform: "")
+    monkeypatch.setattr("cron.scheduler_delivery._get_config_home_channel",
+                        lambda platform: SimpleNamespace(chat_id="D0CONFIG") if platform == "slack" else None)
+    assert module._slack_home_chat() == "D0CONFIG"
+
+
+def test_slack_home_falls_back_to_the_routed_profile_s_env_without_the_scheduler_resolver(tmp_path, monkeypatch):
+    """A core without ``cron.scheduler_delivery._get_home_target_chat_id`` (the import fails): the gate reads
+    SLACK_HOME_CHANNEL through the active profile's secret scope, never the launch profile's process env."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from cron import scheduler_delivery
+    from tests.plugins.test_gov_f22_guard_catalog_acceptance import _load as load_fleet_gates
+
+    module = load_fleet_gates(tmp_path, monkeypatch)._plugins["nv-fleet-gates"].module
+    monkeypatch.setenv("SLACK_HOME_CHANNEL", "D0LAUNCH")
+    monkeypatch.delattr(scheduler_delivery, "_get_home_target_chat_id")
+    token = set_secret_scope({"SLACK_HOME_CHANNEL": "D0ROUTED"}, profile_home=str(tmp_path / "routed-profile"))
+    try:
+        assert module._slack_home_chat() == "D0ROUTED"
+    finally:
+        reset_secret_scope(token)
