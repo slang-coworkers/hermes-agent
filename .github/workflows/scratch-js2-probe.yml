@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [single, '11', '22', '33', '44', '55', '66']
+        mode: [single]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

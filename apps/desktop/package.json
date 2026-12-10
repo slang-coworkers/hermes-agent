@@ -72,7 +72,7 @@
     "test:preview-activity-native": "electron electron/preview-activity-native-fixture",
     "test": "vitest run",
     "preview": "node scripts/assert-root-install.mjs && vite preview --host 127.0.0.1 --port 4174",
-    "check:test:ui": "vitest run --project ui",
+    "check:test:ui": "S=${VITEST_SEED:-$(od -An -N3 -tu4 /dev/urandom | tr -d ' ')}; echo vitest-seed=$S; vitest run --project ui --logHeapUsage --sequence.seed=$S",
     "check:test:ui-node": "vitest run --project ui-node --maxWorkers=6",
     "check:test:desktop:platforms": "pnpm run test:desktop:platforms",
     "check:test:desktop:all": "pnpm run test:desktop:all",
