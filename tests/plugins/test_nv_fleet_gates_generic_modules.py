@@ -279,13 +279,17 @@ def _of_package(name: str) -> list[str]:
                   or str(getattr(m, "__name__", "")) == name or str(getattr(m, "__name__", "")).startswith(f"{name}."))
 
 
-def test_the_fleet_gates_package_leaves_no_module_behind():
-    published = sys.modules.get("nv_fleet_gates_product_hooks")
+def test_the_fleet_gates_package_leaves_no_module_behind(monkeypatch):
+    alias = "nv_fleet_gates_product_hooks"
+    # No copy owns the alias before the load (monkeypatch puts any earlier owner back afterwards), so this copy
+    # publishes it and the teardown has to remove it.
+    monkeypatch.delitem(sys.modules, alias, raising=False)
     with _fleet_gates_package() as module:
         name = module.__name__
         assert len(_of_package(name)) > 1  # the package and the submodules it imports
+        assert sys.modules.get(alias) is module.product_hooks
     assert _of_package(name) == []
-    assert sys.modules.get("nv_fleet_gates_product_hooks") is published
+    assert alias not in sys.modules
 
 
 def test_slack_home_reads_a_config_only_home_through_the_scheduler(fleet_gates, monkeypatch):
