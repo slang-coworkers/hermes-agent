@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "purpose": "Baseline of the blocking ty gate on this fork line: the ty result of the previous fork line, scanned from baseline_sha with the gate's pinned ty (ty_fork_gate.py). blocking_errors and key_digest are written by `ty_fork_gate.py baseline --write`.",
+  "baseline_ref": "release/v0.23.6-e2e-fixed",
+  "baseline_sha": "b4c388bd4645f6faf6326cf17c3e9d1ec00f7f7a",
+  "ty_version": "1.1.0",
+  "blocking_errors": 14378,
+  "key_digest": "a26265e49a9ae37c3f99deba86e54b14afd72691f98f421b2ecd81fd5efebf64"
+}

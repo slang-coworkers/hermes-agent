@@ -184,14 +184,19 @@ jobs:
             --base-ref "${{ steps.base.outputs.ref }}" \
             --head-ref "$HEAD_REF" \
             --baseline-dir "$RUNNER_TEMP/lint-baseline" \
-            --out-dir "$R" \
-            --ty-gate
+            --out-dir "$R"
           rc=$?
           set -e
           if [ -f "$R/summary.md" ]; then
             cat "$R/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$rc"
+
+      # Fork line: the blocking ty gate compares HEAD with the previous fork line's ty result (pinned in
+      # tests/ci/ty_fork_gate/ty_fork_baseline.json), not with the PR base, whose report above stays advisory.
+      - name: ty gate (fork line) against the previous fork line
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        run: python tests/ci/ty_fork_gate/ty_fork_gate.py gate --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
