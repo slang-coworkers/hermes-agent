@@ -194,8 +194,9 @@ jobs:
 
       # Fork line: the blocking ty gate excuses a HEAD error only when pure upstream OR the previous fork line has its
       # key (both pinned in tests/ci/ty_fork_gate/ty_fork_baseline.json); the PR-base report above stays advisory.
+      # It runs on every pull request, not only the Python lane: it scans the whole tree itself.
       - name: ty gate (fork line) against upstream and the previous fork line
-        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.event_name == 'pull_request' }}
         run: python tests/ci/ty_fork_gate/ty_fork_gate.py gate --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Check the checkout is clean
