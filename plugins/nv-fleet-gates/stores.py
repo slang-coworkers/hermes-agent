@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
-from typing import Iterable, List, NamedTuple, Optional, Tuple
+from typing import Iterable, NamedTuple, Optional
 
 from plugins.plugin_storage import plugin_db
 
@@ -105,7 +105,7 @@ def record_critique(session_id: str, stage: str, verdict: str = "", contents: It
         conn.close()
 
 
-def critique_rounds(session_id: str, stage: str, window_s: float) -> Tuple[int, List[dict]]:
+def critique_rounds(session_id: str, stage: str, window_s: float) -> tuple[int, list[dict]]:
     """``(n, findings)``: n = this session's must-fix rounds for ``stage`` since its newest approve, counting only
     rounds newer than ``window_s`` seconds; findings = the newest must-fix's findings ([] when n is 0)."""
     conn = _conn()
