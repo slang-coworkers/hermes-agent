@@ -831,19 +831,34 @@ def _authority_owner(world, monkeypatch, reply, *, persist_row=True):
     return owner
 
 
-# Upstream's committed-before-schedule barrier (`tests/gateway/fixtures/local_recovery_daemon.py`), narrowed to one
-# delivery: its admission commits and is answered, and is never scheduled in this process. v0.23.6 reads the pending
-# admissions through the authority's storage interface (`self.persistence.admissions`), as that fixture does.
-_HOLD_SCHEDULE = '''import json, runpy, sys
+# How every start of the target authority runs `gateway.run`. Two parts:
+# - Its start-time left-core/catalog plugin recovery is replaced by its known outcome. `recover_plugins_for_start`
+#   (gateway/run_platform_reconcile.py) waits up to `_RECOVERY_HEAD_START_SECS` (5 s) for it, and each pass parses
+#   the in-tree plugin catalog (about 3,000 YAML files, a few CPU seconds; most of a start on a loaded 3-vCPU
+#   runner). Under the suite's kill-switch it can install nothing (`lazy_installs_allowed()` is false; the catalog
+#   pass installs only `unattended` entries, which need `fetch_allowed`), so its result is False. The launcher
+#   refuses to run without the switch, so that stand-in never covers a start that could install.
+# - With a mark: upstream's committed-before-schedule barrier (`tests/gateway/fixtures/local_recovery_daemon.py`),
+#   narrowed to one delivery: its admission commits and is answered, and is never scheduled in this process.
+#   v0.23.6 reads the pending admissions through the authority's storage interface (`self.persistence.admissions`),
+#   as that fixture does.
+_AUTHORITY_LAUNCHER = '''import json, os, runpy, sys
 sys.path.insert(0, {repo!r})
-from gateway.session_authority import SessionAuthority, admission_row
-schedule = SessionAuthority._schedule
-def hold(self, ref):
-    pending = [admission_row(record) for record in self.persistence.admissions.list(session_id=ref.session_id)]
-    if pending and {mark!r} in json.dumps(pending[-1].get("payload")):
-        return
-    return schedule(self, ref)
-SessionAuthority._schedule = hold
+from pm.install import lazy_installs_allowed
+if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") != "1" or lazy_installs_allowed():
+    raise SystemExit("authority launcher: plugin recovery is stood in for only where lazy installs are off")
+import gateway.run_startup as run_startup
+run_startup.recover_left_core_at_gateway_start = lambda: False
+mark = {mark!r}
+if mark is not None:
+    from gateway.session_authority import SessionAuthority, admission_row
+    schedule = SessionAuthority._schedule
+    def hold(self, ref):
+        pending = [admission_row(record) for record in self.persistence.admissions.list(session_id=ref.session_id)]
+        if pending and mark in json.dumps(pending[-1].get("payload")):
+            return
+        return schedule(self, ref)
+    SessionAuthority._schedule = hold
 runpy.run_module("gateway.run", run_name="__main__")
 '''
 
@@ -852,7 +867,9 @@ def _real_authority(world, reply):
     """The target profile's own session authority, as core runs it: `python -m gateway.run` under the target's
     HERMES_HOME (the shape of upstream's `tests/gateway/fixtures/local_recovery_probe.py:74-96`), its model the loopback
     stub. The tool and core's runner reach it through real discovery and the real `bot_relay.deliver` RPC.
-    `start(hold=<mark>)` runs it under `_HOLD_SCHEDULE`; `kill()` is SIGKILL, the crash boundary."""
+    Every start runs under `_AUTHORITY_LAUNCHER`; `start(hold=<mark>)` adds its schedule barrier. The environment
+    probe is off (`agent.environment_probe`): it launches five interpreters per start and a turn's prompt waits
+    up to 10 s for them, and no assertion here reads what it finds. `kill()` is SIGKILL, the crash boundary."""
     import time
 
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
@@ -863,22 +880,21 @@ def _real_authority(world, reply):
         "gateway": {"multiplex_profiles": False},
         "model": {"provider": "custom", "default": "test-model", "base_url": model.url, "api_mode": "chat_completions"},
         "auxiliary": {"title_generation": {"enabled": False}}, "platform_toolsets": {"cli": []},
-        "memory": {"memory_enabled": False, "user_profile_enabled": False}, "agent": {"api_max_retries": 1}}),
+        "memory": {"memory_enabled": False, "user_profile_enabled": False},
+        "agent": {"api_max_retries": 1, "environment_probe": False}}),
         encoding="utf-8")
     bundled = world.root.parent / "authority-bundled"
     bundled.mkdir(exist_ok=True)
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ") if k in os.environ}
     env.update(HOME=str(world.root.parent / "os-home"), HERMES_HOME=str(world.target), PYTHONPATH=str(REPO),
                HERMES_BUNDLED_PLUGINS=str(bundled), OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=model.url,
-               PYTHONUNBUFFERED="1")
+               PYTHONUNBUFFERED="1", HERMES_DISABLE_LAZY_INSTALLS="1")
     authority = SimpleNamespace(model=model, proc=None, starts=0)
 
     def start(hold=None):
-        command = [sys.executable, "-m", "gateway.run"]
-        if hold is not None:
-            launcher = world.root.parent / "hold_schedule.py"
-            launcher.write_text(_HOLD_SCHEDULE.format(repo=str(REPO), mark=hold), encoding="utf-8")
-            command = [sys.executable, str(launcher)]
+        launcher = world.root.parent / "authority_launcher.py"
+        launcher.write_text(_AUTHORITY_LAUNCHER.format(repo=str(REPO), mark=hold), encoding="utf-8")
+        command = [sys.executable, str(launcher)]
         authority.starts += 1
         log = open(world.root.parent / f"authority-{authority.starts}.log", "w+", encoding="utf-8")
         world.closers.append(log.close)
