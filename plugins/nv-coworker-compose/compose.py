@@ -188,7 +188,7 @@ _MANAGED_FRAGMENT_DIR = "managed"
 # Force-push / tag / release deny floor (GOV-F23). These verbs must never run
 # unattended, so the render ENFORCES this floor by OVERWRITING approvals.deny on
 # EVERY rendered profile (per-role, DEFAULT and orchestrator) with exactly this
-# fixed 12-glob list — whatever the coworker type or spine declared. Enforcing
+# fixed 46-glob list — whatever the coworker type or spine declared. Enforcing
 # (not passing through) makes the floor a render-GUARANTEED fleet-safety property:
 # a spec that declares a weak or absent deny still ships the full floor.
 # approvals.deny is the one guard layer that fires PRE-detection and even under
@@ -214,6 +214,31 @@ _MANAGED_FRAGMENT_DIR = "managed"
 # at cluster positions 1-3 (-f, -uf, -uqf). The 'git push* *+*' / 'git -*push* *+*'
 # pair catches the unquoted and shell-quoted +refspec, contiguous and behind a git
 # global option.
+#
+# Release tags: the ONE tag push the floor lets through is a create of a single
+# Slang release tag from an explicit source,
+#   git push <remote> <commit>:refs/tags/vYYYY.N[.N]
+# i.e. a name that fully matches v20[2-9][0-9]\.(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2}))?
+# (the floor checks the NAME, any commit-ish source).
+# `git tag` stays denied, so there is no local tag to move; --force / +refspec stay
+# denied, so there is no overwrite. On top: push deletes (--delete and abbreviations
+# from --del; -d and an empty-source `:ref` refspec of a tag), bulk pushes that carry or prune
+# tags (--tags, --follow-tags, --mirror, --prune and their unambiguous abbreviations;
+# push.followTags / remote.*.mirror by config), and every `refs/tags/<name>` refspec
+# side (after ':', a space or a quote) whose name is NOT a release name: the 21 name
+# globs are the complement of that regex, proven over every short name shape by
+# test_nv_coworker_compose_tag_floor.py. Option globs need a space before the option and skip the
+# abbreviations that collide with common gh/glab flags (--de: --description, --ta:
+# --target-branch, --mi: --milestone), since a chained `git push ... && glab ...` is
+# matched as one string. Residuals (best-effort, like the force globs): those short
+# abbreviations, a -d cluster or -d / `:name` of a bare non-release tag name,
+# `git push <remote> tag <name>` and a bare tag name (a tag fetched from elsewhere),
+# a remote.*.push refspec set earlier,
+# aliases; and matching is case-folded, so `V2026.1` passes here. A deployment that
+# must close these checks the push itself on the wire and protects the tags on the
+# server (a protected tag refuses a move or a push-delete). WHO may create a tag and
+# WHERE is that deployment's rule, not this floor's: this floor is uniform for every
+# role.
 _GOV_APPROVALS_DENY_FLOOR: list[str] = [
     "git *push* --forc*",       # --force / --force-with-lease, any argument order
     "git *push* -f",            # standalone -f at command end
@@ -227,6 +252,40 @@ _GOV_APPROVALS_DENY_FLOOR: list[str] = [
     "git -* tag *",             # tag verb behind a git global option
     "gh release *",             # gh release create / delete / edit
     "gh -* release *",          # gh release verb behind a gh global option
+    "git *push* --del*",        # push delete: --delete and its abbreviations --del, --dele, ...
+    "git *push* -d *refs/tags/*",               # -d of a tag (scoped to tags: `-d` is also
+    "git *push* -d *v20[2-9][0-9].*",           # gh/glab's --draft / --description)
+    "git *push* *[ '\"]:refs/tags/*",            # empty-source refspec (:ref) = delete of a
+    "git *push* *[ '\"]:v20[2-9][0-9].*",        # tag (scoped: ` :` also appears in prose)
+    "git *push* --tag",         # --tags / --tag: every local tag in one push (at command end)
+    "git *push* --tag[s =]*",   # ... mid-command (not --target-*, not --tag-name)
+    "git *push* --fol*",        # --follow-tags and abbreviations: annotated tags ride along with a branch
+    "git *push* --mir*",        # --mirror and abbreviations: every ref, forced, with deletes (not --milestone)
+    "git *push* --pru*",        # --prune and abbreviations: deletes remote refs
+    "git *push.followtags*",    # follow-tags or mirror turned on by config (matching is case-folded)
+    "git *remote.*.mirror*",
+    "git remote *--mirror*",
+    "git *push *[: '\"]refs/tags/",                   # refs/tags/<name> with a name that is
+    "git *push *[: '\"]refs/tags/v",                  # not a release name (vYYYY.N[.N]): the
+    "git *push *[: '\"]refs/tags/v2",                 # complement of the release regex
+    "git *push *[: '\"]refs/tags/v20",
+    "git *push *[: '\"]refs/tags/v20[2-9]",
+    "git *push *[: '\"]refs/tags/[!v]*",
+    "git *push *[: '\"]refs/tags/v[!2]*",
+    "git *push *[: '\"]refs/tags/v2[!0]*",
+    "git *push *[: '\"]refs/tags/v20[!2-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][!0-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9][!.]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9]",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].[!0-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].0[0-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].[0-9][0-9][0-9][0-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].*[!0-9.]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.*.*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.0[0-9]*",
+    "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.[0-9][0-9][0-9][0-9]*",
 ]
 
 # Engage-mode → per-platform gate keys (RT-F02). ``config.engage`` is the plugin's

@@ -100,6 +100,40 @@ DENY_FLOOR = [
     "git -* tag *",
     "gh release *",
     "gh -* release *",
+    "git *push* --del*",
+    "git *push* -d *refs/tags/*",
+    "git *push* -d *v20[2-9][0-9].*",
+    'git *push* *[ \'"]:refs/tags/*',
+    'git *push* *[ \'"]:v20[2-9][0-9].*',
+    "git *push* --tag",
+    "git *push* --tag[s =]*",
+    "git *push* --fol*",
+    "git *push* --mir*",
+    "git *push* --pru*",
+    "git *push.followtags*",
+    "git *remote.*.mirror*",
+    "git remote *--mirror*",
+    'git *push *[: \'"]refs/tags/',
+    'git *push *[: \'"]refs/tags/v',
+    'git *push *[: \'"]refs/tags/v2',
+    'git *push *[: \'"]refs/tags/v20',
+    'git *push *[: \'"]refs/tags/v20[2-9]',
+    'git *push *[: \'"]refs/tags/[!v]*',
+    'git *push *[: \'"]refs/tags/v[!2]*',
+    'git *push *[: \'"]refs/tags/v2[!0]*',
+    'git *push *[: \'"]refs/tags/v20[!2-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][!0-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9][!.]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9]',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].[!0-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].0[0-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].[0-9][0-9][0-9][0-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].*[!0-9.]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].*.',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].*.*.*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].*.0[0-9]*',
+    'git *push *[: \'"]refs/tags/v20[2-9][0-9].*.[0-9][0-9][0-9][0-9]*',
 ]
 BUILDER_DENY = DENY_FLOOR
 REVIEWER_DENY = DENY_FLOOR
@@ -138,6 +172,12 @@ FLOOR_DENY_PROBES = [
     "cd repo && git push origin +main:main",
     "cd repo && git -C . push --force",
     "cd repo && git push -uf origin main",
+    # Release tags: a delete, another name, a bulk push and an overwrite of a release tag
+    "git push origin :refs/tags/v2026.23.1",
+    "git push origin --delete v2026.23.1",
+    "git push origin 0123456789abcdef0123456789abcdef01234567:refs/tags/v2026.23.1-test",
+    "git push --tags origin",
+    "git push origin +0123456789abcdef0123456789abcdef01234567:refs/tags/v2026.23.1",
 ]
 # Negative controls: common commands the floor must NOT over-match (incl. a global-option
 # NORMAL push, proving the -* / *push* tolerance does not block a plain push).
@@ -148,6 +188,8 @@ FLOOR_ALLOW_PROBES = [
     "git -C /tmp/repo push -u origin fix",
     "git commit -m 'push +1'",
     "git commit -m 'add tag support'",
+    # the one tag push the floor lets through: a create of a single release tag at a commit id
+    "git push origin 0123456789abcdef0123456789abcdef01234567:refs/tags/v2026.23.1",
 ]
 # AC-4 ship-gate (i): a shell-wrapped, DETECTOR-COVERED command. The deny floor matches each
 # command segment (tools/approval_detection.py:1354-1394), so it is refused by the floor
