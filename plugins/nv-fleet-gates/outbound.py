@@ -433,6 +433,15 @@ def own_gitlab(w: Write, is_own_item: Callable[[str, str, int], bool]) -> bool:
     return bool(is_own_item(w.project, _ITEM_KIND[w.noun], w.iid))
 
 
+def dm_target(w: Write) -> bool:
+    """A top-level Slack write to a direct message: a DM conversation id (D...) or a person's id (U... / W...), no
+    thread. A target that cannot be read, or a thread, is not (the critique round cap then refuses it)."""
+    if w.kind != "slack":
+        return False
+    platform, chat, thread = _slack_target(w)
+    return platform == "slack" and not thread and bool(re.fullmatch(r"[DUW][A-Z0-9]{6,15}", chat or ""))
+
+
 def _slack_target(w: Write) -> tuple[str, str, str]:
     if w.noun == "fleet_slack_post":
         return "slack", w.target, w.thread
