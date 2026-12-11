@@ -90,15 +90,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One job: on 12 vCPU the whole lane takes ~3.4 min (two slices took ~2.5 min
-          # each, and every slice bills its own setup and rounded-up minute).
-          # 16 workers on 12 vCPU: with 12 the VM idles ~22% (files wait on child
-          # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
-          # each), and 20 was no faster (3 runs).
+          # One job. An empty worker count leaves the runner on its default, os.cpu_count()
+          # read on the runner itself (3 on macos-latest). Upstream's 16 target a 12-vCPU
+          # runner; on 3 vCPU that concurrency pushed files past the 300 s base per-file
+          # timeout under load.
           - name: macOS-only tests
             runner: macos-latest
             marker: macos
-            workers: '16'
+            workers: ''
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
           # ~2 min ahead of the slowest required jobs, for half the price per minute.
           # Not more workers than cores: these files spawn nested PowerShell trees, and
