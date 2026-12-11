@@ -843,7 +843,8 @@ def _authority_owner(world, monkeypatch, reply, *, persist_row=True):
 #   v0.23.6 reads the pending admissions through the authority's storage interface (`self.persistence.admissions`),
 #   as that fixture does.
 _AUTHORITY_LAUNCHER = '''import json, os, runpy, sys
-sys.path.insert(0, {repo!r})
+if not sys.flags.safe_path:
+    sys.path[0] = os.getcwd()  # as `python -m` from the repo (PYTHONPATH names it too), not this file's directory
 from pm.install import lazy_installs_allowed
 if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") != "1" or lazy_installs_allowed():
     raise SystemExit("authority launcher: plugin recovery is stood in for only where lazy installs are off")
@@ -859,7 +860,9 @@ if mark is not None:
             return
         return schedule(self, ref)
     SessionAuthority._schedule = hold
-runpy.run_module("gateway.run", run_name="__main__")
+# alter_sys: `__main__` and `sys.argv[0]` are gateway.run's, as under `python -m` (and a spawned child re-imports it
+# by its spec, not this launcher).
+runpy.run_module("gateway.run", run_name="__main__", alter_sys=True)
 '''
 
 
@@ -893,7 +896,7 @@ def _real_authority(world, reply):
 
     def start(hold=None):
         launcher = world.root.parent / "authority_launcher.py"
-        launcher.write_text(_AUTHORITY_LAUNCHER.format(repo=str(REPO), mark=hold), encoding="utf-8")
+        launcher.write_text(_AUTHORITY_LAUNCHER.format(mark=hold), encoding="utf-8")
         command = [sys.executable, str(launcher)]
         authority.starts += 1
         log = open(world.root.parent / f"authority-{authority.starts}.log", "w+", encoding="utf-8")
