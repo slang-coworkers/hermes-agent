@@ -881,6 +881,7 @@ A	tests/plugins/test_nv_coworker_compose_redrive_wiring.py	in-surface	replay	F68
 A	tests/plugins/test_nv_coworker_compose_retention.py	in-surface	new	UNIFY-F70	request msg 26 (thread hermes-UNIFY-F70): UNIFY-F70 ADR §D2, the common nv-* plugins reconcile
 A	tests/plugins/test_nv_coworker_compose_session_driver_acceptance.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_coworker_compose_session_modes_acceptance.py	in-surface	replay	F68	
+A	tests/plugins/test_nv_coworker_compose_tag_floor.py	in-surface	new	GOV-F23	owner ruling 11 Dec 2026 on the release-tag push (OK as written, ships through the normal path): the GOV-F23 release-tag floor: its test, shared with the nv-coworker-compose plugin
 A	tests/plugins/test_nv_coworker_compose_transport.py	in-surface	replay	F68	
 A	tests/plugins/test_nv_coworker_compose_workflow_index.py	in-surface	new	LOOP-F35	fix-all rollout 14 brief (compose-equiv): the SOUL workflow index and the Phase-A compose checks, parity with the NanoClaw composer (Astra MR to follow)
 A	tests/plugins/test_nv_coworker_compose_yaml_compat_unit.py	in-surface	replay	F68	
