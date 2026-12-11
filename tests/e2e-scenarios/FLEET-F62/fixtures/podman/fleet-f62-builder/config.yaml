@@ -119,5 +119,39 @@ approvals:
   - git -* tag *
   - gh release *
   - gh -* release *
+  - git *push* --del*
+  - git *push* -d *refs/tags/*
+  - git *push* -d *v20[2-9][0-9].*
+  - git *push* *[ '"]:refs/tags/*
+  - git *push* *[ '"]:v20[2-9][0-9].*
+  - git *push* --tag
+  - git *push* --tag[s =]*
+  - git *push* --fol*
+  - git *push* --mir*
+  - git *push* --pru*
+  - git *push.followtags*
+  - git *remote.*.mirror*
+  - git remote *--mirror*
+  - "git *push *[: '\"]refs/tags/"
+  - "git *push *[: '\"]refs/tags/v"
+  - "git *push *[: '\"]refs/tags/v2"
+  - "git *push *[: '\"]refs/tags/v20"
+  - "git *push *[: '\"]refs/tags/v20[2-9]"
+  - "git *push *[: '\"]refs/tags/[!v]*"
+  - "git *push *[: '\"]refs/tags/v[!2]*"
+  - "git *push *[: '\"]refs/tags/v2[!0]*"
+  - "git *push *[: '\"]refs/tags/v20[!2-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][!0-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9][!.]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9]"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9]."
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].[!0-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].0[0-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].[0-9][0-9][0-9][0-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].*[!0-9.]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].*."
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.*.*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.0[0-9]*"
+  - "git *push *[: '\"]refs/tags/v20[2-9][0-9].*.[0-9][0-9][0-9][0-9]*"
 proxy:
   enabled: false
