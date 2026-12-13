@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from tools import approval_context
-from tools import approval_floors
+from approval import context as approval_context  # v0.23.6: was tools.approval_context
+from approval import floors as approval_floors  # v0.23.6: was tools.approval_floors
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = re.compile(r"v20[2-9][0-9]\.(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2}))?")  # the release-name pattern
