@@ -157,8 +157,6 @@ def test_ac_fleet_f62_g_2(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [
-    {"verdict": "must-fix", "stage": "OUTPUT_REVIEW"},
-    {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": [{"location": "x.py:1"}]},
     "",
     "not json at all",
     {"verdict": "maybe", "stage": "OUTPUT_REVIEW", "findings": [FINDING]},
@@ -177,15 +175,45 @@ def test_ac_fleet_f62_g_3(tmp_path, monkeypatch, bad):
     assert _blocked(manager, "sess-1"), "an invalid critique must not satisfy the gate"
 
 
+@pytest.mark.parametrize("bad", [
+    {"verdict": "must-fix", "stage": "OUTPUT_REVIEW"},
+    {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": [{"location": "x.py:1"}]},
+])
+def test_ac_fleet_f62_g_3_a_must_fix_with_no_usable_finding_stands(tmp_path, monkeypatch, bad):
+    """A reply that says must-fix but has no finding the tool can use (none, or one with no problem) is a must-fix all
+    the same: after exactly two backend calls it yields ok:false, reason critique_unusable_fix, verdict must-fix,
+    and the gate stays shut (it overrules an older approve; shared critique-gate review, finding 5)."""
+    manager = _load(tmp_path, monkeypatch)
+    calls = _backend(monkeypatch, [bad])
+    out = _critique(artifacts=_artifacts())
+    assert out["ok"] is False
+    assert out["reason"] == "critique_unusable_fix"
+    assert out["verdict"] == "must-fix"
+    assert len(calls) == 2, "exactly one retry"
+    assert _blocked(manager, "sess-1"), "a must-fix must not satisfy the gate"
+
+
 def test_ac_fleet_f62_g_4(tmp_path, monkeypatch):
     """(derived) When the first reply is invalid and the retry is valid, the retry's verdict and findings are returned and recorded."""
     manager = _load(tmp_path, monkeypatch)
-    calls = _backend(monkeypatch, [{"verdict": "must-fix", "stage": "OUTPUT_REVIEW"},
+    calls = _backend(monkeypatch, [{"verdict": "maybe", "stage": "OUTPUT_REVIEW", "findings": [FINDING]},
                                    {"verdict": "approve", "stage": "OUTPUT_REVIEW", "findings": []}])
     out = _critique(artifacts=_artifacts())
     assert len(calls) == 2
     assert out["ok"] is True and out["verdict"] == "approve"
     assert not _blocked(manager, "sess-1")
+
+
+def test_ac_fleet_f62_g_4_a_retry_never_turns_a_must_fix_into_an_approve(tmp_path, monkeypatch):
+    """(derived) When the first reply says must-fix but is not usable, a retry that answers approve is not taken:
+    the must-fix stands (ok:false, critique_unusable_fix) and the gate stays shut."""
+    manager = _load(tmp_path, monkeypatch)
+    calls = _backend(monkeypatch, [{"verdict": "must-fix", "stage": "OUTPUT_REVIEW"},
+                                   {"verdict": "approve", "stage": "OUTPUT_REVIEW", "findings": []}])
+    out = _critique(artifacts=_artifacts())
+    assert len(calls) == 2
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["verdict"] == "must-fix"
+    assert _blocked(manager, "sess-1")
 
 
 def test_ac_fleet_f62_g_5(tmp_path, monkeypatch):
