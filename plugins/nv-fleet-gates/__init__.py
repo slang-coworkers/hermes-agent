@@ -614,6 +614,19 @@ def _validate_critique(parsed, stage, *, concrete=True):
     return verdict, findings
 
 
+def _required_stages(value) -> list:
+    """The required critique stages. Off only when unset-to-empty (null, false, []); a list keeps every entry, so a
+    malformed one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value is
+    one malformed entry. Never raises: register() failing would disable the veto (fail open)."""
+    if not value:
+        return []
+    # not a list: ONE malformed entry (a tuple is never a stage name), never a stage taken from a bare string
+    stages = list(value) if isinstance(value, (list, tuple)) else [("required_stages", value)]
+    if any(not (isinstance(s, str) and s.strip()) for s in stages):
+        logger.warning("nv-fleet-gates: required_stages holds a malformed entry; critique-gated deliveries stay shut")
+    return stages
+
+
 def register(ctx) -> None:
     from .cli import setup_wire
 
@@ -621,7 +634,8 @@ def register(ctx) -> None:
     profile_roles = ctx.get_config("profile_roles", {}) or {}
     enforce_sandbox = bool(ctx.get_config("enforce_sandbox", False))
     expected_backend = ctx.get_config("expected_backend", "docker")
-    required_stages = list(ctx.get_config("required_stages", ["OUTPUT_REVIEW"]) or [])
+    required_stages = _required_stages(ctx.get_config("required_stages", ["OUTPUT_REVIEW"]))
+    default_stage = next((s for s in required_stages if isinstance(s, str) and s.strip()), "OUTPUT_REVIEW")
     plan_gate_on = bool(ctx.get_config("plan_gate", True))
     edges_db_path = edges.resolve_db_path(ctx.get_config("edges_db_path"))
     stage_markers = list(ctx.get_config("stage_markers", []) or [])
@@ -1348,7 +1362,7 @@ def register(ctx) -> None:
         # from model-supplied args — otherwise a model could record a critique
         # for another session and unlock its gate.
         args = args if isinstance(args, dict) else {}
-        stage = args.get("stage") or (required_stages[0] if required_stages else "OUTPUT_REVIEW")
+        stage = args.get("stage") or default_stage
         return await _critique_and_record(
             stage, args.get("task"), args.get("artifacts"), kwargs.get("session_id"),
         )
@@ -1358,7 +1372,7 @@ def register(ctx) -> None:
 
     async def _slash_codex_critique(raw_args: str = "", **kwargs):
         parts = (raw_args or "").strip().split(None, 1)
-        stage = parts[0] if parts else (required_stages[0] if required_stages else "OUTPUT_REVIEW")
+        stage = parts[0] if parts else default_stage
         text = parts[1].strip() if len(parts) > 1 else ""
         # Authoritative session id only: dispatch kwargs, else the request-local
         # ContextVar the pre_command observer set for this same dispatch.

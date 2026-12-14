@@ -220,10 +220,18 @@ class CritiqueState(NamedTuple):
     open: tuple
 
 
+def _stage_name(stage) -> bool:
+    return isinstance(stage, str) and bool(stage.strip())
+
+
 def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueState:
-    stages = list(dict.fromkeys(s for s in (required_stages or []) if isinstance(s, str)))
+    # A required stage that is not a nonblank name is malformed config: it stays stale (fail closed), as the old
+    # freshness query found no critique for it. Only an explicitly empty list requires nothing.
+    required = list(required_stages or [])
+    malformed = tuple(f"<malformed stage {s!r}>" for s in required if not _stage_name(s))
+    stages = list(dict.fromkeys(s for s in required if _stage_name(s)))
     if not stages:
-        return CritiqueState((), ())
+        return CritiqueState(malformed, ())
     req = " UNION ALL ".join("SELECT ? AS stage" for _ in stages)
     conn = _conn()
     try:
@@ -243,7 +251,7 @@ def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueS
         ).fetchall()
     finally:
         conn.close()
-    stale, open_ = [], []
+    stale, open_ = list(malformed), []
     for stage, crit, mut, n, approves, other in rows:
         if crit == 0 or crit < mut:
             stale.append(stage)

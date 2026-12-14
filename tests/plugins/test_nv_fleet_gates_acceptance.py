@@ -1625,3 +1625,26 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
     assert _cr()["round"] == 1
     assert _cr(text="v2")["round_cap_reached"] is True
     assert _cr(text="v3")["reason"] == "critique_round_cap"
+
+
+# --------------------------------------------------------------------------- #
+# Codex round 1 on the Astra sync of 73f090c (the shared critique gate): each test fails on 73f090c.
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], 5, True, "OUTPUT_REVIEW"])
+def test_critique_malformed_required_stages_keep_the_delivery_shut(tmp_path, monkeypatch, stages):
+    """(6) A required stage that is not a nonblank name (or a value that is not a list) never disables the gate:
+    the plugin still loads and every critique-gated delivery is refused, as the old freshness query refused
+    [null]. An approved OUTPUT_REVIEW does not stand in for the malformed entry."""
+    manager, st = _cr_load(tmp_path, monkeypatch, required_stages=stages)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr(stage="OUTPUT_REVIEW")["verdict"] == "approve"
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique gate" in _msg(done), stages
+    if isinstance(stages, list):                                          # the store itself refuses the entry
+        assert st.critique_state("sess-1", stages).stale
+
+
+def test_critique_an_explicit_empty_required_stages_still_turns_the_gate_off(tmp_path, monkeypatch):
+    """The documented off switch stays: required_stages [] (no stage required) gates nothing."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=[])
+    assert _act(_gate(manager, *CR_DONE)) != "block"
