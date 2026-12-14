@@ -1746,3 +1746,51 @@ def test_critique_another_sessions_file_change_does_not_spoil_this_review(tmp_pa
     _EditingReviewer(monkeypatch, st, "sess-other", _cr_approve())
     assert _cr()["verdict"] == "approve"
     assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def _legacy_store(tmp_path, profile="worker-a"):
+    """A store from before the verdict column: critique_texts (event_id, digest), with one old critique row."""
+    import sqlite3
+    db = tmp_path / "home" / profile / "plugin-data" / PLUGIN_KEY / "data.db"
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+                     "kind TEXT NOT NULL, stage TEXT)")
+        conn.execute("CREATE TABLE critique_texts (event_id INTEGER NOT NULL, digest TEXT NOT NULL)")
+        cur = conn.execute("INSERT INTO events (session_id, kind, stage) VALUES ('sess-1', 'critique', 'OUTPUT_REVIEW')")
+        conn.execute("INSERT INTO critique_texts (event_id, digest) VALUES (?, 'old')", (cur.lastrowid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def test_critique_a_store_without_the_verdict_column_is_migrated(tmp_path, monkeypatch):
+    """(7) An older critique_texts table with no verdict column: the old row's verdict stays unknown (the gate fails
+    closed on it), and a new critique records and opens the delivery, so a re-review recovers."""
+    import sqlite3
+    db = _legacy_store(tmp_path)
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "no verdict" in _msg(done), done       # the old row: unknown verdict
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+    conn = sqlite3.connect(db)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")]
+        rows = conn.execute("SELECT digest, verdict FROM critique_texts ORDER BY rowid").fetchall()
+    finally:
+        conn.close()
+    assert "verdict" in cols and rows[0] == ("old", None) and rows[1][1] == "approve"
+
+
+def test_critique_a_code_review_only_profile_reads_a_migrated_store(tmp_path, monkeypatch):
+    """(7) The delivery query names the verdict column for every stage, so a CODE_REVIEW-only profile on the old
+    store needs the migration too."""
+    _legacy_store(tmp_path)
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=["CODE_REVIEW"])
+    _Reviewer(monkeypatch, _cr_approve(stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"

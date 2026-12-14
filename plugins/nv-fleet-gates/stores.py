@@ -54,7 +54,28 @@ def _conn():
         "repo TEXT NOT NULL, pr INTEGER NOT NULL, PRIMARY KEY (repo, pr))"
     )
     conn.commit()
+    _migrate_critique_texts(conn)
     return conn
+
+
+def _migrate_critique_texts(conn) -> None:
+    """A critique_texts table from before the verdict column (event_id, digest) gains a nullable verdict: its old
+    rows keep an unknown verdict, which the verdict rule fails closed on, and a new critique can record again.
+    Serialized (BEGIN IMMEDIATE, re-checked inside) so two processes do not both add it; on failure the connection
+    is closed and the error raised (the gate fails closed)."""
+    if "verdict" in {r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")}:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "verdict" not in {r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")}:
+            conn.execute("ALTER TABLE critique_texts ADD COLUMN verdict TEXT")
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+        raise
 
 
 def text_digest(text: str) -> str:
