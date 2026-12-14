@@ -1831,7 +1831,7 @@ def test_critique_a_store_without_the_verdict_column_is_migrated(tmp_path, monke
     closed on it), and a new critique records and opens the delivery, so a re-review recovers."""
     import sqlite3
     db = _legacy_store(tmp_path)
-    manager, st = _cr_load(tmp_path, monkeypatch)
+    manager, _ = _cr_load(tmp_path, monkeypatch)
     done = _gate(manager, *CR_DONE)
     assert _act(done) == "block" and "no verdict" in _msg(done), done       # the old row: unknown verdict
     _Reviewer(monkeypatch, _cr_approve())
