@@ -442,6 +442,14 @@ def dm_target(w: Write) -> bool:
     return platform == "slack" and not thread and bool(re.fullmatch(r"[DUW][A-Z0-9]{6,15}", chat or ""))
 
 
+def dm_to(w: Write, user: str) -> bool:
+    """A top-level Slack DM to exactly ``user``, named by the person's id (U... / W...). A conversation id (D...) is
+    not: the gate cannot see whose DM it is. An empty ``user`` matches nothing."""
+    if not (isinstance(user, str) and re.fullmatch(r"[UW][A-Z0-9]{6,15}", user)) or not dm_target(w):
+        return False
+    return _slack_target(w)[1] == user
+
+
 def _slack_target(w: Write) -> tuple[str, str, str]:
     if w.noun == "fleet_slack_post":
         return "slack", w.target, w.thread

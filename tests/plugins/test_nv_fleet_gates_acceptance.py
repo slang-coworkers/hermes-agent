@@ -1585,7 +1585,7 @@ def test_critique_rounds_count_per_session_and_stage(tmp_path, monkeypatch):
 
 
 def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
-    manager, _ = _cr_load(tmp_path, monkeypatch)
+    manager, _ = _cr_load(tmp_path, monkeypatch, owner_dm=CR_DM["target"])
     _Reviewer(monkeypatch, _cr_must_fix())
     for i in range(2):
         _cr(text=f"v{i}")
@@ -1595,9 +1595,8 @@ def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
     for args in (CR_CHANNEL, CR_THREAD):
         refused = _gate(manager, "fleet_slack_post", args)
         assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
-    for args in (CR_DM, CR_DM_ID):
-        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args)), args
-    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM_ID, "thread_ts": "1765400000.000100"})
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_DM))     # the owner's DM
+    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM, "thread_ts": "1765400000.000100"})
     assert _act(dm_thread) == "block" and "critique round cap" in _msg(dm_thread)
     blank = _gate(manager, "fleet_slack_post", {"text": "no target"})        # unreadable target: not a DM
     assert _act(blank) == "block" and "critique round cap" in _msg(blank)
@@ -1794,3 +1793,35 @@ def test_critique_a_code_review_only_profile_reads_a_migrated_store(tmp_path, mo
     _Reviewer(monkeypatch, _cr_approve(stage="CODE_REVIEW"))
     assert _cr(stage="CODE_REVIEW")["verdict"] == "approve"
     assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+@pytest.mark.parametrize("owner", [None, "", "not-an-id", ["U0123456789"]])
+@pytest.mark.parametrize("target", ["U0123456789", "U0999999999", "W0123456789", "D0123456789"])
+def test_critique_a_capped_session_with_no_owner_set_may_dm_nobody(tmp_path, monkeypatch, owner, target):
+    """(8) After the cap the one Slack post left is the owner's DM. With no (valid) owner_dm set there is none:
+    every DM is refused, a conversation id (D...) and a person's id alike; the card ends with kanban_block."""
+    settings = {} if owner is None else {"owner_dm": owner}
+    manager, _ = _cr_load(tmp_path, monkeypatch, **settings)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    refused = _gate(manager, "fleet_slack_post", {"target": target, "text": "draft + open findings"})
+    assert _act(refused) == "block" and "critique round cap" in _msg(refused), (owner, target)
+
+
+@pytest.mark.parametrize("target,owner_ok", [
+    ("U0123456789", True), ("U0999999999", False), ("W0123456789", False), ("D0123456789", False)])
+def test_critique_a_capped_session_dms_only_the_owner(tmp_path, monkeypatch, target, owner_ok):
+    """(8) A DM to another person's id, or to a conversation id whose person the gate cannot see, is refused after
+    the cap; the owner's own id passes the cap check (fleet_slack_post and send_message alike)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, owner_dm="U0123456789")
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    for tool, args in (("fleet_slack_post", {"target": target, "text": "draft + open findings"}),
+                       ("send_message", {"action": "send", "target": f"slack:{target}", "message": "draft"})):
+        d = _gate(manager, tool, args)
+        if owner_ok:
+            assert "critique round cap" not in _msg(d), (tool, target)
+        else:
+            assert _act(d) == "block" and "critique round cap" in _msg(d), (tool, target)

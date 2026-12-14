@@ -706,6 +706,13 @@ def register(ctx) -> None:
                                           3, 1, 10, integer=True)
     critique_round_window_s = 3600.0 * _bounded_number(ctx.get_config("critique_round_window_h", 24),
                                                        "critique_round_window_h", 24, 1, 168, integer=True)
+    # owner_dm: the owner's Slack user id (U... / W...), the ONE DM a critique-capped session may still send. Unset
+    # or malformed: none, so a capped session posts nothing to Slack and ends with kanban_block.
+    owner_dm = ctx.get_config("owner_dm", "")
+    if not (isinstance(owner_dm, str) and re.fullmatch(r"[UW][A-Z0-9]{6,15}", owner_dm)):
+        if owner_dm not in (None, ""):
+            logger.warning("nv-fleet-gates: owner_dm is not a Slack user id; a capped session may DM nobody")
+        owner_dm = ""
     # When the managed layer pins the role map, roles come ONLY from it (a
     # profile absent from it defaults to worker) so a per-profile config cannot
     # add itself as orchestrator — ctx.get_config alone returns the deep-merged
@@ -1016,11 +1023,12 @@ def register(ctx) -> None:
         slack_out = [w for w in writes if w.kind == "slack"]
         if session_id and slack_out and stores.critique_capped(session_id, critique_max_rounds,
                                                                critique_round_window_s):
-            if not all(outbound.dm_target(w) for w in slack_out):
+            if not all(outbound.dm_to(w, owner_dm) for w in slack_out):
                 return _block(
                     f"critique round cap: this session used {critique_max_rounds} must-fix rounds on a draft, so "
-                    "it may not post to a channel or a thread. Send the draft with the open findings to the "
-                    "owner's DM, or block the card (kanban_block) with them."
+                    "it may post only to the owner's DM (the owner's user id, no thread), never to a channel, a "
+                    "thread or another person. Send the draft with the open findings there, or block the card "
+                    "(kanban_block) with them."
                 )
         if any(outbound.critique_egress(w) and w.inline for w in writes):
             return _block(
