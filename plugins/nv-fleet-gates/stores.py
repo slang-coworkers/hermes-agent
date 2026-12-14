@@ -69,14 +69,33 @@ class ClaimLost(RuntimeError):
     """The critique's claim expired and another call holds it now: this call may not record."""
 
 
+class StaleReview(RuntimeError):
+    """The session changed a file while the review ran: the review saw older content, so it may not count."""
+
+
+def mutation_mark(session_id: str) -> int:
+    """The id of the session's newest mutation event (0 when none): taken when a review starts and handed to
+    record_critique as ``since_mutation``."""
+    conn = _conn()
+    try:
+        return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE session_id = ? AND kind = 'mutation'",
+                                (session_id,)).fetchone()[0])
+    finally:
+        conn.close()
+
+
 def record_critique(session_id: str, stage: str, verdict: str = "", contents: Iterable[str] = (),
-                    findings=None, claim: Optional[str] = None, usable: bool = True) -> None:
+                    findings=None, claim: Optional[str] = None, usable: bool = True,
+                    since_mutation: Optional[int] = None) -> None:
     """One critique event; with ``verdict`` and ``contents`` also the reviewed artifacts' digests (same transaction),
     so a delivery can be held to the exact text an approving critique saw; with ``verdict`` also its round row
     (verdict + findings) for the round cap. ``claim``: the token claim_critique gave; the write happens only while
     that claim is still this call's (checked in the same transaction), else ClaimLost. ``usable=False``: a must-fix
     whose fixes stayed directions counts as a round but is NOT a critique (kind ``critique-unusable``: no digest, and
-    critique_fresh does not count it)."""
+    critique_fresh does not count it). ``since_mutation``: the session's mutation_mark when the review started; a
+    usable critique is not recorded (StaleReview) when the session has a newer mutation, checked in the same
+    transaction: its event would be newer than that mutation, so it would pass for a review of content it never saw.
+    An unusable must-fix is still recorded (it only keeps the delivery shut)."""
     conn = _conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -84,6 +103,10 @@ def record_critique(session_id: str, stage: str, verdict: str = "", contents: It
                 "SELECT 1 FROM critique_in_flight WHERE session_id = ? AND stage = ? AND token = ?",
                 (session_id, stage, claim)).fetchone() is None:
             raise ClaimLost("the critique claim expired and another call holds it")
+        if usable and since_mutation is not None and conn.execute(
+                "SELECT 1 FROM events WHERE session_id = ? AND kind = 'mutation' AND id > ? LIMIT 1",
+                (session_id, int(since_mutation))).fetchone() is not None:
+            raise StaleReview("the session changed a file while the review ran")
         cur = conn.execute(
             "INSERT INTO events (session_id, kind, stage) VALUES (?, ?, ?)",
             (session_id, "critique" if usable else "critique-unusable", stage),

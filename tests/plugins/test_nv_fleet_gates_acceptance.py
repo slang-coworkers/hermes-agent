@@ -1708,3 +1708,41 @@ def test_critique_a_retry_never_turns_a_must_fix_with_no_readable_finding(tmp_pa
     assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
     done = _gate(manager, *CR_DONE)
     assert _act(done) == "block" and "critique" in _msg(done)
+
+
+class _EditingReviewer(_Reviewer):
+    """A reviewer during whose answer the session changes a file (a mutation lands mid-review)."""
+
+    def __init__(self, monkeypatch, stores, session_id, *replies):
+        super().__init__(monkeypatch, *replies)
+        from agent import plugin_llm
+        inner = plugin_llm.PluginLlm.acomplete_structured
+
+        async def _reply(_self, **kw):
+            stores.record_mutation(session_id)
+            return await inner(_self, **kw)
+
+        monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+
+
+def test_critique_a_file_change_during_the_review_does_not_make_its_approve_fresh(tmp_path, monkeypatch):
+    """(4) The review read version A; the session wrote B while it ran. The approve of A is newer (by event id) than
+    the mutation, but it never saw B: it is not recorded, and the delivery stays shut until B is critiqued."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _EditingReviewer(monkeypatch, st, "sess-1", _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_stale", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+    assert st.critique_state("sess-1", ["OUTPUT_REVIEW"]).stale == ("OUTPUT_REVIEW",)
+    _Reviewer(monkeypatch, _cr_approve())                                  # a review with no edit in between
+    assert _cr(text="version B")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_another_sessions_file_change_does_not_spoil_this_review(tmp_path, monkeypatch):
+    """(4) Only this session's mutations count."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _EditingReviewer(monkeypatch, st, "sess-other", _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"

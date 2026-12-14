@@ -1273,9 +1273,11 @@ def register(ctx) -> None:
                 logger.warning("codex_critique could not release its claim", exc_info=True)
 
     async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim):
-        prior, open_findings = 0, []
+        prior, open_findings, since_mutation = 0, [], None
         if session_id:
             try:
+                # the session's newest edit before the reviewer reads: an edit after it spoils this review
+                since_mutation = stores.mutation_mark(session_id)
                 prior, open_findings = stores.critique_rounds(session_id, stage, critique_round_window_s)
             except Exception as exc:
                 logger.warning("codex_critique could not read the critique rounds", exc_info=True)
@@ -1304,7 +1306,13 @@ def register(ctx) -> None:
                 # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                 try:
                     stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
-                                           findings=findings, claim=claim, usable=usable)
+                                           findings=findings, claim=claim, usable=usable,
+                                           since_mutation=since_mutation)
+                except stores.StaleReview:
+                    return _critique_error(
+                        "critique_stale", "a file changed in this session while the review ran, so the review "
+                        "saw older content: nothing was recorded. Critique the current content again", stage,
+                        session_id)
                 except Exception as exc:
                     logger.warning("codex_critique could not record the critique row", exc_info=True)
                     return _critique_error("critique_record_failed", str(exc), stage, session_id)
