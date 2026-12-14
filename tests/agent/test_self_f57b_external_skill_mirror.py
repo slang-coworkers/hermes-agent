@@ -149,6 +149,53 @@ def test_ac_self_f57_b_3(tmp_path, monkeypatch):
     assert after["self-f57b-ttl"]["description"] == "v2"
 
 
+def test_ac_self_f57_b_3_real_signature(tmp_path, monkeypatch):
+    """With the real scan signature, a size-changing in-place edit shows before the 30 s TTL and still at it.
+
+    The held-signature test above proves the TTL bound; this one proves the other refresh path:
+    v1.0.0's signature sees the SKILL.md stamp, so a cache entry whose signature differs is never
+    served, even while it is young. The directory mtimes and the file's own mtime are restored, so
+    no mtime moves the signature: the edit must be seen through the rest of the file's stamp (its
+    size changes; ctime cannot be held from user space).
+    """
+    shared = tmp_path / "shared-skills"
+    shared.mkdir()
+    skill_dir = _write_skill(shared, "self-f57b-stamp", "v1")
+
+    home = _make_home(tmp_path, "bot", [shared])
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _reset_skill_caches()
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(skills_tool.time, "monotonic", lambda: clock["t"])
+
+    primed = {s["name"]: s for s in find_all_skills()}
+    assert primed["self-f57b-stamp"]["description"] == "v1"
+
+    root_before = shared.stat()
+    child_before = skill_dir.stat()
+    edited = "---\nname: self-f57b-stamp\ndescription: v2, edited in place\n---\n\n# self-f57b-stamp\n\nBody.\n"
+    md = skill_dir / "SKILL.md"
+    file_before = md.stat()
+    md.write_text(edited, encoding="utf-8")
+    # The file's own mtime is put back too: the edit must be seen without any mtime moving.
+    os.utime(md, ns=(file_before.st_atime_ns, file_before.st_mtime_ns))
+    assert md.stat().st_mtime_ns == file_before.st_mtime_ns
+    assert md.stat().st_size != file_before.st_size
+    os.utime(shared, ns=(root_before.st_atime_ns, root_before.st_mtime_ns))
+    os.utime(skill_dir, ns=(child_before.st_atime_ns, child_before.st_mtime_ns))
+
+    # Before expiry (age 29 s): the signature changed, so the young cache entry is not served.
+    clock["t"] = 1029.0
+    within = {s["name"]: s for s in find_all_skills()}
+    assert within["self-f57b-stamp"]["description"] == "v2, edited in place"
+
+    # At expiry (age 30 s): still the edited text.
+    clock["t"] = 1030.0
+    after = {s["name"]: s for s in find_all_skills()}
+    assert after["self-f57b-stamp"]["description"] == "v2, edited in place"
+
+
 def test_ac_self_f57_b_4(tmp_path, monkeypatch):
     """The documented hourly --no-agent cron job runs its refresh script with the LLM skipped and provider credentials scrubbed by default, mirroring a skill a profile then discovers.
 
