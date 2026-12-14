@@ -526,6 +526,10 @@ def test_ac_unify_f70_8(tmp_path, bundled, monkeypatch):
     owner.unload()
     assert hooks.registered(home, point.name) is None and ask() == point.default
     assert calls == ["first", "second"]
+    with pytest.raises(RuntimeError):  # an unloaded ctx never registers again: a reload brings a new ctx
+        hooks.register_product_hook(owner, point.name, fn("stale"))
+    assert hooks.registered(home, point.name) is None and calls == ["first", "second"]
+    owner = _FakeCtx("nv-owner")
 
     hooks.register_product_hook(other, point.name, fn("third"))
     assert hooks.unregister_product_hooks(other) == 1

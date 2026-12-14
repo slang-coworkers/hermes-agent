@@ -911,7 +911,7 @@ def test_ac_upg_f69_s_a_16(rendered, tmp_path, monkeypatch):
         session = f"s16-{tree}"
         refused = _gate(manager, "terminal", {"command": command}, session_id=session)
         assert refused and refused.get("action") == "block" and "critique" in refused["message"], (tree, refused)
-        loaded.module.stores.record_critique(session, "OUTPUT_REVIEW")
+        loaded.module.stores.record_critique(session, "OUTPUT_REVIEW", "approve", ["diff"])  # an approving critique
         allowed = _gate(manager, "terminal", {"command": command}, session_id=session)
         assert allowed is None or allowed.get("action") != "block", (tree, allowed)
 
@@ -1089,7 +1089,7 @@ def _ac20_drive(manager, loaded, root: Path, profile, tool, commands, session):
     key = "code" if tool == "execute_code" else "command"
     token = set_hermes_home_override(str(home))
     try:
-        loaded.module.stores.record_critique(session, "OUTPUT_REVIEW")
+        loaded.module.stores.record_critique(session, "OUTPUT_REVIEW", "approve", ["diff"])  # an approving critique
         return [_gate(manager, tool, {key: c}, session_id=session) for c in commands]
     finally:
         reset_hermes_home_override(token)

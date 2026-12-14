@@ -42,6 +42,38 @@ def test_record_critique_old_signature_writes_no_texts(stores):
     mod.record_critique("s1", "OUTPUT_REVIEW")
     assert mod.critique_fresh("s1", ["OUTPUT_REVIEW"])
     assert _rows(db) == []
+    # ... so it holds no verdict: the delivery gate's verdict rule fails closed on it
+    assert mod.critique_state("s1", ["OUTPUT_REVIEW"]) == ((), (("OUTPUT_REVIEW", ""),))
+
+
+def test_critique_state_newest_verdict_decides_for_plan_and_output_only(stores):
+    mod, _ = stores
+    req = ["PLAN_REVIEW", "CODE_REVIEW", "OUTPUT_REVIEW"]
+    assert mod.critique_state("s1", req) == (tuple(req), ())                  # nothing critiqued: all stale
+    mod.record_critique("s1", "PLAN_REVIEW", "approve", ["plan"])
+    mod.record_critique("s1", "CODE_REVIEW", "must-fix", ["diff"])           # CODE_REVIEW: presence only
+    mod.record_critique("s1", "OUTPUT_REVIEW", "must-fix", ["out"])
+    assert mod.critique_state("s1", req) == ((), (("OUTPUT_REVIEW", "must-fix"),))
+    mod.record_critique("s1", "OUTPUT_REVIEW", "approve", ["out 2", "extra"])
+    assert mod.critique_state("s1", req) == ((), ())
+    mod.record_critique("s1", "PLAN_REVIEW", "must-fix", ["plan 2"])          # the newest PLAN_REVIEW decides
+    assert mod.critique_state("s1", req) == ((), (("PLAN_REVIEW", "must-fix"),))
+    assert mod.critique_state("s2", req) == (tuple(req), ())                  # another session: nothing
+    mod.record_mutation("s1")
+    assert mod.critique_state("s1", req).stale == tuple(req)                  # an edit restales every stage
+
+
+def test_critique_state_mixed_rows_fail_closed(stores):
+    mod, db = stores
+    import sqlite3
+    mod.record_critique("s1", "OUTPUT_REVIEW", "approve", ["a", "b"])
+    conn = sqlite3.connect(db)
+    try:                                       # one artifact row of the newest event disagrees
+        conn.execute("UPDATE critique_texts SET verdict = 'odd' WHERE rowid = (SELECT MAX(rowid) FROM critique_texts)")
+        conn.commit()
+    finally:
+        conn.close()
+    assert mod.critique_state("s1", ["OUTPUT_REVIEW"]) == ((), (("OUTPUT_REVIEW", "odd"),))
 
 
 def test_record_critique_keeps_verdict_and_each_artifact_digest(stores):

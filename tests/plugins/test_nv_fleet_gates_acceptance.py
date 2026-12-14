@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -60,7 +61,7 @@ def _base_settings(hermes_home, edges_db, **overrides):
         "skills_root": str(hermes_home / "skills"),
         "shared_learnings_path": str(hermes_home / "shared-learnings"),
         # LOOP-F37 is the box lane's acceptance (GitHub, no kanban chain cards): the outbound write policy
-        # ("no card, no write", on by default) is off here and has its own tests (test_nv_fleet_gates_outbound).
+        # ("no card, no write") is off here; the chain setting has its own tests at the end of this file.
         "chain": {"outbound_policy": False},
     }
     settings.update(overrides)
@@ -142,8 +143,9 @@ def _relink(target, link):
     os.symlink(target, link)
 
 
-def _run_critique(monkeypatch, session_id, verdict="approve"):
-    """Run the real codex_critique tool with a stubbed plugin-LLM lane."""
+def _run_critique(monkeypatch, session_id, verdict="approve", stage="OUTPUT_REVIEW", expect_ok=True):
+    """Run the real codex_critique tool with a stubbed plugin-LLM lane (and check that it answered ok with the
+    stubbed verdict, unless ``expect_ok`` is False)."""
     from agent import plugin_llm
     calls = {"n": 0}
 
@@ -151,14 +153,16 @@ def _run_critique(monkeypatch, session_id, verdict="approve"):
         calls["n"] += 1
         return plugin_llm.PluginLlmStructuredResult(
             text="{}", provider="test", model="test", agent_id="test",
-            parsed={"verdict": verdict, "stage": "OUTPUT_REVIEW",
+            parsed={"verdict": verdict, "stage": stage,
                     "findings": [{"location": "x.py:1", "problem": "p", "fix": "f"}]},
             content_type="json")
 
     monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _fake, raising=False)
-    registry.dispatch("codex_critique",
-                      {"stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]},
-                      session_id=session_id)
+    out = json.loads(registry.dispatch("codex_critique",
+                                       {"stage": stage, "artifacts": [{"name": "diff", "content": "x"}]},
+                                       session_id=session_id))
+    if expect_ok:
+        assert out.get("ok") is True and out.get("verdict") == verdict, out
     return calls
 
 
@@ -199,8 +203,9 @@ def test_ac_loop_f37_1(tmp_path, monkeypatch):
     manager, _, _ = _load(tmp_path, monkeypatch)
     _loaded(manager)
     _wire(manager, "add", "worker-a", "orch")            # wired, so only the critique gate is under test
+    _wire(manager, "add", "default", "orch")             # a review hand-off is checked as this root home: default
     msg = {"target": "orch", "message": "[Fix Report] done"}
-    kanban = {"task_id": "t1"}
+    kanban = {"task_id": "t1", "reviewer": "orch"}       # an unclaimed review names its reviewer (A2A-F18)
     assert _act(_gate(manager, "message_agent", msg)) == "block"
     assert _act(_gate(manager, "kanban_request_review", kanban)) == "block"
     _run_critique(monkeypatch, "sess-1")
@@ -318,6 +323,53 @@ def test_ac_loop_f37_7(tmp_path, monkeypatch):
     _relink(home_o / "shared-learnings", home_o / "memories")
     assert _act(_gate(orch, "skill_manage", skill_op("write_file", outside))) != "block"
     assert _act(_gate(orch, "memory", mem_add)) != "block"   # orchestrator exempt even when the store path escapes
+
+
+def test_ac_loop_f37_8(tmp_path, monkeypatch):
+    """A must-fix OUTPUT_REVIEW keeps every critique-gated delivery shut; the NEWEST critique of the stage decides:
+    a later approve opens it and a must-fix after that shuts it again (NanoClaw gate-critique-on-deliver.sh:376-387)."""
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    _wire(manager, "add", "worker-a", "orch")
+    deliveries = [("message_agent", {"target": "orch", "message": "[Fix Report] done"}),
+                  ("kanban_complete", {"task_id": "t1", "summary": "done"}),
+                  ("terminal", {"command": "gh pr create --title x --body y"})]
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        d = _gate(manager, tool, args)
+        assert _act(d) == "block" and "must-fix" in d.get("message", "") and "OUTPUT_REVIEW" in d["message"], tool
+    _run_critique(monkeypatch, "sess-1", verdict="approve")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) != "block", tool
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) == "block", tool
+
+
+def test_ac_loop_f37_9(tmp_path, monkeypatch):
+    """With PLAN_REVIEW, CODE_REVIEW and OUTPUT_REVIEW required: a must-fix PLAN_REVIEW blocks, a must-fix
+    CODE_REVIEW does not (presence only, as in NanoClaw), a critique row with no verdict fails closed, and another
+    session's approve never clears this one."""
+    stages = ["PLAN_REVIEW", "CODE_REVIEW", "OUTPUT_REVIEW"]
+    manager, _, _ = _load(tmp_path, monkeypatch, required_stages=stages)
+    loaded = _loaded(manager)
+    done = ("kanban_complete", {"task_id": "t1", "summary": "done"})
+    for stage in stages:
+        _run_critique(monkeypatch, "s-ok", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # control: all approve
+    _run_critique(monkeypatch, "s-ok", stage="CODE_REVIEW", verdict="must-fix")
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # CODE_REVIEW: presence only
+    _run_critique(monkeypatch, "s-ok", stage="PLAN_REVIEW", verdict="must-fix")
+    d = _gate(manager, *done, session_id="s-ok")
+    assert _act(d) == "block" and "PLAN_REVIEW" in d["message"] and "must-fix" in d["message"]
+    for stage in stages:                                                    # another session approves everything
+        _run_critique(monkeypatch, "s-other", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) == "block"
+    for stage in ("PLAN_REVIEW", "CODE_REVIEW"):
+        _run_critique(monkeypatch, "s-none", stage=stage)
+    loaded.module.stores.record_critique("s-none", "OUTPUT_REVIEW")           # a row with no verdict recorded
+    d = _gate(manager, *done, session_id="s-none")
+    assert _act(d) == "block" and "no verdict" in d["message"] and "OUTPUT_REVIEW" in d["message"]
 
 
 # --------------------------------------------------------------------------- #
@@ -443,6 +495,508 @@ def test_ac_a2a_f18_2(tmp_path, monkeypatch):
     _loaded(manager)
     assert _act(_gate(manager, "delegate_task",
                       {"tasks": [{"goal": "g"}], "profile": "orch"})) != "block"
+
+
+# A2A-F18 — a review hand-off reassigns the card, so it needs a wiring edge like kanban_create(assignee=) does.
+# These drive the real tool call (core pre_tool_call dispatch through the active profile's plugin manager, then the
+# kanban handler on a real board) and read the card back from the board.
+_FLEET = {}
+_AS_TOKENS = []
+
+
+def _review_fleet(tmp_path, monkeypatch, *profiles, root_name="root", serve_root=False, outside=()):
+    """A gateway root with one home per profile under <root>/profiles (and the root home itself, profile
+    ``default``, with ``serve_root``), each running nv-fleet-gates over the same wiring store, and an empty board.
+    ``_as`` switches the active profile the way a gateway serving several profiles does (a per-turn home override,
+    a plugin manager per home). Every named profile here is installed, so core itself accepts each one as a
+    reviewer. Each name in ``outside`` gets a home folder of that name under <tmp>/outside, outside the gateway
+    root (``_as`` it as ``outside/<name>``)."""
+    import importlib
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.profiles import profile_exists
+
+    importlib.import_module("tools.kanban_tools")  # registers the real kanban handlers
+    root = tmp_path / root_name
+    root.mkdir()
+    edges_db = tmp_path / "fleet" / "edges.db"
+    edges_db.parent.mkdir(parents=True)
+    bundled = tmp_path / "empty-bundled"
+    bundled.mkdir()
+    homes = ([root] if serve_root else []) + [root / "profiles" / p for p in profiles]
+    homes += [tmp_path / "outside" / name for name in outside]
+    for home in homes:
+        (home / "plugins").mkdir(parents=True)
+        shutil.copytree(PLUGIN_SRC, home / "plugins" / PLUGIN_KEY)
+        settings = _base_settings(home, edges_db)
+        cfg = {"plugins": {"enabled": [PLUGIN_KEY], "entries": {PLUGIN_KEY: {"settings": settings}}}}
+        (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    if not serve_root:
+        (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    _prime_registry(monkeypatch, homes[0], bundled)
+    _FLEET["root"] = root
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board"))
+    for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
+                "HERMES_KANBAN_CLAIM_LOCK"):
+        monkeypatch.delenv(key, raising=False)
+    for profile in profiles:
+        assert profile_exists(profile), profile
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+
+
+def _leave_profile():
+    """Undo ``_as``'s home override (one at a time, newest first)."""
+    from hermes_constants import reset_hermes_home_override
+
+    while _AS_TOKENS:
+        reset_hermes_home_override(_AS_TOKENS.pop())
+
+
+def _as(monkeypatch, profile, tid=None, claim=None):
+    """Run the next calls as ``profile`` (``default``: the root home); as the dispatcher's worker for ``tid`` holding
+    ``claim`` (run id, claim lock) when given. A fresh critique in that profile's store makes the critique gate pass,
+    so only the wiring edge decides. Returns that profile's plugin manager."""
+    from hermes_cli import plugins as plugins_mod
+    from hermes_constants import set_hermes_home_override
+
+    _leave_profile()
+    if profile == "default":
+        home = _FLEET["root"]
+    elif profile.startswith("outside/"):
+        home = _FLEET["root"].parent / profile
+    else:
+        home = _FLEET["root"] / "profiles" / profile
+    _AS_TOKENS.append(set_hermes_home_override(home))
+    run_id, lock = claim if claim else (None, None)
+    for key, value in (("HERMES_KANBAN_TASK", tid), ("HERMES_KANBAN_RUN_ID", run_id),
+                       ("HERMES_KANBAN_CLAIM_LOCK", lock)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, str(value))
+    plugins_mod.discover_plugins()
+    manager = plugins_mod.get_plugin_manager()
+    _loaded(manager)
+    _run_critique(monkeypatch, "sess-1")
+    return manager
+
+
+@pytest.fixture
+def _home_override():
+    yield
+    _leave_profile()
+    _FLEET.clear()
+
+
+def _new_card(assignee, board=None):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=board) as conn:
+        return kb.create_task(conn, title="feature", assignee=assignee)
+
+
+def _claim(tid, review=False, board=None):
+    """The dispatcher's claim: (run id, claim lock)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.claim_review_task(conn, tid) if review else kb.claim_task(conn, tid)
+    assert task is not None
+    return task.current_run_id, task.claim_lock
+
+
+def _card(tid, board=None):
+    """(assignee, status, event kinds) as the board holds them."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.get_task(conn, tid)
+        return task.assignee, task.status, [e.kind for e in kb.list_events(conn, tid)]
+
+
+def _call(tool, **args):
+    """The real tool call: the active profile's pre_tool_call vetoes, then the handler."""
+    import model_tools
+
+    return json.loads(model_tools.handle_function_call(tool, args, task_id="task-1", session_id="sess-1"))
+
+
+def test_a2a_f18_review_handoff_to_an_unwired_reviewer_is_refused_and_the_card_stays(
+        tmp_path, monkeypatch, _home_override):
+    """kanban_request_review(reviewer=X) reassigns the card to X. With no edge to X the call is refused, and the card
+    keeps its assignee, its status and its events. The wired control shows the same call does reassign."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-b", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(tid)
+    assert before[:2] == ("worker-a", "running")
+
+    out = _call("kanban_request_review", summary="implemented and tested", reviewer="worker-b")
+    assert "wired-only: worker-a is not wired to worker-b" in out.get("error", ""), out
+    assert "worker-c" in out["error"]                     # names the wired teammates
+    assert _card(tid) == before                           # not reassigned, still running, no new event
+
+    out = _call("kanban_request_review", summary="implemented and tested", reviewer="worker-c")
+    assert out.get("ok"), out
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_review_handoff_checks_the_profile_core_assigns(tmp_path, monkeypatch, _home_override):
+    """The gate checks the reviewer core will assign: stripped and lowercased, and any spelling of "default" (which
+    core always treats as installed) is the root profile, not a wired teammate."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(tid)
+
+    for spelling in ("Default", " DEFAULT ", "default"):
+        out = _call("kanban_request_review", summary="done", reviewer=spelling)
+        assert "wired-only: worker-a is not wired to default" in out.get("error", ""), (spelling, out)
+        assert _card(tid) == before, spelling
+    for bad in ("   ", "\t"):
+        directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": bad})
+        assert _act(directive) == "block" and "wired-only" in directive["message"], (bad, directive)
+
+    out = _call("kanban_request_review", summary="done", reviewer=" Worker-C ")
+    assert out.get("ok"), out
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_review_handoff_on_a_gated_edge_waits_for_a_human(tmp_path, monkeypatch, _home_override):
+    """A gated edge escalates the review hand-off to the human gate; unattended, the gate denies it and the card
+    stays. The escalation carries the edge's rule key."""
+    try:
+        from approval import gate as approval        # newer cores
+    except ImportError:
+        from tools import approval
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c", "--gated")
+    before = _card(tid)
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setattr(approval, "_get_single_query_approval_mode", lambda: "deny", raising=False)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "single-query" in out.get("error", "").lower(), out     # denied by the human gate, not refused outright
+    assert _card(tid) == before
+
+    directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": "worker-c"})
+    assert _act(directive) == "approve" and directive.get("rule_key") == "wire:worker-a:worker-c", directive
+
+
+def test_a2a_f18_re_review_with_no_reviewer_follows_the_edge(tmp_path, monkeypatch, _home_override):
+    """A re-review with no reviewer reassigns from the card's history: core gives the card back to the reviewer of
+    the last changes_requested run. That hand-off needs the edge when it is called: once the edge is removed, it is
+    refused and the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+
+    # One cycle while wired: worker-a -> worker-c (review) -> worker-a (changes) -> worker-c (re-review, no reviewer).
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="fix the tests").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+    _as(monkeypatch, "worker-a", tid, _claim(tid))
+    assert _call("kanban_request_review", summary="fixed").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="one more").get("ok")
+
+    _wire(manager, "remove", "worker-a", "worker-c")
+    _as(monkeypatch, "worker-a", tid, _claim(tid))
+    before = _card(tid)
+    out = _call("kanban_request_review", summary="fixed again")
+    assert "wired-only: worker-a is not wired to worker-c" in out.get("error", ""), out
+    assert _card(tid) == before
+
+
+def test_a2a_f18_re_review_with_no_reviewer_needs_the_cards_claim(tmp_path, monkeypatch, _home_override):
+    """The history-based re-review target is read again by core when it writes. A caller that does not hold the
+    card's running claim (a chat turn naming the card) could see the history change in between, so it must name the
+    reviewer; the card stays. Naming it goes through."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="fix the tests").get("ok")
+
+    _as(monkeypatch, "worker-a")                          # not the dispatcher's worker for the card
+    before = _card(tid)
+    assert before[:2] == ("worker-a", "ready")
+    out = _call("kanban_request_review", task_id=tid, summary="fixed")
+    assert "pass reviewer=<profile> explicitly" in out.get("error", ""), out
+    assert _card(tid) == before
+    assert _call("kanban_request_review", task_id=tid, summary="fixed", reviewer="worker-c").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_request_changes_follows_the_edge(tmp_path, monkeypatch, _home_override):
+    """kanban_request_changes gives the card back to the implementer of the last review_requested event. That
+    hand-off needs the edge when it is called: once the edge is removed, it is refused and the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+
+    _wire(manager, "remove", "worker-a", "worker-c")
+    before = _card(tid)
+    assert before[:2] == ("worker-c", "running")
+    out = _call("kanban_request_changes", reason="still failing")
+    assert "wired-only: worker-c is not wired to worker-a" in out.get("error", ""), out
+    assert _card(tid) == before
+
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_changes", reason="still failing").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+
+
+def test_a2a_f18_review_handoff_reads_the_board_the_call_names(tmp_path, monkeypatch, _home_override):
+    """The card's history and claim are read on the board the call names (``board=``), the board core writes."""
+    from hermes_cli.kanban_db_boards import create_board
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    create_board("side")
+    tid = _new_card("worker-a", board="side")
+    manager = _as(monkeypatch, "worker-a")
+    _wire(manager, "add", "worker-a", "worker-c")
+    _claim(tid, board="side")
+    assert _call("kanban_request_review", task_id=tid, board="side", summary="done", reviewer="worker-c").get("ok")
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True, board="side"))
+    _wire(manager, "remove", "worker-a", "worker-c")
+    before = _card(tid, board="side")
+    out = _call("kanban_request_changes", task_id=tid, board="side", reason="still failing")
+    assert "wired-only: worker-c is not wired to worker-a" in out.get("error", ""), out
+    assert _card(tid, board="side") == before
+
+
+def test_a2a_f18_review_self_is_the_profile_served_here(tmp_path, monkeypatch, _home_override):
+    """Only the profile served from this home is "self". A root home whose folder name equals a named profile is
+    still the ``default`` profile: its hand-off to that named profile needs an edge from ``default``, and naming
+    ``default`` keeps the card."""
+    _review_fleet(tmp_path, monkeypatch, "worker-b", root_name="worker-b", serve_root=True)
+    tid, own = _new_card("default"), _new_card("default")
+    _as(monkeypatch, "default", tid, _claim(tid))
+    before = _card(tid)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-b")
+    assert "wired-only: default is not wired to worker-b" in out.get("error", ""), out
+    assert _card(tid) == before
+
+    _as(monkeypatch, "default", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer="default").get("ok")
+    assert _card(own)[:2] == ("default", "review")
+
+
+def test_a2a_f18_review_without_a_hand_off_needs_no_edge(tmp_path, monkeypatch, _home_override):
+    """No edge is needed when the card stays with the caller: a first review with no reviewer, or the caller naming
+    itself in any spelling."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a")
+    first, own = _new_card("worker-a"), _new_card("worker-a")
+
+    manager = _as(monkeypatch, "worker-a", first, _claim(first))
+    for args in ({"summary": "done"}, {"summary": "done", "reviewer": ""}, {"summary": "done", "reviewer": None}):
+        assert "wired-only" not in str((_gate(manager, "kanban_request_review", args) or {}).get("message")), args
+    assert _call("kanban_request_review", summary="done").get("ok")
+    assert _card(first)[:2] == ("worker-a", "review")
+
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer=" Worker-A ").get("ok")
+    assert _card(own)[:2] == ("worker-a", "review")
+
+
+def test_a2a_f18_unclaimed_review_needs_a_named_reviewer(tmp_path, monkeypatch, _home_override):
+    """A review with no reviewer takes its target from the card's history, which core reads again when it writes. So
+    it is checked only under the card's running claim, before the history is read: a first review, or a re-review
+    whose last reviewer is the caller, could find another history by the time core writes. Without the claim the
+    call names its reviewer; the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    first = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a")                # a chat turn naming the card: no claim
+    _wire(manager, "add", "worker-a", "worker-c")
+    before = _card(first)
+    out = _call("kanban_request_review", task_id=first, summary="done")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(first) == before
+
+    own = _new_card("worker-a")                           # last reviewed by worker-a itself
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer="worker-a").get("ok")
+    _as(monkeypatch, "worker-a", own, _claim(own, review=True))
+    assert _call("kanban_request_changes", reason="again").get("ok")
+    _as(monkeypatch, "worker-a")
+    before = _card(own)
+    assert before[:2] == ("worker-a", "ready")
+    out = _call("kanban_request_review", task_id=own, summary="fixed")
+    assert "pass reviewer=<profile> explicitly" in out.get("error", ""), out
+    assert _card(own) == before
+
+
+def test_a2a_f18_review_claim_is_the_claim_on_the_board_the_call_names(tmp_path, monkeypatch, _home_override):
+    """The claim that lets a review tool take its target from history is the claim on the board the call names (the
+    board core writes), not a claim on a card with the same id on another board."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_boards import create_board
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    create_board("side")
+    monkeypatch.setattr(kb, "_new_task_id", lambda: "t_0a0a0a0a")
+    tid = _new_card("worker-a")
+    assert _new_card("worker-a", board="side") == tid
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))    # the claim on the default board
+    _wire(manager, "add", "worker-a", "worker-c")
+    for tool, args in (("kanban_request_review", {"summary": "done"}),
+                       ("kanban_request_changes", {"reason": "again"})):
+        assert _act(_gate(manager, tool, args)) != "block", tool
+        directive = _gate(manager, tool, {**args, "board": "side"})
+        assert _act(directive) == "block" and "does not hold the card's running claim" in directive["message"], (
+            tool, directive)
+
+
+def test_a2a_f18_request_changes_needs_the_cards_claim(tmp_path, monkeypatch, _home_override):
+    """kanban_request_changes takes its target (the implementer) from the card's history, which core reads again when
+    it writes, and core holds the write to the caller's run only for the card's claimed worker. So the call needs
+    the card's running claim, also when the card goes back to the caller itself; without it the card stays."""
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    tid = _new_card("worker-a")
+    manager = _as(monkeypatch, "worker-a", tid, _claim(tid))
+    _wire(manager, "add", "worker-a", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    review_run = _claim(tid, review=True)
+
+    _as(monkeypatch, "worker-c")                          # a chat turn naming the card: not the reviewer's run
+    before = _card(tid)
+    assert before[:2] == ("worker-c", "running")
+    out = _call("kanban_request_changes", task_id=tid, reason="still failing")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(tid) == before
+    _as(monkeypatch, "worker-c", tid, review_run)
+    assert _call("kanban_request_changes", reason="still failing").get("ok")
+    assert _card(tid)[:2] == ("worker-a", "ready")
+
+    own = _new_card("worker-a")                           # implemented and reviewed by worker-a
+    _as(monkeypatch, "worker-a", own, _claim(own))
+    assert _call("kanban_request_review", summary="done", reviewer="worker-a").get("ok")
+    review_run = _claim(own, review=True)
+    _as(monkeypatch, "worker-a")
+    before = _card(own)
+    out = _call("kanban_request_changes", task_id=own, reason="again")
+    assert "this call does not hold the card's running claim" in out.get("error", ""), out
+    assert _card(own) == before
+    _as(monkeypatch, "worker-a", own, review_run)
+    assert _call("kanban_request_changes", reason="again").get("ok")
+    assert _card(own)[:2] == ("worker-a", "ready")
+
+
+def test_a2a_f18_review_caller_is_the_profile_id_of_this_home(tmp_path, monkeypatch, _home_override):
+    """A review hand-off is checked as the profile id served from this home (``default`` for the root home): its
+    edge, its approval key and the card's claim. Never the home's folder name: a root home in a folder named like a
+    named profile does not use that profile's edges, and an edge stored for ``default`` serves it. A home outside the
+    profile layout has no profile id, so its review hand-offs are refused, whatever edge its folder name has."""
+    _review_fleet(tmp_path, monkeypatch, "worker-b", "worker-c", root_name="worker-b", serve_root=True,
+                  outside=("worker-a",))
+    tid = _new_card("default")
+    manager = _as(monkeypatch, "default", tid, _claim(tid))
+    _wire(manager, "add", "worker-b", "worker-c")         # the named profile's edge, not the root's
+    before = _card(tid)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "wired-only: default is not wired to worker-c" in out.get("error", ""), out
+    assert _card(tid) == before
+
+    _wire(manager, "add", "default", "worker-c", "--gated")
+    directive = _gate(manager, "kanban_request_review", {"summary": "done", "reviewer": "worker-c"})
+    assert _act(directive) == "approve" and directive.get("rule_key") == "wire:default:worker-c", directive
+    _wire(manager, "remove", "default", "worker-c")
+    _wire(manager, "add", "default", "worker-c")
+    assert _call("kanban_request_review", summary="done", reviewer="worker-c").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+    _as(monkeypatch, "worker-c", tid, _claim(tid, review=True))
+    assert _call("kanban_request_changes", reason="fix it").get("ok")
+    assert _card(tid)[:2] == ("default", "ready")
+    _as(monkeypatch, "default", tid, _claim(tid))         # the root's claim on its card: a re-review goes through
+    assert _call("kanban_request_review", summary="fixed").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+    other = _new_card("worker-a")
+    outside = _as(monkeypatch, "outside/worker-a", other, _claim(other))
+    _wire(outside, "add", "worker-a", "worker-c")
+    before = _card(other)
+    out = _call("kanban_request_review", summary="done", reviewer="worker-c")
+    assert "this home is not the home of a live profile of this fleet" in out.get("error", ""), out
+    assert _card(other) == before
+
+
+def test_a2a_f18_review_caller_is_a_live_profile_home_of_this_fleet(tmp_path, monkeypatch, _home_override):
+    """Core names any <dir>/profiles/<name> home <name>, also one outside the gateway root. A review hand-off counts
+    that id only when it is a live profile of this fleet and its home is the active home. So a foreign
+    <dir>/profiles/worker-a home cannot use worker-a's edges, and a home still served after its profile was deleted
+    cannot use its own; the call is refused and the card stays. The fleet's own worker-a home is the control."""
+    from hermes_cli.profiles import profile_exists, profile_matches_home
+    from hermes_constants import mark_named_profile_deleted
+
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-b", "worker-c", outside=("profiles/worker-a",))
+    root = _FLEET["root"]
+    assert not profile_matches_home("worker-a", tmp_path / "outside" / "profiles" / "worker-a")   # core agrees
+    assert profile_matches_home("worker-a", root / "profiles" / "worker-a")
+    manager = _as(monkeypatch, "worker-a")
+    _wire(manager, "add", "worker-a", "worker-c")
+    _wire(manager, "add", "worker-b", "worker-c")
+    tid = _new_card("worker-a")
+
+    for home in ("outside/profiles/worker-a", "worker-b"):
+        _as(monkeypatch, home)
+        if home == "worker-b":                            # deleted while its home is still served
+            mark_named_profile_deleted(root / "profiles" / "worker-b")
+            assert not profile_exists("worker-b")         # core agrees
+        before = _card(tid)
+        for tool, args in (("kanban_request_review", {"summary": "done", "reviewer": "worker-c"}),
+                           ("kanban_request_changes", {"reason": "again"})):
+            out = _call(tool, task_id=tid, **args)
+            refusals = ["this home is not the home of a live profile of this fleet"]
+            if home == "worker-b":                        # newer core refuses to serve a deleted home itself
+                refusals.append("refusing the call (fail-closed)")
+            assert any(r in out.get("error", "") for r in refusals), (home, out)
+            assert _card(tid) == before, home
+
+    _as(monkeypatch, "worker-a")
+    assert _call("kanban_request_review", task_id=tid, summary="done", reviewer="worker-c").get("ok")
+    assert _card(tid)[:2] == ("worker-c", "review")
+
+
+def test_a2a_f18_claim_holds_for_an_assignee_stored_as_written(tmp_path, monkeypatch, _home_override):
+    """Core can store a card's assignee as written (``kanban.default_assignee`` = "Worker-A"), keep it when it claims
+    the card, and run the worker as worker-a. That worker holds the card's claim: its first review with no reviewer
+    keeps the card and goes through."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    try:                                                  # core's kanban.default_assignee write
+        from hermes_cli.kanban_db_default_assignee import apply_default_assignee
+    except ImportError:
+        from hermes_cli.kanban_db_dispatch import _apply_default_assignee as apply_default_assignee
+    _review_fleet(tmp_path, monkeypatch, "worker-a", "worker-c")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="feature")
+        assert apply_default_assignee(conn, tid, "Worker-A", dry_run=False)
+    claim = _claim(tid)
+    assert _card(tid)[:2] == ("Worker-A", "running")
+    _as(monkeypatch, "worker-a", tid, claim)
+    out = _call("kanban_request_review", summary="done")
+    assert out.get("ok"), out
+    assert _card(tid)[1] == "review"
 
 
 # --------------------------------------------------------------------------- #
@@ -767,7 +1321,7 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(loaded.module.stores, "record_critique", _raise)
-    _run_critique(monkeypatch, "sR")                     # installs the stubbed backend
+    _run_critique(monkeypatch, "sR", expect_ok=False)    # installs the stubbed backend (its record fails here)
     if path == "tool":
         out = json.loads(registry.dispatch("codex_critique", {
             "stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]}, session_id="sR"))
@@ -779,3 +1333,295 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
     assert "verdict" not in out, out
     msg = {"target": "orch", "message": "[Review Verdict] APPROVE"}
     assert _act(_gate(manager, "message_agent", msg, session_id="sR")) == "block"
+
+
+# --------------------------------------------------------------------------- #
+# The chain setting (OUTBOUND, "no card, no outbound write")
+# --------------------------------------------------------------------------- #
+NO_CARD = "work happens on chain cards: ask the orchestrator to open one"
+PUSH = "git push origin HEAD:topic/fix-1"
+
+
+def _push_refusal(tmp_path, monkeypatch, chain):
+    """The gate's answer to a card-less worker's push with ``chain`` as the nv-fleet-gates chain setting."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    manager, _, _ = _load(tmp_path, monkeypatch, chain=chain)
+    _loaded(manager)                       # a bad chain value never fails registration
+    return _gate(manager, "terminal", {"command": PUSH})
+
+
+@pytest.mark.parametrize("chain", [None, False, 0, {}, {"outbound_policy": None}, {"outbound_policy": False},
+                                   {"outbound_policy": 0}], ids=repr)
+def test_no_chain_or_a_chain_that_turns_it_off_leaves_outbound_off(tmp_path, monkeypatch, chain):
+    assert _push_refusal(tmp_path, monkeypatch, chain) is None
+
+
+@pytest.mark.parametrize("chain", [{"outbound_policy": True}, {"outbound_policy": "false"},
+                                   {"outbound_policy": "off"}], ids=repr)
+def test_a_chain_outbound_policy_other_than_null_or_false_turns_outbound_on(tmp_path, monkeypatch, chain):
+    directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]
+
+
+@pytest.mark.parametrize("chain", ["yes", "", True, 1, [], ["outbound_policy"]], ids=repr)
+def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, caplog, chain):
+    """A chain value that is not a mapping (and not null or false) fails closed, as a malformed outbound_policy
+    does: OUTBOUND stays on, so a card-less push is refused, and the bad value is logged."""
+    with caplog.at_level(logging.WARNING):
+        directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]
+    assert any("chain is not a mapping" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# Critique rounds: a concrete fix per must-fix, at most 3 must-fix rounds per draft
+# --------------------------------------------------------------------------- #
+# The real codex_critique tool; only the reviewer model's reply is stubbed. A must-fix finding carries a concrete
+# fix (a direction such as "clarify" is asked again and, if it repeats, refused: the stage stays unfresh); a later
+# round shows the reviewer its previous must-fix findings; at most 3 must-fix rounds per draft (a session's stage
+# since its newest approve), then the tool runs no further round and the session may post to Slack only in a
+# top-level DM. A refused or capped critique records no approving row.
+CR_CHANNEL = {"target": "C0123456789", "text": "the post"}
+CR_THREAD = {"target": "C0123456789", "thread_ts": "1765400000.000100", "text": "the reply"}
+CR_DM = {"target": "U0123456789", "text": "draft + open findings"}     # a person's id: their DM
+CR_DM_ID = {"target": "D0123456789", "text": "draft + open findings"}
+CR_GOOD = [{"location": "post:2", "problem": "the run id is wrong", "fix": "replace 1234 with 5678"}]
+CR_VAGUE = [{"location": "post:2", "problem": "the run id is wrong", "fix": "clarify the run status"}]
+CR_DONE = ("kanban_complete", {"task_id": "t1", "summary": "done"})
+
+
+class _Reviewer:
+    """The stubbed reviewer: replies in order (the last one repeats); records every call's instructions and input."""
+
+    def __init__(self, monkeypatch, *replies):
+        from agent import plugin_llm
+
+        self.replies, self.calls = list(replies), []
+        me = self
+
+        async def _reply(_self, **kw):
+            me.calls.append(kw)
+            parsed = me.replies[min(len(me.calls), len(me.replies)) - 1]
+            return plugin_llm.PluginLlmStructuredResult(text="{}", provider="test", model="test", agent_id="test",
+                                                        content_type="json", parsed=parsed)
+
+        monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+
+
+def _cr_must_fix(findings=CR_GOOD, stage="OUTPUT_REVIEW"):
+    return {"verdict": "must-fix", "stage": stage, "findings": findings}
+
+
+def _cr_approve(stage="OUTPUT_REVIEW"):
+    return {"verdict": "approve", "stage": stage, "findings": []}
+
+
+def _cr(session_id="sess-1", stage="OUTPUT_REVIEW", text="the post"):
+    return json.loads(registry.dispatch("codex_critique", {"stage": stage, "task": "card",
+                                                           "artifacts": [{"name": "post", "content": text}]},
+                                        session_id=session_id))
+
+
+def _cr_load(tmp_path, monkeypatch, **settings):
+    manager, _, _ = _load(tmp_path, monkeypatch, **settings)
+    return manager, _loaded(manager).module.stores
+
+
+def _msg(d):
+    return (d or {}).get("message", "") if isinstance(d, dict) else ""
+
+
+def test_critique_instructions_ask_for_every_finding_and_a_concrete_fix(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["ok"] is True
+    ins = rv.calls[0]["instructions"]
+    assert "List EVERY must-fix problem" in ins and "at most 3 rounds for one draft" in ins
+    assert "exact replacement text" in ins and "never a direction such as 'clarify'" in ins
+    assert "do not send" in ins                     # a refusal stays a must-fix: its fix says not to send
+
+
+@pytest.mark.parametrize("fix", ["clarify", "Fix it.", "n/a", "see above", "clarify the run status",
+                                 "Improve the summary", "make it shorter",
+                                 "Please clarify the run status", "Clarify the status of run 123"])
+def test_critique_a_direction_is_not_a_concrete_fix(tmp_path, monkeypatch, fix):
+    """An unrepaired must-fix counts as a round but is no critique: the stage stays unfresh."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    finding = [{"location": "post", "problem": "p", "fix": fix}]
+    rv = _Reviewer(monkeypatch, _cr_must_fix(finding))
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["open_findings"] == finding and out["round"] == 1
+    assert len(rv.calls) == 2 and "not usable" in rv.calls[1]["instructions"]
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+@pytest.mark.parametrize("fix", ["replace 1234 with 5678", "Update the title to `nightly 12-10`",
+                                 "Remove the second paragraph", "do not send: it names a private channel"])
+def test_critique_a_concrete_fix_is_accepted_at_once(tmp_path, monkeypatch, fix):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix([{"location": "post", "problem": "p", "fix": fix}]))
+    out = _cr()
+    assert out["ok"] is True and out["verdict"] == "must-fix" and len(rv.calls) == 1, out
+
+
+def test_critique_a_retry_may_repair_the_fixes_of_a_vague_must_fix(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    repaired = [dict(CR_VAGUE[0], fix="replace 1234 with 5678")]
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE), _cr_must_fix(repaired))
+    out = _cr()
+    assert out["ok"] is True and out["verdict"] == "must-fix" and out["findings"] == repaired, out
+    assert "Keep the verdict must-fix" in rv.calls[1]["instructions"]
+    data = [b["text"] for b in rv.calls[1]["input"] if b["text"].startswith("### your previous must-fix findings")]
+    assert len(data) == 1 and "the run id is wrong" in data[0]
+
+
+@pytest.mark.parametrize("retry", [                                    # turns the verdict / drops the finding
+    _cr_approve(), _cr_must_fix([{"location": "post:9", "problem": "another problem", "fix": "replace 1 with 2"}])])
+def test_critique_a_retry_never_turns_a_must_fix_or_drops_a_finding(tmp_path, monkeypatch, retry):
+    """A vague must-fix followed by an approve must not record the approve."""
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE), retry)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["open_findings"] == CR_VAGUE and out["round"] == 1
+    from plugins.plugin_storage import plugin_db
+    conn = plugin_db(PLUGIN_KEY)
+    try:
+        verdicts = [r[0] for r in conn.execute("SELECT verdict FROM critique_texts")]
+    finally:
+        conn.close()
+    assert verdicts == []                                                  # no digest at all, no approve
+    _Reviewer(monkeypatch, _cr_must_fix())
+    assert _cr(text="v2")["round"] == 2                                    # the must-fix counted as a round
+
+
+def test_critique_an_unusable_reply_twice_records_nothing(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    _Reviewer(monkeypatch, bad, bad)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_second_overlapping_critique_waits_for_the_first(tmp_path, monkeypatch):
+    """One critique per session and stage at a time; an abandoned claim expires."""
+    _, st = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    old = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)                # another call holds it
+    assert old
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_in_progress" and not rv.calls, out
+    assert _cr(session_id="sess-2")["round"] == 1                          # other sessions are free
+    import time as _time
+    later = _time.time() + 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _cr()["round"] == 1                                             # the stale claim was taken over
+    assert st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)               # and released after the answer
+
+
+def test_critique_an_expired_holder_can_neither_record_nor_release_its_successor(tmp_path, monkeypatch):
+    """The claim is a token; a holder whose claim was taken over cannot write or release."""
+    _, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    _cr()                                                                  # creates the store tables
+    import time as _time
+    old = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)
+    later = _time.time() + 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    new = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)                # takes over the stale claim
+    assert old and new and old != new
+    with pytest.raises(st.ClaimLost):
+        st.record_critique("sess-1", "OUTPUT_REVIEW", "approve", ["the post"], findings=[], claim=old)
+    st.release_critique("sess-1", "OUTPUT_REVIEW", old)                    # a no-op for the new claim
+    assert st.claim_critique("sess-1", "OUTPUT_REVIEW", 600) is None       # the successor still holds it
+    st.record_critique("sess-1", "OUTPUT_REVIEW", "approve", ["the post"], findings=[], claim=new)
+
+
+def test_critique_a_later_round_sees_its_previous_findings_as_data(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(), _cr_approve())
+    assert _cr()["round"] == 1
+    assert _cr(text="the fixed post")["verdict"] == "approve"
+    second = rv.calls[1]
+    assert "Round 2 of at most 3" in second["instructions"]
+    data = [b["text"] for b in second["input"] if b["text"].startswith("### previous must-fix findings (data)")]
+    assert len(data) == 1 and "5678" in data[0]
+    assert not any("previous must-fix" in b["text"] for b in rv.calls[0]["input"])
+
+
+def test_critique_the_fourth_round_is_refused_with_the_open_findings(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    first, second, third = _cr(), _cr(text="v2"), _cr(text="v3")
+    assert [r["round"] for r in (first, second, third)] == [1, 2, 3]
+    assert "round_cap_reached" not in second and third["round_cap_reached"] is True
+    assert "owner's DM" in third["next"] and "Do not post this draft to a channel or a thread" in third["next"]
+    fourth = _cr(text="v4")
+    assert fourth["ok"] is False and fourth["reason"] == "critique_round_cap", fourth
+    assert fourth["open_findings"] == CR_GOOD
+    assert len(rv.calls) == 3                       # the capped round never reached the reviewer
+
+
+def test_critique_an_approve_ends_the_draft_so_the_next_draft_has_its_own_rounds(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix(), _cr_must_fix(), _cr_approve(), _cr_must_fix())
+    assert [_cr(text=f"v{i}").get("verdict") for i in range(3)] == ["must-fix", "must-fix", "approve"]
+    assert [_cr(text=f"w{i}")["round"] for i in range(3)] == [1, 2, 3]
+    assert _cr(text="w4")["reason"] == "critique_round_cap"
+
+
+def test_critique_rounds_count_per_session_and_stage(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    assert _cr(session_id="sess-2")["round"] == 1                         # another session: its own rounds
+    _Reviewer(monkeypatch, _cr_must_fix(stage="PLAN_REVIEW"))
+    assert _cr(stage="PLAN_REVIEW")["round"] == 1                          # another stage: its own rounds
+
+
+def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(2):
+        _cr(text=f"v{i}")
+    for args in (CR_CHANNEL, CR_THREAD, CR_DM):                            # 2 rounds: not capped yet
+        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args))
+    _cr(text="v2")
+    for args in (CR_CHANNEL, CR_THREAD):
+        refused = _gate(manager, "fleet_slack_post", args)
+        assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
+    for args in (CR_DM, CR_DM_ID):
+        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args)), args
+    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM_ID, "thread_ts": "1765400000.000100"})
+    assert _act(dm_thread) == "block" and "critique round cap" in _msg(dm_thread)
+    blank = _gate(manager, "fleet_slack_post", {"text": "no target"})        # unreadable target: not a DM
+    assert _act(blank) == "block" and "critique round cap" in _msg(blank)
+    sent = _gate(manager, "send_message", {"action": "send", "target": "slack:C0123456789", "message": "x"})
+    assert _act(sent) == "block" and "critique round cap" in _msg(sent)
+    # another session is not capped
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_CHANNEL, session_id="sess-9"))
+
+
+def test_critique_old_rounds_fall_out_of_the_window(tmp_path, monkeypatch):
+    _, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    assert _cr(text="v3")["reason"] == "critique_round_cap"
+    import time as _time
+    later = _time.time() + 25 * 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _cr(text="v4")["round"] == 1
+
+
+def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch, critique_max_rounds=2)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    assert _cr()["round"] == 1
+    assert _cr(text="v2")["round_cap_reached"] is True
+    assert _cr(text="v3")["reason"] == "critique_round_cap"

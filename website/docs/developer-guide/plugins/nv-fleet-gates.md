@@ -236,6 +236,21 @@ per-pair layer, gating the stock `message_agent_tool` entry point through the si
   - baseline: `plugins/nv-fleet-gates/__init__.py:341` (_wiring_approve, gated → approve)
   - baseline: `plugins/nv-fleet-gates/__init__.py:604` (the `hermes wire` CLI registration)
   - baseline: `plugins/nv-fleet-gates/edges.py:36` (add_edge, bidirectional + idempotent)
+- **Card hand-offs.** A kanban review tool gives the card to another profile, so it needs the
+  same edge: `kanban_request_review(reviewer=<to>)` (checked as the name core assigns:
+  redacted, stripped, lowercased), a re-review with no reviewer (core gives the card back to
+  the reviewer of the last `changes_requested` run), and `kanban_request_changes` (back to the
+  implementer of the last `review_requested` event). The last two take the target from the
+  card's history, which core reads again when it writes. So they are checked only for the
+  worker that holds the card's running claim on the board the call names; any other caller
+  must name the reviewer, and its `kanban_request_changes` is refused. The claim matches the
+  card's assignee by its canonical id, as core dispatches it. The caller is the profile id of
+  the home (`default` for the root home), not the home's folder name, and only when it is a
+  live profile of the fleet whose home is the active home: any other home (a foreign
+  `<dir>/profiles/<name>`, a deleted profile, a home outside the profile layout) cannot hand
+  a card over. An unwired hand-off is refused and the
+  card keeps its assignee and status; a gated edge escalates as above. A card that stays with
+  the caller needs no edge.
 - **Cross-gateway layer — complementary.** For peering *across* gateways the a2a platform's
   `is_trusted_peer` gates by authenticated identity / `A2A_TRUSTED_PEERS`
   (tag: `plugins/platforms/a2a/security.py:155`). It is not part of this row's proof; named

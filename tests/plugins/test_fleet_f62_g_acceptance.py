@@ -142,7 +142,7 @@ def test_ac_fleet_f62_g_1(tmp_path, monkeypatch):
 
 
 def test_ac_fleet_f62_g_2(tmp_path, monkeypatch):
-    """A must-fix reply with at least one well-formed finding (location, problem, fix) is returned to the caller with those findings verbatim, and it records the critique row (gate rule unchanged: a critique that ran counts)."""
+    """A must-fix reply with at least one well-formed finding (location, problem, fix) is returned to the caller with those findings verbatim, and it records the critique row. The must-fix keeps the gate shut until a later critique of the stage approves (LOOP-F37)."""
     manager = _load(tmp_path, monkeypatch)
     _backend(monkeypatch, [{"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": [FINDING]}])
     assert _blocked(manager, "sess-1")
@@ -150,6 +150,9 @@ def test_ac_fleet_f62_g_2(tmp_path, monkeypatch):
     assert out["ok"] is True
     assert out["verdict"] == "must-fix"
     assert out["findings"] == [FINDING]
+    assert _blocked(manager, "sess-1")                  # the newest OUTPUT_REVIEW critique says must-fix
+    _backend(monkeypatch, [{"verdict": "approve", "stage": "OUTPUT_REVIEW", "findings": []}])
+    assert _critique(artifacts=_artifacts())["verdict"] == "approve"
     assert not _blocked(manager, "sess-1")
 
 
