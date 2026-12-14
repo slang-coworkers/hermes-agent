@@ -542,6 +542,18 @@ def test_profile_facts_whose_unload_cannot_be_bound_are_not_published(hooks, tmp
     assert hooks.current_profile(home=_home(tmp_path)) == "" and hooks.is_orchestrator(home=_home(tmp_path)) is False
 
 
+def test_profile_facts_unloaded_before_they_are_published_stay_unpublished(hooks, tmp_path):
+    """(10) An unload that runs as soon as it is bound (before the publish) leaves no facts behind."""
+    class _UnloadsAtOnce(_Ctx):
+        def on_unload(self, callback):
+            callback()
+            return callback
+
+    hooks._publish_profile(_UnloadsAtOnce("nv-fleet-gates"), home=_home(tmp_path), profile="orch",
+                           is_orchestrator=True)
+    assert hooks.current_profile(home=_home(tmp_path)) == "" and hooks.is_orchestrator(home=_home(tmp_path)) is False
+
+
 @pytest.mark.xfail(strict=True, reason=(
     "codex 9 CONFIRMED, not fixed: an older load whose bind finishes after a later load of the same owner published "
     "AND unloaded publishes its callable (the later-load check sees no holder). The plain fix refuses it, which "

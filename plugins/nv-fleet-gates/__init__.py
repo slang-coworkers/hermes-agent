@@ -625,13 +625,14 @@ def _named_findings(findings) -> list:
 
 
 def _required_stages(value) -> list:
-    """The required critique stages. Off only when unset-to-empty (null, false, []); a list keeps every entry, so a
-    malformed one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value is
-    one malformed entry. Never raises: register() failing would disable the veto (fail open)."""
-    if not value:
+    """The required critique stages. Off only for null, false or an empty list; a list keeps every entry, so a
+    malformed one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value
+    ("", 0, {}, a bare string, a number) is one malformed entry. Never raises: register() failing would disable the
+    veto (fail open)."""
+    if value is None or value is False:
         return []
     # not a list: ONE malformed entry (a tuple is never a stage name), never a stage taken from a bare string
-    stages = list(value) if isinstance(value, (list, tuple)) else [("required_stages", value)]
+    stages = list(value) if isinstance(value, list) else [("required_stages", value)]
     if any(not (isinstance(s, str) and s.strip()) for s in stages):
         logger.warning("nv-fleet-gates: required_stages holds a malformed entry; critique-gated deliveries stay shut")
     return stages
@@ -1313,9 +1314,19 @@ def register(ctx) -> None:
                 # (NanoClaw's edits_since_critique==0) and, for PLAN_REVIEW and
                 # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                 try:
-                    stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
-                                           findings=findings, claim=claim, usable=usable,
-                                           since_mutation=since_mutation)
+                    recorded = stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
+                                                      findings=findings, claim=claim, usable=usable,
+                                                      since_mutation=since_mutation)
+                    if usable and not recorded:   # a must-fix of content edited during the review: a round only
+                        out = json.loads(_critique_error(
+                            "critique_stale", "a file changed in this session while the review ran: its must-fix "
+                            "counts as a round but is no critique. Fix the findings and critique the current "
+                            "content again", stage, session_id))
+                        out.update(verdict="must-fix", open_findings=findings, round=prior + 1)
+                        if prior + 1 >= critique_max_rounds:
+                            out["round_cap_reached"] = True
+                            out["next"] = _round_cap_text(prior + 1, stage)
+                        return json.dumps(out)
                 except stores.StaleReview:
                     return _critique_error(
                         "critique_stale", "a file changed in this session while the review ran, so the review "
@@ -1363,8 +1374,8 @@ def register(ctx) -> None:
                 )
             except Exception as exc:
                 logger.warning("codex_critique backend failed", exc_info=True)
-                if original is not None:
-                    return _record_and_reply("must-fix", original, usable=False)
+                if must_fix:
+                    return _record_and_reply("must-fix", original or [], usable=False)
                 return _critique_error("critique_backend_error", str(exc), stage, session_id)
             parsed = getattr(result, "parsed", None)
             valid = _validate_critique(parsed, stage)
@@ -1379,8 +1390,8 @@ def register(ctx) -> None:
                 elif isinstance(parsed, dict) and parsed.get("verdict") == "must-fix":
                     must_fix = True    # a fix missing or not text: keep the findings the tool can name
                     original = _named_findings(parsed.get("findings")) or None
-        if original is not None:
-            return _record_and_reply("must-fix", original, usable=False)
+        if must_fix:   # a must-fix stands even when no finding could be named: it overrules an older approve
+            return _record_and_reply("must-fix", original or [], usable=False)
         return _critique_error(
             "critique_invalid_reply",
             "critique backend returned no well-formed verdict with findings after 2 attempts",

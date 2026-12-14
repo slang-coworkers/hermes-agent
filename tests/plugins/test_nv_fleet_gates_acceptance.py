@@ -1498,13 +1498,28 @@ def test_critique_a_retry_never_turns_a_must_fix_or_drops_a_finding(tmp_path, mo
 
 
 def test_critique_an_unusable_reply_twice_records_nothing(tmp_path, monkeypatch):
+    """A reply that is no verdict at all, twice: nothing is recorded and the gate stays shut."""
     manager, _ = _cr_load(tmp_path, monkeypatch)
-    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    bad = {"verdict": "maybe", "stage": "OUTPUT_REVIEW", "findings": []}
     _Reviewer(monkeypatch, bad, bad)
     out = _cr()
     assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
     done = _gate(manager, *CR_DONE)
     assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_must_fix_with_no_findings_twice_still_counts(tmp_path, monkeypatch):
+    """A must-fix with an empty finding list, twice: the must-fix stands (unusable, a round), so it overrules an
+    older approve (codex round 1 on the critique-gaps branch; before it, nothing was recorded)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    _Reviewer(monkeypatch, bad, bad)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
 
 
 def test_critique_a_second_overlapping_critique_waits_for_the_first(tmp_path, monkeypatch):
@@ -1629,7 +1644,8 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # Codex round 1 on the Astra sync of 73f090c (the shared critique gate): each test fails on 73f090c.
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], 5, True, "OUTPUT_REVIEW"])
+@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], 5, True, "OUTPUT_REVIEW",
+                                    "", 0, {}, {"OUTPUT_REVIEW": True}])
 def test_critique_malformed_required_stages_keep_the_delivery_shut(tmp_path, monkeypatch, stages):
     """(6) A required stage that is not a nonblank name (or a value that is not a list) never disables the gate:
     the plugin still loads and every critique-gated delivery is refused, as the old freshness query refused
@@ -1700,13 +1716,39 @@ def test_critique_a_retry_never_turns_a_must_fix_whose_fix_is_missing(tmp_path, 
 
 
 def test_critique_a_retry_never_turns_a_must_fix_with_no_readable_finding(tmp_path, monkeypatch):
-    """(5) A must-fix with no finding the tool can read: the retry still may not answer approve (no row recorded)."""
+    """(5) A must-fix with no finding the tool can name: the retry still may not answer approve, and the must-fix
+    stands (unusable, a round), so an older approve does not open the delivery."""
     manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
     _Reviewer(monkeypatch, _cr_must_fix([{"problem": "no location"}]), _cr_approve())
     out = _cr()
-    assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
     done = _gate(manager, *CR_DONE)
-    assert _act(done) == "block" and "critique" in _msg(done)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
+
+
+@pytest.mark.parametrize("first", [_cr_must_fix(CR_NO_FIX), _cr_must_fix([{"problem": "no location"}])])
+def test_critique_a_retry_that_fails_after_a_must_fix_keeps_the_must_fix(tmp_path, monkeypatch, first):
+    """(5) The retry after a must-fix raises (backend down): the must-fix stands over an older approve."""
+    from agent import plugin_llm
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    calls = []
+
+    async def _reply(_self, **kw):
+        calls.append(kw)
+        if len(calls) > 1:
+            raise RuntimeError("backend down")
+        return plugin_llm.PluginLlmStructuredResult(text="{}", provider="test", model="test", agent_id="test",
+                                                    content_type="json", parsed=first)
+
+    monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
 
 
 class _EditingReviewer(_Reviewer):
@@ -1737,6 +1779,25 @@ def test_critique_a_file_change_during_the_review_does_not_make_its_approve_fres
     _Reviewer(monkeypatch, _cr_approve())                                  # a review with no edit in between
     assert _cr(text="version B")["verdict"] == "approve"
     assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_a_must_fix_spoiled_by_a_file_change_still_counts_as_a_round(tmp_path, monkeypatch):
+    """(4) A concrete must-fix of content edited during the review: no fresh critique, but the round counts, so edits
+    during reviews cannot keep a session under the round cap; it also overrules an older approve."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    _EditingReviewer(monkeypatch, st, "sess-1", _cr_must_fix())
+    out = _cr(text="v2")
+    assert out["ok"] is False and out["reason"] == "critique_stale" and out["verdict"] == "must-fix", out
+    assert out["round"] == 1 and out["open_findings"] == CR_GOOD
+    assert st.critique_rounds("sess-1", "OUTPUT_REVIEW", 3600)[0] == 1
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+    for i in (2, 3):
+        _EditingReviewer(monkeypatch, st, "sess-1", _cr_must_fix())
+        assert _cr(text=f"v{i + 1}")["round"] == i
+    assert _cr(text="v5")["reason"] == "critique_round_cap"
 
 
 def test_critique_another_sessions_file_change_does_not_spoil_this_review(tmp_path, monkeypatch):

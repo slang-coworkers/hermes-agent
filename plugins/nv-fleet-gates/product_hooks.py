@@ -294,17 +294,19 @@ def _publish_profile(ctx, *, home: str, profile: str, is_orchestrator: bool) -> 
     """nv-fleet-gates' own register(ctx): the two facts the accessors read for ``home``, until unload. The unload is
     bound first (a failed bind publishes nothing), and it drops only this call's own entry: after a reload with the
     same facts the old ctx's unload leaves the new ctx's entry in place."""
-    token = object()
+    token, unloaded = object(), []
 
     def _forget() -> None:
         with _lock:
+            unloaded.append(True)
             held = _profiles.get(home)
             if held is not None and held[2] is token:
                 del _profiles[home]
 
     ctx.on_unload(_forget)
     with _lock:
-        _profiles[home] = (profile, bool(is_orchestrator), token)
+        if not unloaded:   # an unload that already ran (even inside on_unload) publishes nothing
+            _profiles[home] = (profile, bool(is_orchestrator), token)
 
 
 def _valid(point: str, value: Any) -> bool:
