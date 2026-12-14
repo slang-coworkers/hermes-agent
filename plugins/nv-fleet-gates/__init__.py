@@ -1243,6 +1243,15 @@ def register(ctx) -> None:
 
     async def _critique_and_record(stage, task, artifacts, session_id):
         """Review inline artifacts; record the gate row only for a well-formed verdict."""
+        since_mutation = None
+        if session_id:
+            # the session's newest edit when the call starts, before the payload is fixed and the claim taken: any
+            # edit after it spoils this review (stores.record_critique)
+            try:
+                since_mutation = stores.mutation_mark(session_id)
+            except Exception as exc:
+                logger.warning("codex_critique could not read the session's edits", exc_info=True)
+                return _critique_error("critique_record_failed", str(exc), stage, session_id)
         task = task if isinstance(task, str) else ""
         artifacts = _critique_artifacts(artifacts)
         if not any(a["content"].strip() for a in artifacts):
@@ -1260,7 +1269,8 @@ def register(ctx) -> None:
                 stage, session_id,
             )
         if not session_id:
-            return await _critique_rounds_and_record(stage, task, artifacts, session_id, None)
+            return await _critique_rounds_and_record(stage, task, artifacts, session_id, None,
+                                                     since_mutation=since_mutation)
         # One critique at a time per session and stage (a claim in the shared store), so overlapping calls cannot
         # both read the same round count and pass the cap. A claim older than two review timeouts is abandoned.
         try:
@@ -1272,19 +1282,18 @@ def register(ctx) -> None:
             return _critique_error("critique_in_progress", "another critique of this stage is running in this "
                                    "session: wait for its answer, then critique again", stage, session_id)
         try:
-            return await _critique_rounds_and_record(stage, task, artifacts, session_id, claim)
+            return await _critique_rounds_and_record(stage, task, artifacts, session_id, claim,
+                                                     since_mutation=since_mutation)
         finally:
             try:
                 stores.release_critique(session_id, stage, claim)
             except Exception:
                 logger.warning("codex_critique could not release its claim", exc_info=True)
 
-    async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim):
-        prior, open_findings, since_mutation = 0, [], None
+    async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim, *, since_mutation):
+        prior, open_findings = 0, []
         if session_id:
             try:
-                # the session's newest edit before the reviewer reads: an edit after it spoils this review
-                since_mutation = stores.mutation_mark(session_id)
                 prior, open_findings = stores.critique_rounds(session_id, stage, critique_round_window_s)
             except Exception as exc:
                 logger.warning("codex_critique could not read the critique rounds", exc_info=True)

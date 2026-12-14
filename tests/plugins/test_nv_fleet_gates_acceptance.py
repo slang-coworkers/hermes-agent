@@ -1816,6 +1816,23 @@ def test_critique_a_must_fix_spoiled_by_a_file_change_still_counts_as_a_round(tm
     assert _cr(text="v5")["reason"] == "critique_round_cap"
 
 
+def test_critique_a_file_change_while_the_claim_is_taken_spoils_the_review(tmp_path, monkeypatch):
+    """(4) The watermark is the session's newest edit when the call starts: an edit that lands while the call takes
+    its claim (before the reviewer is asked) also spoils the approve."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    claim = st.claim_critique
+
+    def _claim_with_an_edit(session_id, *a, **kw):
+        st.record_mutation(session_id)
+        return claim(session_id, *a, **kw)
+
+    monkeypatch.setattr(st, "claim_critique", _claim_with_an_edit)
+    _Reviewer(monkeypatch, _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_stale", out
+    assert _act(_gate(manager, *CR_DONE)) == "block"
+
+
 def test_critique_another_sessions_file_change_does_not_spoil_this_review(tmp_path, monkeypatch):
     """(4) Only this session's mutations count."""
     manager, st = _cr_load(tmp_path, monkeypatch)
