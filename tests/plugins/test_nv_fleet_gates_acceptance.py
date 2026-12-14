@@ -1883,6 +1883,6 @@ def test_critique_a_capped_session_dms_only_the_owner(tmp_path, monkeypatch, tar
                        ("send_message", {"action": "send", "target": f"slack:{target}", "message": "draft"})):
         d = _gate(manager, tool, args)
         if owner_ok:
-            assert "critique round cap" not in _msg(d), (tool, target)
+            assert _act(d) != "block" and "critique round cap" not in _msg(d), (tool, target, d)
         else:
             assert _act(d) == "block" and "critique round cap" in _msg(d), (tool, target)
