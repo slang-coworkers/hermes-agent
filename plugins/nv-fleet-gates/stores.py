@@ -214,7 +214,8 @@ VERDICT_STAGES = ("PLAN_REVIEW", "OUTPUT_REVIEW")
 class CritiqueState(NamedTuple):
     """What the critique gate needs, read in ONE statement (one snapshot): the required stages with no critique or
     only one older than the last mutation (``stale``), and each required verdict stage whose newest critique did not
-    approve, as ``(stage, verdict)`` with verdict "" when none was recorded (``open``)."""
+    approve, or that has a newer unusable must-fix, as ``(stage, verdict)`` with verdict "" when none was recorded
+    (``open``)."""
 
     stale: tuple
     open: tuple
@@ -237,8 +238,9 @@ def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueS
     try:
         rows = conn.execute(
             f"WITH req AS ({req}), newest AS (SELECT req.stage AS stage, (SELECT MAX(id) FROM events "
-            "WHERE session_id = ? AND kind = 'critique' AND stage = req.stage) AS crit FROM req) "
-            "SELECT n.stage, COALESCE(n.crit, 0), "
+            "WHERE session_id = ? AND kind = 'critique' AND stage = req.stage) AS crit, (SELECT MAX(id) FROM events "
+            "WHERE session_id = ? AND kind = 'critique-unusable' AND stage = req.stage) AS unusable FROM req) "
+            "SELECT n.stage, COALESCE(n.crit, 0), COALESCE(n.unusable, 0), "
             "(SELECT COALESCE(MAX(id), 0) FROM events WHERE session_id = ? AND kind = 'mutation'), "
             "(SELECT COUNT(*) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
             "WHERE c.event_id = n.crit AND ce.session_id = ?), "
@@ -247,14 +249,18 @@ def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueS
             "(SELECT MIN(COALESCE(c.verdict, '')) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
             "WHERE c.event_id = n.crit AND ce.session_id = ? AND COALESCE(c.verdict, '') <> 'approve') "
             "FROM newest n",
-            (*stages, session_id, session_id, session_id, session_id, session_id),
+            (*stages, session_id, session_id, session_id, session_id, session_id, session_id),
         ).fetchall()
     finally:
         conn.close()
     stale, open_ = list(malformed), []
-    for stage, crit, mut, n, approves, other in rows:
+    for stage, crit, unusable, mut, n, approves, other in rows:
         if crit == 0 or crit < mut:
             stale.append(stage)
+        elif stage in VERDICT_STAGES and unusable > crit:
+            # a must-fix whose fixes stayed directions (critique-unusable) is the newest word on the stage: it is no
+            # critique, but it still overrules an older approve (the presence-only stages ignore it)
+            open_.append((stage, "must-fix"))
         elif stage in VERDICT_STAGES and (n == 0 or approves != n):
             open_.append((stage, other or ""))
     return CritiqueState(tuple(stale), tuple(open_))

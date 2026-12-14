@@ -1648,3 +1648,31 @@ def test_critique_an_explicit_empty_required_stages_still_turns_the_gate_off(tmp
     """The documented off switch stays: required_stages [] (no stage required) gates nothing."""
     manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=[])
     assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_an_unusable_must_fix_after_an_approve_shuts_the_delivery(tmp_path, monkeypatch):
+    """(1) An approve, then a re-review whose must-fix stays a direction twice (critique-unusable): that must-fix is
+    the newest word on the stage, so the earlier approve no longer opens the delivery. A later approve does."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"                       # control: the fresh approve opens it
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE))
+    out = _cr()
+    assert out["reason"] == "critique_unusable_fix" and out["verdict"] == "must-fix", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done) and "OUTPUT_REVIEW" in _msg(done), done
+    assert st.critique_state("sess-1", ["OUTPUT_REVIEW"]).open == (("OUTPUT_REVIEW", "must-fix"),)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr(text="the fixed post")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_an_unusable_must_fix_keeps_code_review_presence_only(tmp_path, monkeypatch):
+    """(1) CODE_REVIEW stays presence-only, as in NanoClaw: an unusable must-fix after its approve does not shut it."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=["CODE_REVIEW"])
+    _Reviewer(monkeypatch, _cr_approve(stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["verdict"] == "approve"
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE, stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["reason"] == "critique_unusable_fix"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
