@@ -1352,7 +1352,7 @@ def register(ctx) -> None:
         # A must-fix whose fixes are only directions (or missing) is a must-fix all the same: the retry may repair
         # its fixes but never turn the verdict or drop a finding; when it does not, that first must-fix is what is
         # recorded. must_fix: a reply said must-fix in any shape, so no later reply may approve.
-        original, must_fix = None, False
+        original, must_fix, lost = None, False, False
         for _attempt in range(2):
             if _attempt:
                 instructions += (" Your previous reply was not usable: every must-fix finding needs a concrete fix "
@@ -1377,8 +1377,8 @@ def register(ctx) -> None:
                 return _critique_error("critique_backend_error", str(exc), stage, session_id)
             parsed = getattr(result, "parsed", None)
             valid = _validate_critique(parsed, stage)
-            if valid and must_fix and (valid[0] != "must-fix" or not _keys(original or []) <= _keys(valid[1])):
-                valid = None   # a repair turned the verdict or dropped a finding: not accepted
+            if valid and must_fix and (lost or valid[0] != "must-fix" or not _keys(original or []) <= _keys(valid[1])):
+                valid = None   # a repair turned the verdict, dropped a finding, or cannot be checked: not accepted
             if valid:
                 return _record_and_reply(*valid)
             if original is None:
@@ -1387,7 +1387,10 @@ def register(ctx) -> None:
                     original, must_fix = loose[1], True
                 elif isinstance(parsed, dict) and parsed.get("verdict") == "must-fix":
                     must_fix = True    # a fix missing or not text: keep the findings the tool can name
-                    original = _named_findings(parsed.get("findings")) or None
+                    raw = parsed.get("findings")
+                    original = _named_findings(raw) or None
+                    # a finding it cannot name cannot be checked on the retry: the must-fix then stays unusable
+                    lost = not isinstance(raw, list) or len(original or []) != len(raw)
         if must_fix:   # a must-fix stands even when no finding could be named: it overrules an older approve
             return _record_and_reply("must-fix", original or [], usable=False)
         return _critique_error(

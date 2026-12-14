@@ -1728,6 +1728,22 @@ def test_critique_a_retry_never_turns_a_must_fix_with_no_readable_finding(tmp_pa
     assert _act(done) == "block" and "must-fix" in _msg(done)
 
 
+@pytest.mark.parametrize("first", [
+    _cr_must_fix(CR_NO_FIX + [{"problem": "no location"}]),                         # one finding it cannot name
+    {"stage": "OUTPUT_REVIEW", "verdict": "must-fix", "findings": "the run id is wrong"},   # findings not a list
+])
+def test_critique_a_retry_never_drops_a_finding_it_cannot_name(tmp_path, monkeypatch, first):
+    """(5) The first must-fix has a finding the tool cannot name (or no findings list): the retry cannot be checked
+    against it, so a well-formed retry that lists fewer findings is not taken; the must-fix stays unusable."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, first, _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong",
+                                                 "fix": "use the run id from the log"}]))
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
 @pytest.mark.parametrize("first", [_cr_must_fix(CR_NO_FIX), _cr_must_fix([{"problem": "no location"}])])
 def test_critique_a_retry_that_fails_after_a_must_fix_keeps_the_must_fix(tmp_path, monkeypatch, first):
     """(5) The retry after a must-fix raises (backend down): the must-fix stands over an older approve."""
