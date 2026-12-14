@@ -1644,8 +1644,8 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # Codex round 1 on the Astra sync of 73f090c (the shared critique gate): each test fails on 73f090c.
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], 5, True, "OUTPUT_REVIEW",
-                                    "", 0, {}, {"OUTPUT_REVIEW": True}])
+@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], None, False, 5, True,
+                                    "OUTPUT_REVIEW", "", 0, {}, {"OUTPUT_REVIEW": True}])
 def test_critique_malformed_required_stages_keep_the_delivery_shut(tmp_path, monkeypatch, stages):
     """(6) A required stage that is not a nonblank name (or a value that is not a list) never disables the gate:
     the plugin still loads and every critique-gated delivery is refused, as the old freshness query refused
@@ -1660,7 +1660,7 @@ def test_critique_malformed_required_stages_keep_the_delivery_shut(tmp_path, mon
 
 
 def test_critique_an_explicit_empty_required_stages_still_turns_the_gate_off(tmp_path, monkeypatch):
-    """The documented off switch stays: required_stages [] (no stage required) gates nothing."""
+    """The one off switch: required_stages [] (no stage required) gates nothing; null and false are malformed."""
     manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=[])
     assert _act(_gate(manager, *CR_DONE)) != "block"
 

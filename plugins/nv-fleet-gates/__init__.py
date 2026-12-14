@@ -625,12 +625,10 @@ def _named_findings(findings) -> list:
 
 
 def _required_stages(value) -> list:
-    """The required critique stages. Off only for null, false or an empty list; a list keeps every entry, so a
-    malformed one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value
-    ("", 0, {}, a bare string, a number) is one malformed entry. Never raises: register() failing would disable the
-    veto (fail open)."""
-    if value is None or value is False:
-        return []
+    """The required critique stages. Off only for an explicit empty list; a list keeps every entry, so a malformed
+    one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value (null,
+    false, "", 0, {}, a bare string, a number) is one malformed entry. Never raises: register() failing would
+    disable the veto (fail open)."""
     # not a list: ONE malformed entry (a tuple is never a stage name), never a stage taken from a bare string
     stages = list(value) if isinstance(value, list) else [("required_stages", value)]
     if any(not (isinstance(s, str) and s.strip()) for s in stages):
