@@ -518,7 +518,7 @@ def test_an_abandoned_ctx_is_refused_before_anything_else(hooks, tmp_path):
     assert hooks.registered(_home(tmp_path), "policy_veto") is None
 
 
-# Codex round 1 on the Astra sync of 73f090c, findings 9 and 10 (reload races): each confirmed by a test here.
+# Codex review of 73f090c, findings 9 and 10 (reload races): each confirmed by a test here.
 def test_an_old_ctx_unloaded_after_a_reload_keeps_the_new_profile_facts(hooks, tmp_path):
     """(10) A reload publishes the same profile facts again; the old ctx's unload must not erase the new ctx's."""
     old, new = _Ctx("nv-fleet-gates"), _Ctx("nv-fleet-gates")

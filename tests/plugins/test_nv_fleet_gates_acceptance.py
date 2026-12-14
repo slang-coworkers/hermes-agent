@@ -1642,7 +1642,7 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Codex round 1 on the Astra sync of 73f090c (the shared critique gate): each test fails on 73f090c.
+# Codex review of the shared critique gate at 73f090c: each test fails on 73f090c.
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], None, False, 5, True,
                                     "OUTPUT_REVIEW", "", 0, {}, {"OUTPUT_REVIEW": True}])
@@ -1890,7 +1890,7 @@ def test_critique_a_code_review_only_profile_reads_a_migrated_store(tmp_path, mo
 
 
 @pytest.mark.parametrize("owner", [None, "", "not-an-id", ["U0123456789"]])
-@pytest.mark.parametrize("target", ["U0123456789", "U0999999999", "W0123456789", "D0123456789"])
+@pytest.mark.parametrize("target", ["U0123456789", "U123ABCDEF", "W123ABCDEF", "D0123456789"])
 def test_critique_a_capped_session_with_no_owner_set_may_dm_nobody(tmp_path, monkeypatch, owner, target):
     """(8) After the cap the one Slack post left is the owner's DM. With no (valid) owner_dm set there is none:
     every DM is refused, a conversation id (D...) and a person's id alike; the card ends with kanban_block."""
@@ -1904,7 +1904,7 @@ def test_critique_a_capped_session_with_no_owner_set_may_dm_nobody(tmp_path, mon
 
 
 @pytest.mark.parametrize("target,owner_ok", [
-    ("U0123456789", True), ("U0999999999", False), ("W0123456789", False), ("D0123456789", False)])
+    ("U0123456789", True), ("U123ABCDEF", False), ("W123ABCDEF", False), ("D0123456789", False)])
 def test_critique_a_capped_session_dms_only_the_owner(tmp_path, monkeypatch, target, owner_ok):
     """(8) A DM to another person's id, or to a conversation id whose person the gate cannot see, is refused after
     the cap; the owner's own id passes the cap check (fleet_slack_post and send_message alike)."""
