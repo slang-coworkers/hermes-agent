@@ -351,7 +351,6 @@
     "plugins/nv-delivery-redrive/store.py tools.bot_mode_probe._hermes_root": 1,
     "plugins/nv-fleet-gates/__init__.py agent.delegation_context.owned_kanban_task": 2,
     "plugins/nv-fleet-gates/__init__.py cron.jobs.resolve_job_ref": 1,
-    "plugins/nv-fleet-gates/__init__.py cron.scheduler._get_home_target_chat_id": 1,
     "plugins/nv-fleet-gates/__init__.py cron.scheduler_delivery._get_home_target_chat_id": 1,
     "plugins/nv-fleet-gates/__init__.py hermes_cli.config_backend.get_config_backend": 1,
     "plugins/nv-fleet-gates/__init__.py hermes_cli.kanban_db": 4,
