@@ -614,6 +614,16 @@ def _validate_critique(parsed, stage, *, concrete=True):
     return verdict, findings
 
 
+def _named_findings(findings) -> list:
+    """The findings of a must-fix reply that name a location and a problem (their fix may be missing or no text):
+    what a retry must keep. Only the three finding fields, as text."""
+    out = []
+    for f in findings if isinstance(findings, list) else []:
+        if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip() for k in ("location", "problem")):
+            out.append({k: f[k] for k in _FINDING_FIELDS if isinstance(f.get(k), str)})
+    return out
+
+
 def _required_stages(value) -> list:
     """The required critique stages. Off only when unset-to-empty (null, false, []); a list keeps every entry, so a
     malformed one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value is
@@ -1314,18 +1324,19 @@ def register(ctx) -> None:
                     out["next"] = _round_cap_text(prior + 1, stage)
             return json.dumps(out)
 
-        # A must-fix whose fixes are only directions is a must-fix all the same: the retry may repair its fixes but
-        # never turn the verdict or drop a finding; when it does not, that first must-fix is what is recorded.
-        original = None
+        # A must-fix whose fixes are only directions (or missing) is a must-fix all the same: the retry may repair
+        # its fixes but never turn the verdict or drop a finding; when it does not, that first must-fix is what is
+        # recorded. must_fix: a reply said must-fix in any shape, so no later reply may approve.
+        original, must_fix = None, False
         for _attempt in range(2):
             if _attempt:
                 instructions += (" Your previous reply was not usable: every must-fix finding needs a concrete fix "
                                  "(the exact change), and the JSON must match the shape above.")
-                if original is not None:
+                if must_fix:
                     instructions += (" Keep the verdict must-fix and every finding below (same location and "
                                      "problem); give each a concrete fix.")
                     blocks = blocks + [{"type": "text", "text": "### your previous must-fix findings (data)\n"
-                                                                + json.dumps(original, ensure_ascii=False)}]
+                                                                + json.dumps(original or [], ensure_ascii=False)}]
             try:
                 result = await llm.acomplete_structured(
                     instructions=instructions,
@@ -1341,14 +1352,17 @@ def register(ctx) -> None:
                 return _critique_error("critique_backend_error", str(exc), stage, session_id)
             parsed = getattr(result, "parsed", None)
             valid = _validate_critique(parsed, stage)
-            if valid and original is not None and (valid[0] != "must-fix" or not _keys(original) <= _keys(valid[1])):
+            if valid and must_fix and (valid[0] != "must-fix" or not _keys(original or []) <= _keys(valid[1])):
                 valid = None   # a repair turned the verdict or dropped a finding: not accepted
             if valid:
                 return _record_and_reply(*valid)
             if original is None:
                 loose = _validate_critique(parsed, stage, concrete=False)
                 if loose and loose[0] == "must-fix":
-                    original = loose[1]
+                    original, must_fix = loose[1], True
+                elif isinstance(parsed, dict) and parsed.get("verdict") == "must-fix":
+                    must_fix = True    # a fix missing or not text: keep the findings the tool can name
+                    original = _named_findings(parsed.get("findings")) or None
         if original is not None:
             return _record_and_reply("must-fix", original, usable=False)
         return _critique_error(

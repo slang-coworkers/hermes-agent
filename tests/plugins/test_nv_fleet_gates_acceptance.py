@@ -1676,3 +1676,35 @@ def test_critique_an_unusable_must_fix_keeps_code_review_presence_only(tmp_path,
     _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE, stage="CODE_REVIEW"))
     assert _cr(stage="CODE_REVIEW")["reason"] == "critique_unusable_fix"
     assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+CR_NO_FIX = [{"location": "post:2", "problem": "the run id is wrong"}]               # a must-fix finding with no fix
+
+
+@pytest.mark.parametrize("first", [
+    _cr_must_fix(CR_NO_FIX),                                                         # no fix field
+    _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong", "fix": ""}]),   # a blank fix
+    _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong", "fix": 7}]),    # a fix that is no text
+])
+def test_critique_a_retry_never_turns_a_must_fix_whose_fix_is_missing(tmp_path, monkeypatch, first):
+    """(5) The first reply says must-fix but a finding has no usable fix field: the retry may repair the fix, never
+    turn the verdict into an approve. The must-fix stands (unusable, a round) and the delivery stays shut."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, first, _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["round"] == 1, out
+    assert [(f["location"], f["problem"]) for f in out["open_findings"]] == [("post:2", "the run id is wrong")]
+    assert "Keep the verdict must-fix" in rv.calls[1]["instructions"]
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_retry_never_turns_a_must_fix_with_no_readable_finding(tmp_path, monkeypatch):
+    """(5) A must-fix with no finding the tool can read: the retry still may not answer approve (no row recorded)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix([{"problem": "no location"}]), _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
