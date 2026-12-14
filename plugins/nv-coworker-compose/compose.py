@@ -188,7 +188,7 @@ _MANAGED_FRAGMENT_DIR = "managed"
 # Force-push / tag / release deny floor (GOV-F23). These verbs must never run
 # unattended, so the render ENFORCES this floor by OVERWRITING approvals.deny on
 # EVERY rendered profile (per-role, DEFAULT and orchestrator) with exactly this
-# fixed 46-glob list — whatever the coworker type or spine declared. Enforcing
+# fixed 47-glob list — whatever the coworker type or spine declared. Enforcing
 # (not passing through) makes the floor a render-GUARANTEED fleet-safety property:
 # a spec that declares a weak or absent deny still ships the full floor.
 # approvals.deny is the one guard layer that fires PRE-detection and even under
@@ -224,7 +224,10 @@ _MANAGED_FRAGMENT_DIR = "managed"
 # denied, so there is no overwrite. On top: push deletes (--delete and abbreviations
 # from --del; -d and an empty-source `:ref` refspec of a tag), bulk pushes that carry or prune
 # tags (--tags, --follow-tags, --mirror, --prune and their unambiguous abbreviations;
-# push.followTags / remote.*.mirror by config), and every `refs/tags/<name>` refspec
+# push.followTags / remote.*.mirror by config), a push refspec given inline as a git
+# global option (`git -c remote.<name>.push=... push`, `--config-env=remote.<name>.push=...`:
+# its +force and refs/tags/ side sit BEFORE the push verb, where no refspec glob looks;
+# denied whatever the refspec, `pushurl` is not touched), and every `refs/tags/<name>` refspec
 # side (after ':', a space or a quote) whose name is NOT a release name: the 21 name
 # globs are the complement of that regex, proven over every short name shape by
 # test_nv_coworker_compose_tag_floor.py. Option globs need a space before the option and skip the
@@ -233,7 +236,8 @@ _MANAGED_FRAGMENT_DIR = "managed"
 # matched as one string. Residuals (best-effort, like the force globs): those short
 # abbreviations, a -d cluster or -d / `:name` of a bare non-release tag name,
 # `git push <remote> tag <name>` and a bare tag name (a tag fetched from elsewhere),
-# a remote.*.push refspec set earlier,
+# a remote.*.push refspec set earlier or through GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n>
+# environment variables or an included config file,
 # aliases; and matching is case-folded, so `V2026.1` passes here. A deployment that
 # must close these checks the push itself on the wire and protects the tags on the
 # server (a protected tag refuses a move or a push-delete). WHO may create a tag and
@@ -265,6 +269,7 @@ _GOV_APPROVALS_DENY_FLOOR: list[str] = [
     "git *push.followtags*",    # follow-tags or mirror turned on by config (matching is case-folded)
     "git *remote.*.mirror*",
     "git remote *--mirror*",
+    "git *remote.*.push=*",     # a push refspec as a git global option (-c / --config-env): before the verb
     "git *push *[: '\"]refs/tags/",                   # refs/tags/<name> with a name that is
     "git *push *[: '\"]refs/tags/v",                  # not a release name (vYYYY.N[.N]): the
     "git *push *[: '\"]refs/tags/v2",                 # complement of the release regex
