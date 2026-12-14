@@ -90,7 +90,7 @@ _bound: dict[tuple[str, int], _Binding] = {}
 _first: dict[tuple[str, int], tuple[Callable[[], Any], int]] = {}
 # id(ctx) -> a reference to a ctx whose unload ran (in any home) or whose load was abandoned: it never registers
 _unloaded: dict[int, Callable[[], Any]] = {}
-_profiles: dict[str, tuple[str, bool]] = {}
+_profiles: dict[str, tuple[str, bool, object]] = {}  # home -> (profile, is_orchestrator, the publishing call's token)
 _logged: set[tuple[str, str, str]] = set()
 
 
@@ -291,16 +291,20 @@ def current_profile(*, home: str | os.PathLike) -> str:
 
 
 def _publish_profile(ctx, *, home: str, profile: str, is_orchestrator: bool) -> None:
-    """nv-fleet-gates' own register(ctx): the two facts the accessors read for ``home``, until unload."""
-    with _lock:
-        _profiles[home] = (profile, bool(is_orchestrator))
+    """nv-fleet-gates' own register(ctx): the two facts the accessors read for ``home``, until unload. The unload is
+    bound first (a failed bind publishes nothing), and it drops only this call's own entry: after a reload with the
+    same facts the old ctx's unload leaves the new ctx's entry in place."""
+    token = object()
 
     def _forget() -> None:
         with _lock:
-            if _profiles.get(home) == (profile, bool(is_orchestrator)):
+            held = _profiles.get(home)
+            if held is not None and held[2] is token:
                 del _profiles[home]
 
     ctx.on_unload(_forget)
+    with _lock:
+        _profiles[home] = (profile, bool(is_orchestrator), token)
 
 
 def _valid(point: str, value: Any) -> bool:
