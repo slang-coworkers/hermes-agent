@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -612,3 +613,147 @@ def test_sandbox_exists_reads_list_name_column(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _fake_run)
     assert inst._sandbox_exists("osh-f64-builder") is True
     assert inst._sandbox_exists("osh-f64-tester") is False
+
+
+def _park_step(inst):
+    return inst.Step("# park non-fleet profiles", "park", {"roster": ["orchestrator"], "profiles": ["stray"]})
+
+
+def test_park_record_linked_out_of_the_home_is_refused(tmp_path):
+    """The park record is home/<record>. A record that is a link to a file outside the profile home is never read
+    or written through: the step refuses (ValueError) before any profile is parked, and the outside file is
+    unchanged."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+    (home / inst._PARKED_RECORD).symlink_to(outside)
+    parked = []
+
+    def _parker(roster):
+        parked.append(list(roster))
+        return ["stray"]
+
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _parker})
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+    assert parked == [], "no profile may be parked when the record cannot be written inside the home"
+
+
+def test_park_record_dangling_link_out_of_the_home_is_refused(tmp_path):
+    """A dangling link that would create the record outside the profile home is refused too: nothing is created."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "elsewhere" / "record"
+    outside.parent.mkdir()
+    (home / inst._PARKED_RECORD).symlink_to(outside)
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": lambda roster: ["stray"]})
+    assert not outside.exists()
+
+
+def test_park_record_in_a_linked_home_is_written(tmp_path):
+    """A profile home that is itself a link (the real home elsewhere) is the expected root: the record is written
+    inside the real home, as before."""
+    inst = _installer()
+    real = tmp_path / "real-home"
+    real.mkdir()
+    home = tmp_path / "home"
+    home.symlink_to(real, target_is_directory=True)
+    inst._execute_step(_park_step(inst), {"home": str(home), "parker": lambda roster: ["stray"]})
+    assert (real / inst._PARKED_RECORD).read_text(encoding="utf-8") == "stray\n"
+
+
+def _recording_parker(parked, returns=("stray",)):
+    def _parker(roster):
+        parked.append(list(roster))
+        return list(returns)
+
+    return _parker
+
+
+def test_park_record_link_inside_the_home_is_refused(tmp_path):
+    """A record that is a link, even to a file inside the profile home, is refused before any profile is parked:
+    the installer only ever reads and replaces a plain file there."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "other.txt").write_text("keep\n", encoding="utf-8")
+    (home / inst._PARKED_RECORD).symlink_to(home / "other.txt")
+    parked = []
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _recording_parker(parked)})
+    assert parked == [] and (home / "other.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_park_record_looping_link_is_refused_before_parking(tmp_path):
+    """A record link that points at itself is refused before the parker runs, so no profile is parked without
+    its name reaching the record (a re-run would otherwise leave it out of the rollback)."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / inst._PARKED_RECORD).symlink_to(inst._PARKED_RECORD)
+    parked = []
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _recording_parker(parked)})
+    assert parked == []
+
+
+def test_park_record_hard_link_is_refused(tmp_path):
+    """A record hard-linked to a file outside the home shares that file's inode: it is refused, and the outside
+    file keeps its content."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+    os.link(outside, home / inst._PARKED_RECORD)
+    parked = []
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _recording_parker(parked)})
+    assert parked == [] and outside.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+def test_park_record_fifo_is_refused_without_blocking(tmp_path):
+    """A special file at the record name is refused at once (the open does not wait for a writer)."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    os.mkfifo(home / inst._PARKED_RECORD)
+    parked = []
+    with pytest.raises(ValueError):
+        inst._execute_step(_park_step(inst), {"home": str(home), "parker": _recording_parker(parked)})
+    assert parked == []
+
+
+def test_park_record_link_planted_while_parking_is_replaced_not_followed(tmp_path):
+    """A link planted at the record name after the check (while the parker runs) is replaced by the new plain
+    record, never followed: the outside file keeps its content."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+
+    def _parker(roster):
+        (home / inst._PARKED_RECORD).symlink_to(outside)
+        return ["stray"]
+
+    inst._execute_step(_park_step(inst), {"home": str(home), "parker": _parker})
+    record = home / inst._PARKED_RECORD
+    assert not record.is_symlink() and record.read_text(encoding="utf-8") == "stray\n"
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+    assert sorted(p.name for p in home.iterdir()) == [inst._PARKED_RECORD], "no temporary file is left behind"
+
+
+def test_park_record_keeps_listed_names_and_appends_new_ones(tmp_path):
+    """An existing plain record keeps its names; newly parked names are appended once."""
+    inst = _installer()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / inst._PARKED_RECORD).write_text("old\n", encoding="utf-8")
+    inst._execute_step(_park_step(inst), {"home": str(home), "parker": lambda roster: ["old", "stray"]})
+    assert (home / inst._PARKED_RECORD).read_text(encoding="utf-8") == "old\nstray\n"
