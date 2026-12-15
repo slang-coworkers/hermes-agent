@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -60,7 +61,7 @@ def _base_settings(hermes_home, edges_db, **overrides):
         "skills_root": str(hermes_home / "skills"),
         "shared_learnings_path": str(hermes_home / "shared-learnings"),
         # LOOP-F37 is the box lane's acceptance (GitHub, no kanban chain cards): the outbound write policy
-        # ("no card, no write", on by default) is off here and has its own tests (test_nv_fleet_gates_outbound).
+        # ("no card, no write") is off here; the chain setting has its own tests at the end of this file.
         "chain": {"outbound_policy": False},
     }
     settings.update(overrides)
@@ -142,8 +143,9 @@ def _relink(target, link):
     os.symlink(target, link)
 
 
-def _run_critique(monkeypatch, session_id, verdict="approve"):
-    """Run the real codex_critique tool with a stubbed plugin-LLM lane."""
+def _run_critique(monkeypatch, session_id, verdict="approve", stage="OUTPUT_REVIEW", expect_ok=True):
+    """Run the real codex_critique tool with a stubbed plugin-LLM lane (and check that it answered ok with the
+    stubbed verdict, unless ``expect_ok`` is False)."""
     from agent import plugin_llm
     calls = {"n": 0}
 
@@ -151,14 +153,16 @@ def _run_critique(monkeypatch, session_id, verdict="approve"):
         calls["n"] += 1
         return plugin_llm.PluginLlmStructuredResult(
             text="{}", provider="test", model="test", agent_id="test",
-            parsed={"verdict": verdict, "stage": "OUTPUT_REVIEW",
+            parsed={"verdict": verdict, "stage": stage,
                     "findings": [{"location": "x.py:1", "problem": "p", "fix": "f"}]},
             content_type="json")
 
     monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _fake, raising=False)
-    registry.dispatch("codex_critique",
-                      {"stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]},
-                      session_id=session_id)
+    out = json.loads(registry.dispatch("codex_critique",
+                                       {"stage": stage, "artifacts": [{"name": "diff", "content": "x"}]},
+                                       session_id=session_id))
+    if expect_ok:
+        assert out.get("ok") is True and out.get("verdict") == verdict, out
     return calls
 
 
@@ -319,6 +323,53 @@ def test_ac_loop_f37_7(tmp_path, monkeypatch):
     _relink(home_o / "shared-learnings", home_o / "memories")
     assert _act(_gate(orch, "skill_manage", skill_op("write_file", outside))) != "block"
     assert _act(_gate(orch, "memory", mem_add)) != "block"   # orchestrator exempt even when the store path escapes
+
+
+def test_ac_loop_f37_8(tmp_path, monkeypatch):
+    """A must-fix OUTPUT_REVIEW keeps every critique-gated delivery shut; the NEWEST critique of the stage decides:
+    a later approve opens it and a must-fix after that shuts it again (NanoClaw gate-critique-on-deliver.sh:376-387)."""
+    manager, _, _ = _load(tmp_path, monkeypatch)
+    _loaded(manager)
+    _wire(manager, "add", "worker-a", "orch")
+    deliveries = [("message_agent", {"target": "orch", "message": "[Fix Report] done"}),
+                  ("kanban_complete", {"task_id": "t1", "summary": "done"}),
+                  ("terminal", {"command": "gh pr create --title x --body y"})]
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        d = _gate(manager, tool, args)
+        assert _act(d) == "block" and "must-fix" in d.get("message", "") and "OUTPUT_REVIEW" in d["message"], tool
+    _run_critique(monkeypatch, "sess-1", verdict="approve")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) != "block", tool
+    _run_critique(monkeypatch, "sess-1", verdict="must-fix")
+    for tool, args in deliveries:
+        assert _act(_gate(manager, tool, args)) == "block", tool
+
+
+def test_ac_loop_f37_9(tmp_path, monkeypatch):
+    """With PLAN_REVIEW, CODE_REVIEW and OUTPUT_REVIEW required: a must-fix PLAN_REVIEW blocks, a must-fix
+    CODE_REVIEW does not (presence only, as in NanoClaw), a critique row with no verdict fails closed, and another
+    session's approve never clears this one."""
+    stages = ["PLAN_REVIEW", "CODE_REVIEW", "OUTPUT_REVIEW"]
+    manager, _, _ = _load(tmp_path, monkeypatch, required_stages=stages)
+    loaded = _loaded(manager)
+    done = ("kanban_complete", {"task_id": "t1", "summary": "done"})
+    for stage in stages:
+        _run_critique(monkeypatch, "s-ok", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # control: all approve
+    _run_critique(monkeypatch, "s-ok", stage="CODE_REVIEW", verdict="must-fix")
+    assert _act(_gate(manager, *done, session_id="s-ok")) != "block"           # CODE_REVIEW: presence only
+    _run_critique(monkeypatch, "s-ok", stage="PLAN_REVIEW", verdict="must-fix")
+    d = _gate(manager, *done, session_id="s-ok")
+    assert _act(d) == "block" and "PLAN_REVIEW" in d["message"] and "must-fix" in d["message"]
+    for stage in stages:                                                    # another session approves everything
+        _run_critique(monkeypatch, "s-other", stage=stage)
+    assert _act(_gate(manager, *done, session_id="s-ok")) == "block"
+    for stage in ("PLAN_REVIEW", "CODE_REVIEW"):
+        _run_critique(monkeypatch, "s-none", stage=stage)
+    loaded.module.stores.record_critique("s-none", "OUTPUT_REVIEW")           # a row with no verdict recorded
+    d = _gate(manager, *done, session_id="s-none")
+    assert _act(d) == "block" and "no verdict" in d["message"] and "OUTPUT_REVIEW" in d["message"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1376,7 +1427,7 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(loaded.module.stores, "record_critique", _raise)
-    _run_critique(monkeypatch, "sR")                     # installs the stubbed backend
+    _run_critique(monkeypatch, "sR", expect_ok=False)    # installs the stubbed backend (its record fails here)
     if path == "tool":
         out = json.loads(registry.dispatch("codex_critique", {
             "stage": "OUTPUT_REVIEW", "artifacts": [{"name": "diff", "content": "x"}]}, session_id="sR"))
@@ -1388,3 +1439,295 @@ def test_codex_critique_record_failure_is_an_error_without_verdict(tmp_path, mon
     assert "verdict" not in out, out
     msg = {"target": "orch", "message": "[Review Verdict] APPROVE"}
     assert _act(_gate(manager, "message_agent", msg, session_id="sR")) == "block"
+
+
+# --------------------------------------------------------------------------- #
+# The chain setting (OUTBOUND, "no card, no outbound write")
+# --------------------------------------------------------------------------- #
+NO_CARD = "work happens on chain cards: ask the orchestrator to open one"
+PUSH = "git push origin HEAD:topic/fix-1"
+
+
+def _push_refusal(tmp_path, monkeypatch, chain):
+    """The gate's answer to a card-less worker's push with ``chain`` as the nv-fleet-gates chain setting."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    manager, _, _ = _load(tmp_path, monkeypatch, chain=chain)
+    _loaded(manager)                       # a bad chain value never fails registration
+    return _gate(manager, "terminal", {"command": PUSH})
+
+
+@pytest.mark.parametrize("chain", [None, False, 0, {}, {"outbound_policy": None}, {"outbound_policy": False},
+                                   {"outbound_policy": 0}], ids=repr)
+def test_no_chain_or_a_chain_that_turns_it_off_leaves_outbound_off(tmp_path, monkeypatch, chain):
+    assert _push_refusal(tmp_path, monkeypatch, chain) is None
+
+
+@pytest.mark.parametrize("chain", [{"outbound_policy": True}, {"outbound_policy": "false"},
+                                   {"outbound_policy": "off"}], ids=repr)
+def test_a_chain_outbound_policy_other_than_null_or_false_turns_outbound_on(tmp_path, monkeypatch, chain):
+    directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]
+
+
+@pytest.mark.parametrize("chain", ["yes", "", True, 1, [], ["outbound_policy"]], ids=repr)
+def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, caplog, chain):
+    """A chain value that is not a mapping (and not null or false) fails closed, as a malformed outbound_policy
+    does: OUTBOUND stays on, so a card-less push is refused, and the bad value is logged."""
+    with caplog.at_level(logging.WARNING):
+        directive = _push_refusal(tmp_path, monkeypatch, chain)
+    assert _act(directive) == "block" and NO_CARD in directive["message"]
+    assert any("chain is not a mapping" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# Critique rounds: a concrete fix per must-fix, at most 3 must-fix rounds per draft
+# --------------------------------------------------------------------------- #
+# The real codex_critique tool; only the reviewer model's reply is stubbed. A must-fix finding carries a concrete
+# fix (a direction such as "clarify" is asked again and, if it repeats, refused: the stage stays unfresh); a later
+# round shows the reviewer its previous must-fix findings; at most 3 must-fix rounds per draft (a session's stage
+# since its newest approve), then the tool runs no further round and the session may post to Slack only in a
+# top-level DM. A refused or capped critique records no approving row.
+CR_CHANNEL = {"target": "C0123456789", "text": "the post"}
+CR_THREAD = {"target": "C0123456789", "thread_ts": "1765400000.000100", "text": "the reply"}
+CR_DM = {"target": "U0123456789", "text": "draft + open findings"}     # a person's id: their DM
+CR_DM_ID = {"target": "D0123456789", "text": "draft + open findings"}
+CR_GOOD = [{"location": "post:2", "problem": "the run id is wrong", "fix": "replace 1234 with 5678"}]
+CR_VAGUE = [{"location": "post:2", "problem": "the run id is wrong", "fix": "clarify the run status"}]
+CR_DONE = ("kanban_complete", {"task_id": "t1", "summary": "done"})
+
+
+class _Reviewer:
+    """The stubbed reviewer: replies in order (the last one repeats); records every call's instructions and input."""
+
+    def __init__(self, monkeypatch, *replies):
+        from agent import plugin_llm
+
+        self.replies, self.calls = list(replies), []
+        me = self
+
+        async def _reply(_self, **kw):
+            me.calls.append(kw)
+            parsed = me.replies[min(len(me.calls), len(me.replies)) - 1]
+            return plugin_llm.PluginLlmStructuredResult(text="{}", provider="test", model="test", agent_id="test",
+                                                        content_type="json", parsed=parsed)
+
+        monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+
+
+def _cr_must_fix(findings=CR_GOOD, stage="OUTPUT_REVIEW"):
+    return {"verdict": "must-fix", "stage": stage, "findings": findings}
+
+
+def _cr_approve(stage="OUTPUT_REVIEW"):
+    return {"verdict": "approve", "stage": stage, "findings": []}
+
+
+def _cr(session_id="sess-1", stage="OUTPUT_REVIEW", text="the post"):
+    return json.loads(registry.dispatch("codex_critique", {"stage": stage, "task": "card",
+                                                           "artifacts": [{"name": "post", "content": text}]},
+                                        session_id=session_id))
+
+
+def _cr_load(tmp_path, monkeypatch, **settings):
+    manager, _, _ = _load(tmp_path, monkeypatch, **settings)
+    return manager, _loaded(manager).module.stores
+
+
+def _msg(d):
+    return (d or {}).get("message", "") if isinstance(d, dict) else ""
+
+
+def test_critique_instructions_ask_for_every_finding_and_a_concrete_fix(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["ok"] is True
+    ins = rv.calls[0]["instructions"]
+    assert "List EVERY must-fix problem" in ins and "at most 3 rounds for one draft" in ins
+    assert "exact replacement text" in ins and "never a direction such as 'clarify'" in ins
+    assert "do not send" in ins                     # a refusal stays a must-fix: its fix says not to send
+
+
+@pytest.mark.parametrize("fix", ["clarify", "Fix it.", "n/a", "see above", "clarify the run status",
+                                 "Improve the summary", "make it shorter",
+                                 "Please clarify the run status", "Clarify the status of run 123"])
+def test_critique_a_direction_is_not_a_concrete_fix(tmp_path, monkeypatch, fix):
+    """An unrepaired must-fix counts as a round but is no critique: the stage stays unfresh."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    finding = [{"location": "post", "problem": "p", "fix": fix}]
+    rv = _Reviewer(monkeypatch, _cr_must_fix(finding))
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["open_findings"] == finding and out["round"] == 1
+    assert len(rv.calls) == 2 and "not usable" in rv.calls[1]["instructions"]
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+@pytest.mark.parametrize("fix", ["replace 1234 with 5678", "Update the title to `nightly 12-10`",
+                                 "Remove the second paragraph", "do not send: it names a private channel"])
+def test_critique_a_concrete_fix_is_accepted_at_once(tmp_path, monkeypatch, fix):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix([{"location": "post", "problem": "p", "fix": fix}]))
+    out = _cr()
+    assert out["ok"] is True and out["verdict"] == "must-fix" and len(rv.calls) == 1, out
+
+
+def test_critique_a_retry_may_repair_the_fixes_of_a_vague_must_fix(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    repaired = [dict(CR_VAGUE[0], fix="replace 1234 with 5678")]
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE), _cr_must_fix(repaired))
+    out = _cr()
+    assert out["ok"] is True and out["verdict"] == "must-fix" and out["findings"] == repaired, out
+    assert "Keep the verdict must-fix" in rv.calls[1]["instructions"]
+    data = [b["text"] for b in rv.calls[1]["input"] if b["text"].startswith("### your previous must-fix findings")]
+    assert len(data) == 1 and "the run id is wrong" in data[0]
+
+
+@pytest.mark.parametrize("retry", [                                    # turns the verdict / drops the finding
+    _cr_approve(), _cr_must_fix([{"location": "post:9", "problem": "another problem", "fix": "replace 1 with 2"}])])
+def test_critique_a_retry_never_turns_a_must_fix_or_drops_a_finding(tmp_path, monkeypatch, retry):
+    """A vague must-fix followed by an approve must not record the approve."""
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE), retry)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["open_findings"] == CR_VAGUE and out["round"] == 1
+    from plugins.plugin_storage import plugin_db
+    conn = plugin_db(PLUGIN_KEY)
+    try:
+        verdicts = [r[0] for r in conn.execute("SELECT verdict FROM critique_texts")]
+    finally:
+        conn.close()
+    assert verdicts == []                                                  # no digest at all, no approve
+    _Reviewer(monkeypatch, _cr_must_fix())
+    assert _cr(text="v2")["round"] == 2                                    # the must-fix counted as a round
+
+
+def test_critique_an_unusable_reply_twice_records_nothing(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    _Reviewer(monkeypatch, bad, bad)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_second_overlapping_critique_waits_for_the_first(tmp_path, monkeypatch):
+    """One critique per session and stage at a time; an abandoned claim expires."""
+    _, st = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    old = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)                # another call holds it
+    assert old
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_in_progress" and not rv.calls, out
+    assert _cr(session_id="sess-2")["round"] == 1                          # other sessions are free
+    import time as _time
+    later = _time.time() + 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _cr()["round"] == 1                                             # the stale claim was taken over
+    assert st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)               # and released after the answer
+
+
+def test_critique_an_expired_holder_can_neither_record_nor_release_its_successor(tmp_path, monkeypatch):
+    """The claim is a token; a holder whose claim was taken over cannot write or release."""
+    _, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    _cr()                                                                  # creates the store tables
+    import time as _time
+    old = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)
+    later = _time.time() + 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    new = st.claim_critique("sess-1", "OUTPUT_REVIEW", 600)                # takes over the stale claim
+    assert old and new and old != new
+    with pytest.raises(st.ClaimLost):
+        st.record_critique("sess-1", "OUTPUT_REVIEW", "approve", ["the post"], findings=[], claim=old)
+    st.release_critique("sess-1", "OUTPUT_REVIEW", old)                    # a no-op for the new claim
+    assert st.claim_critique("sess-1", "OUTPUT_REVIEW", 600) is None       # the successor still holds it
+    st.record_critique("sess-1", "OUTPUT_REVIEW", "approve", ["the post"], findings=[], claim=new)
+
+
+def test_critique_a_later_round_sees_its_previous_findings_as_data(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(), _cr_approve())
+    assert _cr()["round"] == 1
+    assert _cr(text="the fixed post")["verdict"] == "approve"
+    second = rv.calls[1]
+    assert "Round 2 of at most 3" in second["instructions"]
+    data = [b["text"] for b in second["input"] if b["text"].startswith("### previous must-fix findings (data)")]
+    assert len(data) == 1 and "5678" in data[0]
+    assert not any("previous must-fix" in b["text"] for b in rv.calls[0]["input"])
+
+
+def test_critique_the_fourth_round_is_refused_with_the_open_findings(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    first, second, third = _cr(), _cr(text="v2"), _cr(text="v3")
+    assert [r["round"] for r in (first, second, third)] == [1, 2, 3]
+    assert "round_cap_reached" not in second and third["round_cap_reached"] is True
+    assert "owner's DM" in third["next"] and "Do not post this draft to a channel or a thread" in third["next"]
+    fourth = _cr(text="v4")
+    assert fourth["ok"] is False and fourth["reason"] == "critique_round_cap", fourth
+    assert fourth["open_findings"] == CR_GOOD
+    assert len(rv.calls) == 3                       # the capped round never reached the reviewer
+
+
+def test_critique_an_approve_ends_the_draft_so_the_next_draft_has_its_own_rounds(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix(), _cr_must_fix(), _cr_approve(), _cr_must_fix())
+    assert [_cr(text=f"v{i}").get("verdict") for i in range(3)] == ["must-fix", "must-fix", "approve"]
+    assert [_cr(text=f"w{i}")["round"] for i in range(3)] == [1, 2, 3]
+    assert _cr(text="w4")["reason"] == "critique_round_cap"
+
+
+def test_critique_rounds_count_per_session_and_stage(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    assert _cr(session_id="sess-2")["round"] == 1                         # another session: its own rounds
+    _Reviewer(monkeypatch, _cr_must_fix(stage="PLAN_REVIEW"))
+    assert _cr(stage="PLAN_REVIEW")["round"] == 1                          # another stage: its own rounds
+
+
+def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(2):
+        _cr(text=f"v{i}")
+    for args in (CR_CHANNEL, CR_THREAD, CR_DM):                            # 2 rounds: not capped yet
+        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args))
+    _cr(text="v2")
+    for args in (CR_CHANNEL, CR_THREAD):
+        refused = _gate(manager, "fleet_slack_post", args)
+        assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
+    for args in (CR_DM, CR_DM_ID):
+        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args)), args
+    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM_ID, "thread_ts": "1765400000.000100"})
+    assert _act(dm_thread) == "block" and "critique round cap" in _msg(dm_thread)
+    blank = _gate(manager, "fleet_slack_post", {"text": "no target"})        # unreadable target: not a DM
+    assert _act(blank) == "block" and "critique round cap" in _msg(blank)
+    sent = _gate(manager, "send_message", {"action": "send", "target": "slack:C0123456789", "message": "x"})
+    assert _act(sent) == "block" and "critique round cap" in _msg(sent)
+    # another session is not capped
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_CHANNEL, session_id="sess-9"))
+
+
+def test_critique_old_rounds_fall_out_of_the_window(tmp_path, monkeypatch):
+    _, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    assert _cr(text="v3")["reason"] == "critique_round_cap"
+    import time as _time
+    later = _time.time() + 25 * 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _cr(text="v4")["round"] == 1
+
+
+def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch, critique_max_rounds=2)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    assert _cr()["round"] == 1
+    assert _cr(text="v2")["round_cap_reached"] is True
+    assert _cr(text="v3")["reason"] == "critique_round_cap"
