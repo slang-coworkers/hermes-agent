@@ -1498,13 +1498,28 @@ def test_critique_a_retry_never_turns_a_must_fix_or_drops_a_finding(tmp_path, mo
 
 
 def test_critique_an_unusable_reply_twice_records_nothing(tmp_path, monkeypatch):
+    """A reply that is no verdict at all, twice: nothing is recorded and the gate stays shut."""
     manager, _ = _cr_load(tmp_path, monkeypatch)
-    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    bad = {"verdict": "maybe", "stage": "OUTPUT_REVIEW", "findings": []}
     _Reviewer(monkeypatch, bad, bad)
     out = _cr()
     assert out["ok"] is False and out["reason"] == "critique_invalid_reply", out
     done = _gate(manager, *CR_DONE)
     assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_must_fix_with_no_findings_twice_still_counts(tmp_path, monkeypatch):
+    """A must-fix with an empty finding list, twice: the must-fix stands (unusable, a round), so it overrules an
+    older approve (codex round 1 on the critique-gaps branch; before it, nothing was recorded)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    bad = {"verdict": "must-fix", "stage": "OUTPUT_REVIEW", "findings": []}
+    _Reviewer(monkeypatch, bad, bad)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
 
 
 def test_critique_a_second_overlapping_critique_waits_for_the_first(tmp_path, monkeypatch):
@@ -1585,7 +1600,7 @@ def test_critique_rounds_count_per_session_and_stage(tmp_path, monkeypatch):
 
 
 def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
-    manager, _ = _cr_load(tmp_path, monkeypatch)
+    manager, _ = _cr_load(tmp_path, monkeypatch, owner_dm=CR_DM["target"])
     _Reviewer(monkeypatch, _cr_must_fix())
     for i in range(2):
         _cr(text=f"v{i}")
@@ -1595,9 +1610,8 @@ def test_critique_a_capped_session_posts_only_to_a_dm(tmp_path, monkeypatch):
     for args in (CR_CHANNEL, CR_THREAD):
         refused = _gate(manager, "fleet_slack_post", args)
         assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
-    for args in (CR_DM, CR_DM_ID):
-        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args)), args
-    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM_ID, "thread_ts": "1765400000.000100"})
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_DM))     # the owner's DM
+    dm_thread = _gate(manager, "fleet_slack_post", {**CR_DM, "thread_ts": "1765400000.000100"})
     assert _act(dm_thread) == "block" and "critique round cap" in _msg(dm_thread)
     blank = _gate(manager, "fleet_slack_post", {"text": "no target"})        # unreadable target: not a DM
     assert _act(blank) == "block" and "critique round cap" in _msg(blank)
@@ -1625,3 +1639,283 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
     assert _cr()["round"] == 1
     assert _cr(text="v2")["round_cap_reached"] is True
     assert _cr(text="v3")["reason"] == "critique_round_cap"
+
+
+# --------------------------------------------------------------------------- #
+# Codex review of the shared critique gate at 73f090c: each test fails on 73f090c.
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("stages", [[None], [""], ["  "], [7], [None, "OUTPUT_REVIEW"], None, False, 5, True,
+                                    "OUTPUT_REVIEW", "", 0, {}, {"OUTPUT_REVIEW": True}])
+def test_critique_malformed_required_stages_keep_the_delivery_shut(tmp_path, monkeypatch, stages):
+    """(6) A required stage that is not a nonblank name (or a value that is not a list) never disables the gate:
+    the plugin still loads and every critique-gated delivery is refused, as the old freshness query refused
+    [null]. An approved OUTPUT_REVIEW does not stand in for the malformed entry."""
+    manager, st = _cr_load(tmp_path, monkeypatch, required_stages=stages)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr(stage="OUTPUT_REVIEW")["verdict"] == "approve"
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique gate" in _msg(done), stages
+    if isinstance(stages, list):                                          # the store itself refuses the entry
+        assert st.critique_state("sess-1", stages).stale
+
+
+def test_critique_an_explicit_empty_required_stages_still_turns_the_gate_off(tmp_path, monkeypatch):
+    """The one off switch: required_stages [] (no stage required) gates nothing; null and false are malformed."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=[])
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_an_unusable_must_fix_after_an_approve_shuts_the_delivery(tmp_path, monkeypatch):
+    """(1) An approve, then a re-review whose must-fix stays a direction twice (critique-unusable): that must-fix is
+    the newest word on the stage, so the earlier approve no longer opens the delivery. A later approve does."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"                       # control: the fresh approve opens it
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE))
+    out = _cr()
+    assert out["reason"] == "critique_unusable_fix" and out["verdict"] == "must-fix", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done) and "OUTPUT_REVIEW" in _msg(done), done
+    assert st.critique_state("sess-1", ["OUTPUT_REVIEW"]).open == (("OUTPUT_REVIEW", "must-fix"),)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr(text="the fixed post")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_an_unusable_must_fix_keeps_code_review_presence_only(tmp_path, monkeypatch):
+    """(1) CODE_REVIEW stays presence-only, as in NanoClaw: an unusable must-fix after its approve does not shut it."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=["CODE_REVIEW"])
+    _Reviewer(monkeypatch, _cr_approve(stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["verdict"] == "approve"
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE, stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["reason"] == "critique_unusable_fix"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+CR_NO_FIX = [{"location": "post:2", "problem": "the run id is wrong"}]               # a must-fix finding with no fix
+
+
+@pytest.mark.parametrize("first", [
+    _cr_must_fix(CR_NO_FIX),                                                         # no fix field
+    _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong", "fix": ""}]),   # a blank fix
+    _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong", "fix": 7}]),    # a fix that is no text
+])
+def test_critique_a_retry_never_turns_a_must_fix_whose_fix_is_missing(tmp_path, monkeypatch, first):
+    """(5) The first reply says must-fix but a finding has no usable fix field: the retry may repair the fix, never
+    turn the verdict into an approve. The must-fix stands (unusable, a round) and the delivery stays shut."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, first, _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix", out
+    assert out["verdict"] == "must-fix" and out["round"] == 1, out
+    assert [(f["location"], f["problem"]) for f in out["open_findings"]] == [("post:2", "the run id is wrong")]
+    assert "Keep the verdict must-fix" in rv.calls[1]["instructions"]
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+def test_critique_a_retry_never_turns_a_must_fix_with_no_readable_finding(tmp_path, monkeypatch):
+    """(5) A must-fix with no finding the tool can name: the retry still may not answer approve, and the must-fix
+    stands (unusable, a round), so an older approve does not open the delivery."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    _Reviewer(monkeypatch, _cr_must_fix([{"problem": "no location"}]), _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
+
+
+@pytest.mark.parametrize("first", [
+    _cr_must_fix(CR_NO_FIX + [{"problem": "no location"}]),                         # one finding it cannot name
+    {"stage": "OUTPUT_REVIEW", "verdict": "must-fix", "findings": "the run id is wrong"},   # findings not a list
+])
+def test_critique_a_retry_never_drops_a_finding_it_cannot_name(tmp_path, monkeypatch, first):
+    """(5) The first must-fix has a finding the tool cannot name (or no findings list): the retry cannot be checked
+    against it, so a well-formed retry that lists fewer findings is not taken; the must-fix stays unusable."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, first, _cr_must_fix([{"location": "post:2", "problem": "the run id is wrong",
+                                                 "fix": "use the run id from the log"}]))
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+
+
+@pytest.mark.parametrize("first", [_cr_must_fix(CR_NO_FIX), _cr_must_fix([{"problem": "no location"}])])
+def test_critique_a_retry_that_fails_after_a_must_fix_keeps_the_must_fix(tmp_path, monkeypatch, first):
+    """(5) The retry after a must-fix raises (backend down): the must-fix stands over an older approve."""
+    from agent import plugin_llm
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    calls = []
+
+    async def _reply(_self, **kw):
+        calls.append(kw)
+        if len(calls) > 1:
+            raise RuntimeError("backend down")
+        return plugin_llm.PluginLlmStructuredResult(text="{}", provider="test", model="test", agent_id="test",
+                                                    content_type="json", parsed=first)
+
+    monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_unusable_fix" and out["round"] == 1, out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "must-fix" in _msg(done)
+
+
+class _EditingReviewer(_Reviewer):
+    """A reviewer during whose answer the session changes a file (a mutation lands mid-review)."""
+
+    def __init__(self, monkeypatch, stores, session_id, *replies):
+        super().__init__(monkeypatch, *replies)
+        from agent import plugin_llm
+        inner = plugin_llm.PluginLlm.acomplete_structured
+
+        async def _reply(_self, **kw):
+            stores.record_mutation(session_id)
+            return await inner(_self, **kw)
+
+        monkeypatch.setattr(plugin_llm.PluginLlm, "acomplete_structured", _reply, raising=False)
+
+
+def test_critique_a_file_change_during_the_review_does_not_make_its_approve_fresh(tmp_path, monkeypatch):
+    """(4) The review read version A; the session wrote B while it ran. The approve of A is newer (by event id) than
+    the mutation, but it never saw B: it is not recorded, and the delivery stays shut until B is critiqued."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _EditingReviewer(monkeypatch, st, "sess-1", _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_stale", out
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+    assert st.critique_state("sess-1", ["OUTPUT_REVIEW"]).stale == ("OUTPUT_REVIEW",)
+    _Reviewer(monkeypatch, _cr_approve())                                  # a review with no edit in between
+    assert _cr(text="version B")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def test_critique_a_must_fix_spoiled_by_a_file_change_still_counts_as_a_round(tmp_path, monkeypatch):
+    """(4) A concrete must-fix of content edited during the review: no fresh critique, but the round counts, so edits
+    during reviews cannot keep a session under the round cap; it also overrules an older approve."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    _EditingReviewer(monkeypatch, st, "sess-1", _cr_must_fix())
+    out = _cr(text="v2")
+    assert out["ok"] is False and out["reason"] == "critique_stale" and out["verdict"] == "must-fix", out
+    assert out["round"] == 1 and out["open_findings"] == CR_GOOD
+    assert st.critique_rounds("sess-1", "OUTPUT_REVIEW", 3600)[0] == 1
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "critique" in _msg(done)
+    for i in (2, 3):
+        _EditingReviewer(monkeypatch, st, "sess-1", _cr_must_fix())
+        assert _cr(text=f"v{i + 1}")["round"] == i
+    assert _cr(text="v5")["reason"] == "critique_round_cap"
+
+
+def test_critique_a_file_change_while_the_claim_is_taken_spoils_the_review(tmp_path, monkeypatch):
+    """(4) The watermark is the session's newest edit when the call starts: an edit that lands while the call takes
+    its claim (before the reviewer is asked) also spoils the approve."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    claim = st.claim_critique
+
+    def _claim_with_an_edit(session_id, *a, **kw):
+        st.record_mutation(session_id)
+        return claim(session_id, *a, **kw)
+
+    monkeypatch.setattr(st, "claim_critique", _claim_with_an_edit)
+    _Reviewer(monkeypatch, _cr_approve())
+    out = _cr()
+    assert out["ok"] is False and out["reason"] == "critique_stale", out
+    assert _act(_gate(manager, *CR_DONE)) == "block"
+
+
+def test_critique_another_sessions_file_change_does_not_spoil_this_review(tmp_path, monkeypatch):
+    """(4) Only this session's mutations count."""
+    manager, st = _cr_load(tmp_path, monkeypatch)
+    _EditingReviewer(monkeypatch, st, "sess-other", _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+def _legacy_store(tmp_path, profile="worker-a"):
+    """A store from before the verdict column: critique_texts (event_id, digest), with one old critique row."""
+    import sqlite3
+    db = tmp_path / "home" / profile / "plugin-data" / PLUGIN_KEY / "data.db"
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+                     "kind TEXT NOT NULL, stage TEXT)")
+        conn.execute("CREATE TABLE critique_texts (event_id INTEGER NOT NULL, digest TEXT NOT NULL)")
+        cur = conn.execute("INSERT INTO events (session_id, kind, stage) VALUES ('sess-1', 'critique', 'OUTPUT_REVIEW')")
+        conn.execute("INSERT INTO critique_texts (event_id, digest) VALUES (?, 'old')", (cur.lastrowid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def test_critique_a_store_without_the_verdict_column_is_migrated(tmp_path, monkeypatch):
+    """(7) An older critique_texts table with no verdict column: the old row's verdict stays unknown (the gate fails
+    closed on it), and a new critique records and opens the delivery, so a re-review recovers."""
+    import sqlite3
+    db = _legacy_store(tmp_path)
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    done = _gate(manager, *CR_DONE)
+    assert _act(done) == "block" and "no verdict" in _msg(done), done       # the old row: unknown verdict
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+    conn = sqlite3.connect(db)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")]
+        rows = conn.execute("SELECT digest, verdict FROM critique_texts ORDER BY rowid").fetchall()
+    finally:
+        conn.close()
+    assert "verdict" in cols and rows[0] == ("old", None) and rows[1][1] == "approve"
+
+
+def test_critique_a_code_review_only_profile_reads_a_migrated_store(tmp_path, monkeypatch):
+    """(7) The delivery query names the verdict column for every stage, so a CODE_REVIEW-only profile on the old
+    store needs the migration too."""
+    _legacy_store(tmp_path)
+    manager, _ = _cr_load(tmp_path, monkeypatch, required_stages=["CODE_REVIEW"])
+    _Reviewer(monkeypatch, _cr_approve(stage="CODE_REVIEW"))
+    assert _cr(stage="CODE_REVIEW")["verdict"] == "approve"
+    assert _act(_gate(manager, *CR_DONE)) != "block"
+
+
+@pytest.mark.parametrize("owner", [None, "", "not-an-id", ["U0123456789"]])
+@pytest.mark.parametrize("target", ["U0123456789", "U123ABCDEF", "W123ABCDEF", "D0123456789"])
+def test_critique_a_capped_session_with_no_owner_set_may_dm_nobody(tmp_path, monkeypatch, owner, target):
+    """(8) After the cap the one Slack post left is the owner's DM. With no (valid) owner_dm set there is none:
+    every DM is refused, a conversation id (D...) and a person's id alike; the card ends with kanban_block."""
+    settings = {} if owner is None else {"owner_dm": owner}
+    manager, _ = _cr_load(tmp_path, monkeypatch, **settings)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    refused = _gate(manager, "fleet_slack_post", {"target": target, "text": "draft + open findings"})
+    assert _act(refused) == "block" and "critique round cap" in _msg(refused), (owner, target)
+
+
+@pytest.mark.parametrize("target,owner_ok", [
+    ("U0123456789", True), ("U123ABCDEF", False), ("W123ABCDEF", False), ("D0123456789", False)])
+def test_critique_a_capped_session_dms_only_the_owner(tmp_path, monkeypatch, target, owner_ok):
+    """(8) A DM to another person's id, or to a conversation id whose person the gate cannot see, is refused after
+    the cap; the owner's own id passes the cap check (fleet_slack_post and send_message alike)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, owner_dm="U0123456789")
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _cr(text=f"v{i}")
+    for tool, args in (("fleet_slack_post", {"target": target, "text": "draft + open findings"}),
+                       ("send_message", {"action": "send", "target": f"slack:{target}", "message": "draft"})):
+        d = _gate(manager, tool, args)
+        if owner_ok:
+            assert _act(d) != "block" and "critique round cap" not in _msg(d), (tool, target, d)
+        else:
+            assert _act(d) == "block" and "critique round cap" in _msg(d), (tool, target)

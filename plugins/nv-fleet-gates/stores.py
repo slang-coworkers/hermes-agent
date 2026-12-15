@@ -54,7 +54,28 @@ def _conn():
         "repo TEXT NOT NULL, pr INTEGER NOT NULL, PRIMARY KEY (repo, pr))"
     )
     conn.commit()
+    _migrate_critique_texts(conn)
     return conn
+
+
+def _migrate_critique_texts(conn) -> None:
+    """A critique_texts table from before the verdict column (event_id, digest) gains a nullable verdict: its old
+    rows keep an unknown verdict, which the verdict rule fails closed on, and a new critique can record again.
+    Serialized (BEGIN IMMEDIATE, re-checked inside) so two processes do not both add it; on failure the connection
+    is closed and the error raised (the gate fails closed)."""
+    if "verdict" in {r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")}:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "verdict" not in {r[1] for r in conn.execute("PRAGMA table_info(critique_texts)")}:
+            conn.execute("ALTER TABLE critique_texts ADD COLUMN verdict TEXT")
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+        raise
 
 
 def text_digest(text: str) -> str:
@@ -69,14 +90,33 @@ class ClaimLost(RuntimeError):
     """The critique's claim expired and another call holds it now: this call may not record."""
 
 
+class StaleReview(RuntimeError):
+    """The session changed a file while the review ran: the review saw older content, so it may not count."""
+
+
+def mutation_mark(session_id: str) -> int:
+    """The id of the session's newest mutation event (0 when none): taken when a review starts and handed to
+    record_critique as ``since_mutation``."""
+    conn = _conn()
+    try:
+        return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE session_id = ? AND kind = 'mutation'",
+                                (session_id,)).fetchone()[0])
+    finally:
+        conn.close()
+
+
 def record_critique(session_id: str, stage: str, verdict: str = "", contents: Iterable[str] = (),
-                    findings=None, claim: Optional[str] = None, usable: bool = True) -> None:
+                    findings=None, claim: Optional[str] = None, usable: bool = True,
+                    since_mutation: Optional[int] = None) -> bool:
     """One critique event; with ``verdict`` and ``contents`` also the reviewed artifacts' digests (same transaction),
     so a delivery can be held to the exact text an approving critique saw; with ``verdict`` also its round row
     (verdict + findings) for the round cap. ``claim``: the token claim_critique gave; the write happens only while
     that claim is still this call's (checked in the same transaction), else ClaimLost. ``usable=False``: a must-fix
     whose fixes stayed directions counts as a round but is NOT a critique (kind ``critique-unusable``: no digest, and
-    critique_fresh does not count it)."""
+    critique_fresh does not count it). ``since_mutation``: the session's mutation_mark when the review started; when
+    the session has a newer mutation (checked in the same transaction) the review saw older content, and its event
+    would pass for a review of content it never saw: an approve is not recorded (StaleReview); a must-fix is recorded
+    as unusable (a round that keeps the delivery shut, no fresh critique). Returns whether it was recorded usable."""
     conn = _conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -84,6 +124,12 @@ def record_critique(session_id: str, stage: str, verdict: str = "", contents: It
                 "SELECT 1 FROM critique_in_flight WHERE session_id = ? AND stage = ? AND token = ?",
                 (session_id, stage, claim)).fetchone() is None:
             raise ClaimLost("the critique claim expired and another call holds it")
+        if usable and since_mutation is not None and conn.execute(
+                "SELECT 1 FROM events WHERE session_id = ? AND kind = 'mutation' AND id > ? LIMIT 1",
+                (session_id, int(since_mutation))).fetchone() is not None:
+            if verdict != "must-fix":
+                raise StaleReview("the session changed a file while the review ran")
+            usable = False
         cur = conn.execute(
             "INSERT INTO events (session_id, kind, stage) VALUES (?, ?, ?)",
             (session_id, "critique" if usable else "critique-unusable", stage),
@@ -98,6 +144,7 @@ def record_critique(session_id: str, stage: str, verdict: str = "", contents: It
                          (cur.lastrowid, session_id, stage, str(verdict), json.dumps(list(findings or [])),
                           time.time()))
         conn.commit()
+        return usable
     except BaseException:
         conn.rollback()
         raise
@@ -214,23 +261,33 @@ VERDICT_STAGES = ("PLAN_REVIEW", "OUTPUT_REVIEW")
 class CritiqueState(NamedTuple):
     """What the critique gate needs, read in ONE statement (one snapshot): the required stages with no critique or
     only one older than the last mutation (``stale``), and each required verdict stage whose newest critique did not
-    approve, as ``(stage, verdict)`` with verdict "" when none was recorded (``open``)."""
+    approve, or that has a newer unusable must-fix, as ``(stage, verdict)`` with verdict "" when none was recorded
+    (``open``)."""
 
     stale: tuple
     open: tuple
 
 
+def _stage_name(stage) -> bool:
+    return isinstance(stage, str) and bool(stage.strip())
+
+
 def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueState:
-    stages = list(dict.fromkeys(s for s in (required_stages or []) if isinstance(s, str)))
+    # A required stage that is not a nonblank name is malformed config: it stays stale (fail closed), as the old
+    # freshness query found no critique for it. Only an explicitly empty list requires nothing.
+    required = list(required_stages or [])
+    malformed = tuple(f"<malformed stage {s!r}>" for s in required if not _stage_name(s))
+    stages = list(dict.fromkeys(s for s in required if _stage_name(s)))
     if not stages:
-        return CritiqueState((), ())
+        return CritiqueState(malformed, ())
     req = " UNION ALL ".join("SELECT ? AS stage" for _ in stages)
     conn = _conn()
     try:
         rows = conn.execute(
             f"WITH req AS ({req}), newest AS (SELECT req.stage AS stage, (SELECT MAX(id) FROM events "
-            "WHERE session_id = ? AND kind = 'critique' AND stage = req.stage) AS crit FROM req) "
-            "SELECT n.stage, COALESCE(n.crit, 0), "
+            "WHERE session_id = ? AND kind = 'critique' AND stage = req.stage) AS crit, (SELECT MAX(id) FROM events "
+            "WHERE session_id = ? AND kind = 'critique-unusable' AND stage = req.stage) AS unusable FROM req) "
+            "SELECT n.stage, COALESCE(n.crit, 0), COALESCE(n.unusable, 0), "
             "(SELECT COALESCE(MAX(id), 0) FROM events WHERE session_id = ? AND kind = 'mutation'), "
             "(SELECT COUNT(*) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
             "WHERE c.event_id = n.crit AND ce.session_id = ?), "
@@ -239,14 +296,18 @@ def critique_state(session_id: str, required_stages: Iterable[str]) -> CritiqueS
             "(SELECT MIN(COALESCE(c.verdict, '')) FROM critique_texts c JOIN events ce ON ce.id = c.event_id "
             "WHERE c.event_id = n.crit AND ce.session_id = ? AND COALESCE(c.verdict, '') <> 'approve') "
             "FROM newest n",
-            (*stages, session_id, session_id, session_id, session_id, session_id),
+            (*stages, session_id, session_id, session_id, session_id, session_id, session_id),
         ).fetchall()
     finally:
         conn.close()
-    stale, open_ = [], []
-    for stage, crit, mut, n, approves, other in rows:
+    stale, open_ = list(malformed), []
+    for stage, crit, unusable, mut, n, approves, other in rows:
         if crit == 0 or crit < mut:
             stale.append(stage)
+        elif stage in VERDICT_STAGES and unusable > crit:
+            # a must-fix whose fixes stayed directions (critique-unusable) is the newest word on the stage: it is no
+            # critique, but it still overrules an older approve (the presence-only stages ignore it)
+            open_.append((stage, "must-fix"))
         elif stage in VERDICT_STAGES and (n == 0 or approves != n):
             open_.append((stage, other or ""))
     return CritiqueState(tuple(stale), tuple(open_))

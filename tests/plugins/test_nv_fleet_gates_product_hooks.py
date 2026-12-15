@@ -516,3 +516,60 @@ def test_an_abandoned_ctx_is_refused_before_anything_else(hooks, tmp_path):
     with pytest.raises(RuntimeError):
         hooks.register_product_hook(_AbandonedWhileBinding("owner"), "policy_veto", lambda **_: "x")
     assert hooks.registered(_home(tmp_path), "policy_veto") is None
+
+
+# Codex review of 73f090c, findings 9 and 10 (reload races): each confirmed by a test here.
+def test_an_old_ctx_unloaded_after_a_reload_keeps_the_new_profile_facts(hooks, tmp_path):
+    """(10) A reload publishes the same profile facts again; the old ctx's unload must not erase the new ctx's."""
+    old, new = _Ctx("nv-fleet-gates"), _Ctx("nv-fleet-gates")
+    hooks._publish_profile(old, home=_home(tmp_path), profile="orch", is_orchestrator=True)
+    hooks._publish_profile(new, home=_home(tmp_path), profile="orch", is_orchestrator=True)
+    old.unload()
+    assert hooks.current_profile(home=_home(tmp_path)) == "orch" and hooks.is_orchestrator(home=_home(tmp_path))
+    new.unload()
+    assert hooks.current_profile(home=_home(tmp_path)) == "" and hooks.is_orchestrator(home=_home(tmp_path)) is False
+
+
+def test_profile_facts_whose_unload_cannot_be_bound_are_not_published(hooks, tmp_path):
+    """(10) The unload callback is bound before the facts are published: a failed bind leaves nothing behind."""
+    class _NoUnload(_Ctx):
+        def on_unload(self, callback):
+            raise RuntimeError("bind failed")
+
+    with pytest.raises(RuntimeError):
+        hooks._publish_profile(_NoUnload("nv-fleet-gates"), home=_home(tmp_path), profile="orch",
+                               is_orchestrator=True)
+    assert hooks.current_profile(home=_home(tmp_path)) == "" and hooks.is_orchestrator(home=_home(tmp_path)) is False
+
+
+def test_profile_facts_unloaded_before_they_are_published_stay_unpublished(hooks, tmp_path):
+    """(10) An unload that runs as soon as it is bound (before the publish) leaves no facts behind."""
+    class _UnloadsAtOnce(_Ctx):
+        def on_unload(self, callback):
+            callback()
+            return callback
+
+    hooks._publish_profile(_UnloadsAtOnce("nv-fleet-gates"), home=_home(tmp_path), profile="orch",
+                           is_orchestrator=True)
+    assert hooks.current_profile(home=_home(tmp_path)) == "" and hooks.is_orchestrator(home=_home(tmp_path)) is False
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "codex 9 CONFIRMED, not fixed: an older load whose bind finishes after a later load of the same owner published "
+    "AND unloaded publishes its callable (the later-load check sees no holder). The plain fix refuses it, which "
+    "leaves a veto point empty in that race (no product veto = fewer refusals); which side to fail is an owner "
+    "ruling."))
+def test_an_older_load_finishing_after_the_later_one_unloaded_stays_out(hooks, tmp_path):
+    """(9) The documented rule: an old ctx's registration that finishes after the new ctx's gets RuntimeError."""
+    old, new = _HeldCtx("owner"), _Ctx("owner")
+    late, late_out = _in_thread(hooks.register_product_hook, old, "early_veto", lambda **_: "old")
+    try:
+        assert old.entered.wait(10)
+        hooks.register_product_hook(new, "early_veto", lambda **_: "new")
+        new.unload()
+    finally:
+        old.release.set()
+        late.join(10)
+    assert not late.is_alive()
+    assert isinstance(late_out.get("error"), RuntimeError), late_out
+    assert hooks.registered(_home(tmp_path), "early_veto") is None

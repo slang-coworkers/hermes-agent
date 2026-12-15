@@ -113,6 +113,7 @@ DENY_FLOOR = [
     "git *push.followtags*",
     "git *remote.*.mirror*",
     "git remote *--mirror*",
+    "git *remote.*.push=*",
     'git *push *[: \'"]refs/tags/',
     'git *push *[: \'"]refs/tags/v',
     'git *push *[: \'"]refs/tags/v2',

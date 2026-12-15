@@ -110,6 +110,13 @@ def test_the_release_tag_create_passes(deny, cmd):
     "git remote add --mirror=push backup https://example.invalid/x.git",
     "git config remote.origin.push 'refs/tags/*:refs/tags/*'",
     f"git push origin {SHA}:refs/tags/v2026.23.1 HEAD:refs/heads/bot/x",  # a release tag with a branch beside it
+    # a push refspec given inline as a git global option: it sits before the `push` verb (codex round 1 on 73f090c)
+    "git -c remote.origin.push=+HEAD:refs/tags/v2026.23.1 push origin",
+    "git -c remote.origin.push=refs/tags/*:refs/tags/* push origin",
+    "git -c 'remote.origin.push=+HEAD:refs/tags/v2026.23.1' push origin",
+    "git -C /w -c remote.gitlab.push=HEAD:refs/tags/latest push gitlab",
+    "git -c Remote.Origin.Push=+HEAD:refs/tags/v2026.1 push origin",
+    "git --config-env=remote.origin.push=REFSPEC push origin",
 ])
 def test_every_other_tag_push_is_refused(deny, cmd):
     assert deny(cmd) is not None, cmd
@@ -131,6 +138,8 @@ def test_every_other_tag_push_is_refused(deny, cmd):
     "git push -u origin bot/x && gh pr create --draft --title 'v2026 fix' --body 'done :tada:'",
     "git push -u origin bot/x && gh pr create -d -t 'fix' -b 'body'",
     "git push origin HEAD:refs/heads/bot/x && glab release create --tag-name x",
+    "git -c remote.origin.pushurl=https://example.invalid/x.git push origin HEAD:refs/heads/bot/x",
+    "git -c http.extraheader=x push origin HEAD:refs/heads/bot/x",
 ])
 def test_ordinary_git_is_not_over_blocked(deny, cmd):
     assert deny(cmd) is None, cmd

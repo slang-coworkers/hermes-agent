@@ -614,6 +614,28 @@ def _validate_critique(parsed, stage, *, concrete=True):
     return verdict, findings
 
 
+def _named_findings(findings) -> list:
+    """The findings of a must-fix reply that name a location and a problem (their fix may be missing or no text):
+    what a retry must keep. Only the three finding fields, as text."""
+    out = []
+    for f in findings if isinstance(findings, list) else []:
+        if isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip() for k in ("location", "problem")):
+            out.append({k: f[k] for k in _FINDING_FIELDS if isinstance(f.get(k), str)})
+    return out
+
+
+def _required_stages(value) -> list:
+    """The required critique stages. Off only for an explicit empty list; a list keeps every entry, so a malformed
+    one (not a nonblank name) stays in and keeps the gate shut (stores.critique_state); any other value (null,
+    false, "", 0, {}, a bare string, a number) is one malformed entry. Never raises: register() failing would
+    disable the veto (fail open)."""
+    # not a list: ONE malformed entry (a tuple is never a stage name), never a stage taken from a bare string
+    stages = list(value) if isinstance(value, list) else [("required_stages", value)]
+    if any(not (isinstance(s, str) and s.strip()) for s in stages):
+        logger.warning("nv-fleet-gates: required_stages holds a malformed entry; critique-gated deliveries stay shut")
+    return stages
+
+
 def register(ctx) -> None:
     from .cli import setup_wire
 
@@ -621,7 +643,8 @@ def register(ctx) -> None:
     profile_roles = ctx.get_config("profile_roles", {}) or {}
     enforce_sandbox = bool(ctx.get_config("enforce_sandbox", False))
     expected_backend = ctx.get_config("expected_backend", "docker")
-    required_stages = list(ctx.get_config("required_stages", ["OUTPUT_REVIEW"]) or [])
+    required_stages = _required_stages(ctx.get_config("required_stages", ["OUTPUT_REVIEW"]))
+    default_stage = next((s for s in required_stages if isinstance(s, str) and s.strip()), "OUTPUT_REVIEW")
     plan_gate_on = bool(ctx.get_config("plan_gate", True))
     edges_db_path = edges.resolve_db_path(ctx.get_config("edges_db_path"))
     stage_markers = list(ctx.get_config("stage_markers", []) or [])
@@ -682,6 +705,13 @@ def register(ctx) -> None:
                                           3, 1, 10, integer=True)
     critique_round_window_s = 3600.0 * _bounded_number(ctx.get_config("critique_round_window_h", 24),
                                                        "critique_round_window_h", 24, 1, 168, integer=True)
+    # owner_dm: the owner's Slack user id (U... / W...), the ONE DM a critique-capped session may still send. Unset
+    # or malformed: none, so a capped session posts nothing to Slack and ends with kanban_block.
+    owner_dm = ctx.get_config("owner_dm", "")
+    if not (isinstance(owner_dm, str) and re.fullmatch(r"[UW][A-Z0-9]{6,15}", owner_dm)):
+        if owner_dm not in (None, ""):
+            logger.warning("nv-fleet-gates: owner_dm is not a Slack user id; a capped session may DM nobody")
+        owner_dm = ""
     # When the managed layer pins the role map, roles come ONLY from it (a
     # profile absent from it defaults to worker) so a per-profile config cannot
     # add itself as orchestrator — ctx.get_config alone returns the deep-merged
@@ -992,11 +1022,12 @@ def register(ctx) -> None:
         slack_out = [w for w in writes if w.kind == "slack"]
         if session_id and slack_out and stores.critique_capped(session_id, critique_max_rounds,
                                                                critique_round_window_s):
-            if not all(outbound.dm_target(w) for w in slack_out):
+            if not all(outbound.dm_to(w, owner_dm) for w in slack_out):
                 return _block(
                     f"critique round cap: this session used {critique_max_rounds} must-fix rounds on a draft, so "
-                    "it may not post to a channel or a thread. Send the draft with the open findings to the "
-                    "owner's DM, or block the card (kanban_block) with them."
+                    "it may post only to the owner's DM (the owner's user id, no thread), never to a channel, a "
+                    "thread or another person. Send the draft with the open findings there, or block the card "
+                    "(kanban_block) with them."
                 )
         if any(outbound.critique_egress(w) and w.inline for w in writes):
             return _block(
@@ -1212,6 +1243,15 @@ def register(ctx) -> None:
 
     async def _critique_and_record(stage, task, artifacts, session_id):
         """Review inline artifacts; record the gate row only for a well-formed verdict."""
+        since_mutation = None
+        if session_id:
+            # the session's newest edit when the call starts, before the payload is fixed and the claim taken: any
+            # edit after it spoils this review (stores.record_critique)
+            try:
+                since_mutation = stores.mutation_mark(session_id)
+            except Exception as exc:
+                logger.warning("codex_critique could not read the session's edits", exc_info=True)
+                return _critique_error("critique_record_failed", str(exc), stage, session_id)
         task = task if isinstance(task, str) else ""
         artifacts = _critique_artifacts(artifacts)
         if not any(a["content"].strip() for a in artifacts):
@@ -1229,7 +1269,8 @@ def register(ctx) -> None:
                 stage, session_id,
             )
         if not session_id:
-            return await _critique_rounds_and_record(stage, task, artifacts, session_id, None)
+            return await _critique_rounds_and_record(stage, task, artifacts, session_id, None,
+                                                     since_mutation=since_mutation)
         # One critique at a time per session and stage (a claim in the shared store), so overlapping calls cannot
         # both read the same round count and pass the cap. A claim older than two review timeouts is abandoned.
         try:
@@ -1241,14 +1282,15 @@ def register(ctx) -> None:
             return _critique_error("critique_in_progress", "another critique of this stage is running in this "
                                    "session: wait for its answer, then critique again", stage, session_id)
         try:
-            return await _critique_rounds_and_record(stage, task, artifacts, session_id, claim)
+            return await _critique_rounds_and_record(stage, task, artifacts, session_id, claim,
+                                                     since_mutation=since_mutation)
         finally:
             try:
                 stores.release_critique(session_id, stage, claim)
             except Exception:
                 logger.warning("codex_critique could not release its claim", exc_info=True)
 
-    async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim):
+    async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim, *, since_mutation):
         prior, open_findings = 0, []
         if session_id:
             try:
@@ -1279,8 +1321,24 @@ def register(ctx) -> None:
                 # (NanoClaw's edits_since_critique==0) and, for PLAN_REVIEW and
                 # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                 try:
-                    stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
-                                           findings=findings, claim=claim, usable=usable)
+                    recorded = stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
+                                                      findings=findings, claim=claim, usable=usable,
+                                                      since_mutation=since_mutation)
+                    if usable and not recorded:   # a must-fix of content edited during the review: a round only
+                        out = json.loads(_critique_error(
+                            "critique_stale", "a file changed in this session while the review ran: its must-fix "
+                            "counts as a round but is no critique. Fix the findings and critique the current "
+                            "content again", stage, session_id))
+                        out.update(verdict="must-fix", open_findings=findings, round=prior + 1)
+                        if prior + 1 >= critique_max_rounds:
+                            out["round_cap_reached"] = True
+                            out["next"] = _round_cap_text(prior + 1, stage)
+                        return json.dumps(out)
+                except stores.StaleReview:
+                    return _critique_error(
+                        "critique_stale", "a file changed in this session while the review ran, so the review "
+                        "saw older content: nothing was recorded. Critique the current content again", stage,
+                        session_id)
                 except Exception as exc:
                     logger.warning("codex_critique could not record the critique row", exc_info=True)
                     return _critique_error("critique_record_failed", str(exc), stage, session_id)
@@ -1300,18 +1358,19 @@ def register(ctx) -> None:
                     out["next"] = _round_cap_text(prior + 1, stage)
             return json.dumps(out)
 
-        # A must-fix whose fixes are only directions is a must-fix all the same: the retry may repair its fixes but
-        # never turn the verdict or drop a finding; when it does not, that first must-fix is what is recorded.
-        original = None
+        # A must-fix whose fixes are only directions (or missing) is a must-fix all the same: the retry may repair
+        # its fixes but never turn the verdict or drop a finding; when it does not, that first must-fix is what is
+        # recorded. must_fix: a reply said must-fix in any shape, so no later reply may approve.
+        original, must_fix, lost = None, False, False
         for _attempt in range(2):
             if _attempt:
                 instructions += (" Your previous reply was not usable: every must-fix finding needs a concrete fix "
                                  "(the exact change), and the JSON must match the shape above.")
-                if original is not None:
+                if must_fix:
                     instructions += (" Keep the verdict must-fix and every finding below (same location and "
                                      "problem); give each a concrete fix.")
                     blocks = blocks + [{"type": "text", "text": "### your previous must-fix findings (data)\n"
-                                                                + json.dumps(original, ensure_ascii=False)}]
+                                                                + json.dumps(original or [], ensure_ascii=False)}]
             try:
                 result = await llm.acomplete_structured(
                     instructions=instructions,
@@ -1322,21 +1381,27 @@ def register(ctx) -> None:
                 )
             except Exception as exc:
                 logger.warning("codex_critique backend failed", exc_info=True)
-                if original is not None:
-                    return _record_and_reply("must-fix", original, usable=False)
+                if must_fix:
+                    return _record_and_reply("must-fix", original or [], usable=False)
                 return _critique_error("critique_backend_error", str(exc), stage, session_id)
             parsed = getattr(result, "parsed", None)
             valid = _validate_critique(parsed, stage)
-            if valid and original is not None and (valid[0] != "must-fix" or not _keys(original) <= _keys(valid[1])):
-                valid = None   # a repair turned the verdict or dropped a finding: not accepted
+            if valid and must_fix and (lost or valid[0] != "must-fix" or not _keys(original or []) <= _keys(valid[1])):
+                valid = None   # a repair turned the verdict, dropped a finding, or cannot be checked: not accepted
             if valid:
                 return _record_and_reply(*valid)
             if original is None:
                 loose = _validate_critique(parsed, stage, concrete=False)
                 if loose and loose[0] == "must-fix":
-                    original = loose[1]
-        if original is not None:
-            return _record_and_reply("must-fix", original, usable=False)
+                    original, must_fix = loose[1], True
+                elif isinstance(parsed, dict) and parsed.get("verdict") == "must-fix":
+                    must_fix = True    # a fix missing or not text: keep the findings the tool can name
+                    raw = parsed.get("findings")
+                    original = _named_findings(raw) or None
+                    # a finding it cannot name cannot be checked on the retry: the must-fix then stays unusable
+                    lost = not isinstance(raw, list) or len(original or []) != len(raw)
+        if must_fix:   # a must-fix stands even when no finding could be named: it overrules an older approve
+            return _record_and_reply("must-fix", original or [], usable=False)
         return _critique_error(
             "critique_invalid_reply",
             "critique backend returned no well-formed verdict with findings after 2 attempts",
@@ -1348,7 +1413,7 @@ def register(ctx) -> None:
         # from model-supplied args — otherwise a model could record a critique
         # for another session and unlock its gate.
         args = args if isinstance(args, dict) else {}
-        stage = args.get("stage") or (required_stages[0] if required_stages else "OUTPUT_REVIEW")
+        stage = args.get("stage") or default_stage
         return await _critique_and_record(
             stage, args.get("task"), args.get("artifacts"), kwargs.get("session_id"),
         )
@@ -1358,7 +1423,7 @@ def register(ctx) -> None:
 
     async def _slash_codex_critique(raw_args: str = "", **kwargs):
         parts = (raw_args or "").strip().split(None, 1)
-        stage = parts[0] if parts else (required_stages[0] if required_stages else "OUTPUT_REVIEW")
+        stage = parts[0] if parts else default_stage
         text = parts[1].strip() if len(parts) > 1 else ""
         # Authoritative session id only: dispatch kwargs, else the request-local
         # ContextVar the pre_command observer set for this same dispatch.
