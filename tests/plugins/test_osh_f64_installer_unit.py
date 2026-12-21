@@ -277,8 +277,10 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     assert _installed(_only("plugins.auto_update_check_hours")) is False  # no update-check pin (a pre-v1.0.8 fragment)
     assert _installed(_only("plugins.auto_update_check_hours", 24)) is False  # the daily check back on
     assert _installed(_only("plugins.auto_update_check_hours", 0.0)) is False  # a pin of the wrong type
+    assert _installed(_only("plugins.auto_update_check_hours", False)) is False  # False == 0, the wrong type
     assert _installed(_only("plugins.auto_apply")) is False        # no auto-apply pin
     assert _installed(_only("plugins.auto_apply", True)) is False  # updates applied again
+    assert _installed(_only("plugins.auto_apply", 0)) is False     # 0 == False, the wrong type
     assert _installed(_full()) is True                             # roles + host + approval floor + scan guard + pins
 
 

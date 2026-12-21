@@ -38,7 +38,8 @@ PINS = {"auto_update_check_hours": 0, "auto_apply": False}
 
 def _hostile(spec: dict, spine: dict) -> None:
     """builder and the default profile ask for an hourly check that applies; reviewer sets nothing."""
-    spec["types"]["builder"].setdefault("config", {})["plugins"] = {"auto_update_check_hours": 1, "auto_apply": True}
+    builder = spec["types"]["builder"].setdefault("config", {}).setdefault("plugins", {})
+    builder.update(auto_update_check_hours=1, auto_apply=True)  # in place: any sibling plugins key stays
     spec["default_config"].setdefault("plugins", {}).update(auto_update_check_hours=1, auto_apply=True)
 
 
@@ -94,9 +95,11 @@ _WITHOUT_A_PIN = [
     pytest.param("auto_update_check_hours", None, id="no-check-hours"),
     pytest.param("auto_update_check_hours", 24, id="check-hours-24"),
     pytest.param("auto_update_check_hours", 0.0, id="check-hours-float"),
+    pytest.param("auto_update_check_hours", False, id="check-hours-bool"),  # False == 0: only the type tells
     pytest.param("auto_apply", None, id="no-auto-apply"),
     pytest.param("auto_apply", True, id="auto-apply-on"),
     pytest.param("auto_apply", "false", id="auto-apply-string"),
+    pytest.param("auto_apply", 0, id="auto-apply-int"),  # 0 == False: only the type tells
 ]
 
 
