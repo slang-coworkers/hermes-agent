@@ -96,7 +96,7 @@ jobs:
           # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
           # each), and 20 was no faster (3 runs).
           - name: macOS-only tests
-            runner: blacksmith-12vcpu-macos-latest
+            runner: macos-latest
             marker: macos
             workers: '16'
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
@@ -105,9 +105,9 @@ jobs:
           # CPU-count parallelism already starves cold child startup before the
           # fixture's idle deadline.
           - name: Windows-only tests
-            runner: blacksmith-16vcpu-windows-2025
+            runner: windows-latest
             marker: windows
-            workers: '16'
+            workers: '4'
     steps:
       # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
@@ -153,7 +153,7 @@ jobs:
           rm -rf "$seed"
 
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 
@@ -328,6 +328,7 @@ jobs:
         env:
           # Per row: see the matrix comments.
           HERMES_TEST_WORKERS: ${{ matrix.workers }}
+          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.marker == 'windows' && '1800' || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''
@@ -364,11 +365,11 @@ jobs:
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 
@@ -429,7 +430,8 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_WORKERS: '4'
+          HERMES_TEST_FILE_TIMEOUT: '1800'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
@@ -474,11 +476,11 @@ jobs:
     # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
     # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
     # measured as fast as 32 (job 3.4 vs 3.45 min).
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 

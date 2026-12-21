@@ -96,6 +96,18 @@ def learned_window(agent: Any, window: tuple[float, float], marked: bool
     return (deadline - (tier_s - life), life), rule
 
 
+def _billed_model(run: _Run) -> str:
+    """The model a keep-alive is billed as: the one the request actually sent named (a middleware may
+    rewrite it), else the session's route model."""
+    sent = run.sent_kwargs.get("model") if isinstance(run.sent_kwargs, dict) else None
+    return str(sent) if sent else run.billing["model"]
+
+
+class _AdmissionRefused(Exception):
+    """Raised inside the provider attempt when admission refuses the keep-alive there (deadline passed, run
+    cancelled or replaced, budget spent): nothing is sent, and admission has already decided the run."""
+
+
 @dataclass
 class _Run:
     api_kwargs: dict[str, Any]
@@ -147,6 +159,27 @@ class _Run:
     stable_prefix_tokens: int = 0
     #: What the last keep-alive was billed (``None`` when unpriced).
     last_billed_usd: Optional[float] = None
+    #: The keep-alive being sent: its one request id (the ``llm_execution`` middleware and the auxiliary hooks
+    #: name it alike), whether it reached the provider (no middleware held it), and its price
+    #: ``(reply, canonical usage, CostResult)``, computed once for the hooks and the accounting.
+    request_id: str = ""
+    sent: bool = False
+    priced: Optional[tuple] = None
+    #: What the provider attempt itself saw: the request the middleware passed on (``sent_kwargs``), the reply
+    #: the provider returned (``reply``), the reservation and send time admission made right before it
+    #: (``reserved`` / ``sent_at``), whether admission refused it there (``refused``), and whether the request
+    #: differs from the replay built for this prefix (``replaced``: its reply certifies nothing on the clock).
+    #: ``dispatches`` counts the provider calls this keep-alive made (a 401 resend is the second): each attempt
+    #: between the auxiliary hooks reads it to tell whether that attempt itself reached the provider.
+    sent_kwargs: Optional[dict[str, Any]] = None
+    dispatches: int = 0
+    #: The decision admission reserves against (set by ``_refresh`` before the send).
+    decision: Any = None
+    reply: Any = None
+    reserved: float = 0.0
+    sent_at: float = 0.0
+    refused: bool = False
+    replaced: bool = False
 
     @property
     def warm_count(self) -> int:
@@ -186,6 +219,8 @@ class PromptCacheWarmer:
         #: When the keep-alive still waiting for its reply went out (None once it failed or its reply
         #: folded into the clock): it renewed the entry, so the next message's tier check counts it.
         self.last_sent_at: Optional[float] = None
+        #: The request id of the keep-alive that set ``last_sent_at``: only that keep-alive clears it.
+        self._in_flight_owner: Optional[str] = None
         #: Set when a budget ended (keep-alives spent, or a miss) and carried to each later prompt of the
         #: same user turn; cleared by a new user message or a claim, never by a run ending. At most one
         #: compaction (``_compacted``) and one offload (``_offloaded``) per stretch.
@@ -465,9 +500,16 @@ class PromptCacheWarmer:
             return cache_window(self.agent), self.last_sent_at
 
     # -- internals ------------------------------------------------------------------------------
-    def _set_in_flight(self, sent_at: Optional[float]) -> None:
+    def _set_in_flight(self, run: _Run, sent_at: float) -> None:
         with self._lock:
-            self.last_sent_at = sent_at
+            self.last_sent_at, self._in_flight_owner = sent_at, run.request_id
+
+    def _clear_in_flight(self, run: _Run) -> None:
+        """Clear the in-flight mark only if this keep-alive set it: an older or replaced one returning late
+        never erases the mark of a newer keep-alive still waiting for its reply."""
+        with self._lock:
+            if self._in_flight_owner is not None and self._in_flight_owner == run.request_id:
+                self.last_sent_at, self._in_flight_owner = None, None
 
     def _clear_run(self) -> Optional[_Run]:
         with self._lock:
@@ -629,23 +671,41 @@ class PromptCacheWarmer:
                 return
             self._stop_if_current(run, decision.stop_reason)
             return
-        reserved = self._admit(run, decision)
-        if reserved is None:
-            return
-        sent_at = time.time()
-        self._set_in_flight(sent_at)
+        run.request_id, run.sent, run.priced = f"cache-warm-{uuid.uuid4().hex}", False, None
+        run.sent_kwargs, run.reply, run.reserved, run.sent_at = None, None, 0.0, 0.0
+        run.refused = run.replaced = False
+        run.dispatches = 0
+        run.decision = decision
         try:
-            message = self._send(run)
+            self._send(run)
+        except _AdmissionRefused:
+            return  # admission stopped the run or ended its budget itself; nothing was sent or reserved
         except Exception as exc:  # health: allow BLE001 -- warming must never disturb the live turn; logged
-            self._set_in_flight(None)  # it renewed nothing
+            if run.refused:
+                return  # a middleware wrapped the refusal: admission already decided the run
+            self._clear_in_flight(run)  # it renewed nothing
             logger.info("%sprompt cache warm failed: %s", self._prefix(), exc, exc_info=True)
             self._stop_if_current(run, f"warm request failed: {type(exc).__name__}")
             return
         finally:
             run.refreshing = False
-        miss = self._record(run, message, decision, sent_at, reserved)
-        self._set_in_flight(None)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
+        if run.refused:
+            return  # a middleware swallowed the refusal: admission already decided the run
+        if not run.sent:
+            # An llm_execution middleware answered instead of the provider (a spend cap that stopped this
+            # session): nothing was sent, reserved or billed, and nothing is warmed again until the next request.
+            self._stop_if_current(run, "keep-alive held by an llm_execution middleware")
+            return
+        # The provider's own reply is what was billed, whatever a middleware returned in its place.
+        message, sent_at = run.reply, run.sent_at
+        miss = self._record(run, message, decision, sent_at, run.reserved)
+        self._clear_in_flight(run)  # the reply is folded: the clock is the touch again (a miss renewed nothing)
         self._announce()
+        if run.replaced:
+            # A middleware changed the replay: it is accounted, but it renewed nothing this run tracks, so
+            # neither a hit nor a miss schedules from it; warming stops until the next request.
+            self._stop_if_current(run, "keep-alive request replaced by an llm_execution middleware")
+            return
         if miss is not None and not miss.startswith("cache refresh missed"):
             self._stop_if_current(run, miss)
             return
@@ -744,25 +804,86 @@ class PromptCacheWarmer:
         logger.info("%sprompt cache warming disabled for session: keep-alive missed", self._prefix())
 
     def _send(self, run: _Run) -> Any:
-        """One keep-alive on the credential a request sent now would carry. Credentials rotate while the
-        chat idles (Nous agent keys hourly, Anthropic OAuth tokens about every 8 h, pool rows renewed by a
-        sibling process), so the client is not the one armed with: first the turn loop's own pre-request
-        step (``_refresh_request_credentials``), then the agent's live client. A 401 that judged the key
-        gets the loop's renewal of the credential that sent it, then at most one resend, admitted again
-        like the first send. Only the client changes; the replayed request is the same bytes."""
+        """Send one keep-alive through the ``llm_execution`` middleware (a plugin that gates the session's
+        provider calls, such as a spend cap, gates its keep-alives too: ``aux_task="cache_warm"``), the
+        provider attempt itself between the auxiliary hooks. ``run.sent`` says whether it reached the provider.
+
+        Admission (deadline, currency, budget reservation) runs inside the provider attempt, and is checked
+        again at dispatch, after the ``pre_auxiliary_call`` hooks, where the send time and the in-flight mark
+        are set: neither a slow middleware nor a slow hook can carry a keep-alive past its deadline, one the
+        middleware holds reserves nothing, and one refused at dispatch gives its reservation back. The attempt
+        records the request it was handed and a frozen copy of the provider's reply, so pricing (the model that
+        request named), hooks and accounting all read the pair actually billed."""
+        from hermes_cli.middleware import run_llm_execution_middleware
+
+        b = run.billing
+        built = self._send_kwargs(run)
+        replay = copy.deepcopy(built)  # a middleware may mutate the dict it is handed in place
+
+        def physical(request: dict[str, Any]) -> Any:
+            # The request's record is taken before admission: a request that cannot be copied fails here with
+            # nothing reserved.
+            sent_kwargs, replaced = copy.deepcopy(request), request != replay
+            reserved = self._admit(run, run.decision)
+            if reserved is None:
+                run.refused = True
+                raise _AdmissionRefused()
+            run.reserved, run.sent_kwargs, run.replaced = reserved, sent_kwargs, replaced
+            try:
+                return self._send_physical(run, request)
+            except BaseException:
+                if not run.sent and not run.refused:  # failed before dispatch: nothing was sent
+                    with self._lock:
+                        self._unreserve(run, reserved)
+                raise
+
+        return run_llm_execution_middleware(
+            built, physical, aux_task="cache_warm", api_request_id=run.request_id,
+            session_id=str(b.get("session_id") or ""), platform=str(b.get("platform") or ""), model=run.model,
+            provider=b.get("provider"), base_url=b.get("base_url"), api_mode=run.api_mode,
+        )
+
+    @staticmethod
+    def _send_kwargs(run: _Run) -> dict[str, Any]:
+        kwargs = dict(run.api_kwargs)
+        kwargs.pop("stream", None)
+        kwargs.pop("timeout", None)  # the warm request keeps its own short timeout
+        if run.api_mode == "chat_completions":
+            kwargs = bounded_chat_replay(kwargs, run.model)
+            # A byte-identical replay inside OpenRouter's response-cache TTL would be answered
+            # from that cache and never reach (or refresh) the prompt cache upstream.
+            kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-OpenRouter-Cache": "false"}
+        else:
+            kwargs["max_tokens"] = 1
+        return kwargs
+
+    def _send_physical(self, run: _Run, kwargs: dict[str, Any]) -> Any:
+        """The provider attempt, after admission (inside the ``llm_execution`` middleware, so a keep-alive the
+        middleware holds renews no credential): one keep-alive on the credential a request sent now would carry.
+        Credentials rotate while the chat idles (Nous agent keys hourly, Anthropic OAuth tokens about every 8 h,
+        pool rows renewed by a sibling process), so the client is not the one armed with: first the turn loop's
+        own pre-request step (``_refresh_request_credentials``), then the agent's live client. A 401 that judged
+        the key gets the loop's renewal of the credential that sent it, then at most one resend, admitted again
+        like the first send (its dispatch rechecks admission). Only the client changes; the replayed request is
+        the same bytes, and the one reservation covers both sends."""
         refresh = getattr(self.agent, "_refresh_request_credentials", None)
         if callable(refresh):
             refresh()
         client = self._follow_credential(run)
         issued = self._credential_identity()
         try:
-            return self._send_with(run, client)
+            return self._send_with(run, client, kwargs)
+        except _AdmissionRefused:
+            raise  # refused at dispatch: the run is already stopped or replaced; nothing to renew or resend
         except Exception as exc:
+            # A failed send renewed no cache entry: its in-flight mark goes now, so a resend refused at
+            # dispatch leaves none behind (the reservation and ``run.sent`` stay: the send reached the wire).
+            self._clear_in_flight(run)
             # A late 401 (the turn cancelled or replaced this run, or its deadline passed) is the turn's
             # to answer: the keep-alive neither renews the credential nor resends.
             if not (self._still_admitted(run) and self._renewed_after_401(exc, issued) and self._still_admitted(run)):
                 raise
-        return self._send_with(run, self._follow_credential(run))
+        return self._send_with(run, self._follow_credential(run), kwargs)
 
     def _still_admitted(self, run: _Run) -> bool:
         with self._lock:
@@ -819,53 +940,158 @@ class PromptCacheWarmer:
         renew = getattr(self.agent, "_refresh_rejected_bound_anthropic_row", None)
         return callable(renew) and renew()
 
-    def _send_with(self, run: _Run, client: Any) -> Any:
+    def _send_with(self, run: _Run, client: Any, kwargs: dict[str, Any]) -> Any:
         with_options = getattr(client, "with_options", None)
         if callable(with_options):
             client = with_options(max_retries=0, timeout=WARM_REQUEST_TIMEOUT_S)
-        kwargs = dict(run.api_kwargs)
-        kwargs.pop("stream", None)
-        kwargs.pop("timeout", None)  # the warm request keeps its own short timeout
         if run.api_mode == "chat_completions":
-            kwargs = bounded_chat_replay(kwargs, run.model)
-            # A byte-identical replay inside OpenRouter's response-cache TTL would be answered
-            # from that cache and never reach (or refresh) the prompt cache upstream.
-            kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}), "X-OpenRouter-Cache": "false"}
-            return self._with_aux_hooks(run, client, kwargs, lambda: client.chat.completions.create(**kwargs))
-        from agent.anthropic_adapter import create_anthropic_message
+            def prepare() -> Callable[[], Any]:
+                create = client.chat.completions.create
+                return lambda: create(**kwargs)
+        else:
+            from agent.anthropic_adapter import create_anthropic_message, sanitize_anthropic_kwargs
 
-        kwargs["max_tokens"] = 1
-        return self._with_aux_hooks(
-            run, client, kwargs,
-            lambda: create_anthropic_message(client, kwargs, log_prefix=self._prefix(), prefer_stream=False),
-        )
+            def prepare() -> Callable[[], Any]:
+                # The adapter's local work (its kwargs guard, the SDK method lookup) runs here, before the
+                # send commits; it is idempotent, so the adapter repeating it in the send changes nothing.
+                sanitize_anthropic_kwargs(kwargs, log_prefix=self._prefix())
+                if not callable(client.messages.create):
+                    raise TypeError("the Anthropic client has no callable messages.create")
+                return lambda: create_anthropic_message(client, kwargs, log_prefix=self._prefix(), prefer_stream=False)
+
+        return self._with_aux_hooks(run, client, kwargs, lambda: self._dispatch(run, prepare))
+
+    def _dispatch(self, run: _Run, prepare: Callable[[], Callable[[], Any]]) -> Any:
+        """The provider call itself, after the ``pre_auxiliary_call`` hooks: admission is checked once more
+        (a slow hook may have outlasted the deadline or seen the run cancelled; refused, nothing is sent, and
+        the reservation is given back unless an earlier attempt of this keep-alive (a 401 resend's first send)
+        already reached the provider on it), then ``prepare`` does the call's local work and returns the provider
+        call (a failure there sends nothing: the run is not marked sent, so its reservation is given back and
+        its post hook counts no provider call), then the send time and, for the unchanged replay, the
+        in-flight mark are set, and the reply is frozen (a middleware returning it may change it in place)."""
+        with self._lock:
+            reason = None
+            if self._run is not run or run.cancelled:
+                reason = ""
+            else:
+                reason = self._stale_reason(run)
+                if reason is None and time.time() > run.refresh_deadline_at:
+                    reason = "cache refresh deadline missed"
+                if reason is None and self.warming_disabled:
+                    reason = WARMING_DISABLED
+            if reason is not None:
+                if not run.sent:  # a resend refused here keeps the reservation its first send spent
+                    self._unreserve(run, run.reserved)
+                if reason:
+                    self._stop(reason)
+                run.refused = True
+        if run.refused:
+            raise _AdmissionRefused()
+        provider_call = prepare()
+        run.sent, run.sent_at = True, time.time()
+        run.dispatches += 1
+        if not run.replaced:  # a changed request renews nothing this run tracks
+            self._set_in_flight(run, run.sent_at)
+        reply = provider_call()
+        try:
+            run.reply = copy.deepcopy(reply)
+        except Exception:  # health: allow BLE001 -- an uncopyable reply is accounted as returned; logged
+            logger.debug("prompt cache warm reply not copyable; accounted as returned", exc_info=True)
+            run.reply = reply
+        return reply
+
+    def _unreserve(self, run: _Run, reserved: float) -> None:
+        """Give back a reservation :meth:`_admit` made for a keep-alive that was never sent (caller holds
+        the warmer lock)."""
+        if run.inflight_tool:
+            run.tool_warms -= 1
+            run.tool_spent_usd -= reserved
+        else:
+            run.budget.used -= 1
+            run.budget.spent_usd -= reserved
 
     def _with_aux_hooks(self, run: _Run, client: Any, kwargs: dict[str, Any], call: Callable[[], Any]) -> Any:
         """One keep-alive attempt between ``pre_auxiliary_call`` and ``post_auxiliary_call``
         (``aux_task="cache_warm"``), so observers that meter auxiliary spend see every refresh.
-        The observers read the request; the bytes sent are unchanged."""
-        from agent.auxiliary_hooks import run_with_aux_hooks
+        The observers read the request; the bytes sent are unchanged. An attempt refused at dispatch, or one
+        whose local preparation failed, reports ``api_call_count=0``: that attempt never reached the provider
+        (also when it is a 401 resend whose first send did). Both attempts carry the keep-alive's one request
+        id: the spend it books is one keep-alive's."""
+        from agent.auxiliary_hooks import finish_aux_call_hooks, start_aux_call_hooks
 
-        return run_with_aux_hooks(
-            call, aux_task="cache_warm", metadata={"api_request_id": f"cache-warm-{uuid.uuid4().hex}"},
+        hooks = start_aux_call_hooks(
+            aux_task="cache_warm",
+            # The timer thread runs no turn: name the session the keep-alive bills, and its one request id.
+            metadata={"api_request_id": run.request_id or f"cache-warm-{uuid.uuid4().hex}",
+                      "session_id": str(run.billing.get("session_id") or "")},
             client=client, kwargs=kwargs, provider=str(run.billing["provider"] or ""), model=str(run.model or ""),
-            api_mode=run.api_mode, normalized=lambda message: self._hook_view(run, message),
+            api_mode=run.api_mode, streaming=False,
         )
+        dispatches = run.dispatches
+        try:
+            response = call()
+        except BaseException as exc:
+            if hooks is not None and run.dispatches == dispatches:
+                # Refused at dispatch, or failed in its local preparation: the attempt made no provider call.
+                hooks.base["api_call_count"] = 0
+            finish_aux_call_hooks(hooks, error=exc)
+            raise
+        if hooks is not None:
+            # The hooks read the frozen copy the accounting books (set before the reply is returned).
+            finish_aux_call_hooks(hooks, response, normalized=self._hook_view(
+                run, run.reply if run.reply is not None else response))
+        return response
 
-    @staticmethod
-    def _hook_view(run: _Run, message: Any) -> tuple[Any, Any, Optional[dict[str, Any]]]:
+    @classmethod
+    def _hook_view(cls, run: _Run, message: Any) -> tuple[Any, Any, Optional[dict[str, Any]]]:
         """``(assistant_message, finish_reason, usage)`` on either wire, usage normalized on the
-        wire it came from (an Anthropic Message has no ``choices``)."""
+        wire it came from (an Anthropic Message has no ``choices``). ``usage`` carries the price the
+        accounting books for this keep-alive: ``core_cost`` (a float) when it is priced, and its
+        ``cost_status`` (``unknown`` when it cannot be priced)."""
         from agent.usage_pricing import normalize_usage
 
         choice = (getattr(message, "choices", None) or [None])[0]
         finish = getattr(choice, "finish_reason", None) if choice is not None else getattr(message, "stop_reason", None)
-        usage = None
+        # A reply without usage was still sent and billed: an observer books it unpriced, never as free.
+        usage: dict[str, Any] = {"cost_status": "unknown"}
         if getattr(message, "usage", None):
             cu = normalize_usage(message.usage, provider=run.billing["provider"], api_mode=run.api_mode)
             usage = {k: v for k, v in asdict(cu).items() if k != "raw_usage"}
             usage.update(prompt_tokens=cu.prompt_tokens, total_tokens=cu.total_tokens)
+            try:
+                _canonical, cost = cls._price(run, message)
+                usage["cost_status"] = cost.status
+                if cost.amount_usd is not None and cost.status != "unknown":
+                    usage["core_cost"] = float(cost.amount_usd)
+            except Exception:  # health: allow BLE001 -- an unpriced keep-alive is reported unknown; logged
+                logger.debug("prompt cache warm pricing failed", exc_info=True)
+                usage["cost_status"] = "unknown"
         return getattr(choice, "message", None), finish, usage
+
+    @staticmethod
+    def _price(run: _Run, message: Any) -> tuple[Any, Any]:
+        """``(canonical usage, CostResult)`` of a keep-alive reply, priced once per reply (the hooks and the
+        accounting read the same result): the served tier and the tier the request declared, as a normal turn."""
+        stash = run.priced
+        if stash is not None and stash[0] is message:
+            return stash[1], stash[2]
+        from agent.prompt_cache_clock import request_write_tier
+        from agent.turn_usage import with_write_tier
+        from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+
+        b = run.billing
+        # The served tier (OpenAI ``service_tier`` on the response) prices it, as for a normal turn.
+        canonical = with_served_service_tier(
+            normalize_usage(message.usage, provider=b["provider"], api_mode=b["api_mode"]), message)
+        # Priced at the tier the request declared (a 1h write is 2x input), as a normal response is.
+        priced = with_write_tier(canonical, request_write_tier(
+            run.sent_kwargs if run.sent_kwargs is not None else run.api_kwargs, canonical, provider=b["provider"], base_url=b["base_url"], api_mode=b["api_mode"],
+            model=_billed_model(run)))
+        cost = estimate_usage_cost(
+            _billed_model(run), priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
+        )
+        run.priced = (message, canonical, cost)
+        return canonical, cost
 
     def _record(self, run: _Run, message: Any, decision: CacheWarmingDecision, sent_at: float,
                 reserved: float = 0.0) -> Optional[str]:
@@ -877,22 +1103,10 @@ class PromptCacheWarmer:
         agent, b = self.agent, run.billing
         usage = getattr(message, "usage", None)
         if not usage:
+            self._queue_unpriced(run)
             return "cache refresh returned no usage"
         try:
-            from agent.prompt_cache_clock import request_write_tier
-            from agent.turn_usage import with_write_tier
-            from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
-
-            # The served tier (OpenAI ``service_tier`` on the response) prices it, as for a normal turn.
-            canonical = with_served_service_tier(
-                normalize_usage(usage, provider=b["provider"], api_mode=b["api_mode"]), message)
-            # Priced at the tier the request declared (a 1h write is 2x input), as a normal response is.
-            priced = with_write_tier(canonical, request_write_tier(
-                run.api_kwargs, canonical, provider=b["provider"], base_url=b["base_url"], api_mode=b["api_mode"],
-                model=b["model"]))
-            cost = estimate_usage_cost(
-                b["model"], priced, provider=b["provider"], base_url=b["base_url"], api_key=b["api_key"],
-            )
+            canonical, cost = self._price(run, message)
             amount = float(cost.amount_usd) if cost.amount_usd is not None else None
             if amount is not None:
                 with self._lock:
@@ -920,7 +1134,7 @@ class PromptCacheWarmer:
                     cost_status=cost.status, cost_source=cost.source,
                     billing_provider=b["provider"], billing_base_url=b["base_url"],
                     billing_mode="subscription_included" if cost.status == "included" else None,
-                    model=b["model"], api_call_count=1, task="cache_warm", **clock,
+                    model=_billed_model(run), api_call_count=1, task="cache_warm", **clock,
                 )
             logger.info(
                 "%sprompt cache refresh sent (#%d): cache_read=%d write=%d cost=%s "
@@ -941,6 +1155,20 @@ class PromptCacheWarmer:
             return "cache refresh cost unavailable"
         return None
 
+    def _queue_unpriced(self, run: _Run) -> None:
+        """Book a keep-alive whose reply carried no usage as one unpriced call (``cost_status="unknown"``): it
+        was sent and billed, so the session's spend accounting must see it at its worst case, never as free."""
+        agent, b = self.agent, run.billing
+        if getattr(agent, "_session_db", None) is None or not b.get("session_id"):
+            return
+        try:
+            from agent.turn_usage import queue_usage
+            queue_usage(agent, b["session_id"], b["source"], estimated_cost_usd=None, cost_status="unknown",
+                        cost_source="none", billing_provider=b["provider"], billing_base_url=b["base_url"],
+                        model=_billed_model(run), api_call_count=1, task="cache_warm")
+        except Exception:  # health: allow BLE001 -- warming stops on this reply anyway; logged
+            logger.debug("prompt cache warm unpriced booking failed", exc_info=True)
+
     def _fold_clock(self, run: _Run, canonical: Any, sent_at: float, message: Any = None) -> dict[str, str]:
         """Record the refresh in the shared clock while this run still owns the live prefix (the
         loop cancels the run under the same lock before it stamps its own next request), and
@@ -958,6 +1186,8 @@ class PromptCacheWarmer:
         from agent.turn_usage import cache_clock_column
 
         agent, b = self.agent, run.billing
+        if run.replaced:
+            return {}  # a middleware changed the replay: its reply certifies nothing about the cached prefix
         with self._lock:
             if run.settled:
                 # Only as the latest send: a later request already folded counts from its own send.
@@ -1067,6 +1297,7 @@ class PromptCacheWarmer:
 
         return {
             "session_id": getattr(agent, "session_id", None), "source": agent_session_source(agent),
+            "platform": getattr(agent, "platform", None),
             "provider": agent.provider, "base_url": agent.base_url, "model": agent.model,
             "api_mode": agent.api_mode, "api_key": getattr(agent, "api_key", ""),
             "reset_epoch": getattr(agent, "_session_reset_epoch", 0),

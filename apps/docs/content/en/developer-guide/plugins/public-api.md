@@ -238,3 +238,4 @@ with a name allows that one name only.
 | `hermes_cli.config_effective` | `load_root_config` | plugins/index.md § Read the root Hermes home's config |
 | `hermes_cli.config_effective` | `RootConfigUnavailable` | plugins/index.md § Read the root Hermes home's config |
 | `agent.estop` | `check_paused` | plugins/index.md § Hold new work while Hermes is paused |
+| `gateway.outbound.send` | `profile_outbound_scope` | developer-guide/plugins/nv-cost-cap.md § Delivering as each profile |

@@ -616,6 +616,11 @@ class SessionPersistenceMixin:
             self._drop_trailing_empty_response_scaffolding(messages)
             self._session_messages = messages
             saved = self._flush_messages_to_session_db(messages, conversation_history)
+            # Record whether this turn's messages actually committed to the
+            # session DB. A chat-completions 200 is emitted even when this flush
+            # returns False, so a wake caller that must know the turn is durable
+            # (X-Hermes-Turn-Persisted) reads this instead of trusting the 200.
+            self._last_turn_persisted = bool(saved)
             # Drain async token-accounting deltas at every persist point; cheap no-op when nothing queued.
             if (store := agent_interface(self)) is not None:
                 store.usage.flush_usage()

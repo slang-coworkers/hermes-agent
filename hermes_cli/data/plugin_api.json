@@ -356,6 +356,12 @@
       "entries": [
         "agent.estop:check_paused"
       ]
+    },
+    {
+      "source": "developer-guide/plugins/nv-cost-cap.md § Delivering as each profile",
+      "entries": [
+        "gateway.outbound.send:profile_outbound_scope"
+      ]
     }
   ]
 }

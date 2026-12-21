@@ -132,8 +132,11 @@ def test_linux_smokes_are_diagnostic_and_require_a_staged_candidate():
     smoke_wf = hermes_yaml.safe_load((ROOT / ".github/workflows/desktop-bundle-smoke.yml").read_text(encoding="utf-8-sig"))
     smoke_job_def = smoke_wf["jobs"]["smoke"]
     assert smoke_job_def["continue-on-error"] == "${{ inputs.platform == 'linux' && inputs.diagnostic == true }}"
-    assert "blacksmith-4vcpu-ubuntu-2404-arm" in smoke_job_def["runs-on"]
-    assert "blacksmith-4vcpu-ubuntu-2404" in smoke_job_def["runs-on"]
+    # The fork runs .github on GitHub-hosted runners: its runner swap maps blacksmith-4vcpu-ubuntu-2404-arm
+    # to ubuntu-24.04-arm and blacksmith-4vcpu-ubuntu-2404 to ubuntu-latest
+    # (tests/e2e-scenarios/UPG-F69/fork_ci_map.tsv); the job keeps one runner per arch.
+    assert "ubuntu-24.04-arm" in smoke_job_def["runs-on"]
+    assert "ubuntu-latest" in smoke_job_def["runs-on"]
 
     for target, smoke_name in smokes.items():
         build_name = builds[target]

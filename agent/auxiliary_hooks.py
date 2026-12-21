@@ -120,6 +120,8 @@ class _AuxCallHooks:
         )
         if metadata.get("plugin_id"):  # a call a plugin asked for (ctx.side_question)
             self.base["plugin_id"] = str(metadata["plugin_id"])
+        if metadata.get("session_id"):  # a caller off the turn's thread (a keep-alive timer) names the session it bills
+            self.base["session_id"] = str(metadata["session_id"])
 
     def pre(self) -> None:
         if not _has_hook(PRE_AUXILIARY_CALL):
