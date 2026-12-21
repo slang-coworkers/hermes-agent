@@ -29,7 +29,7 @@ def _wrapped_ty(tmp_path: Path, ty_bin: str) -> str:
         f"real, here = {ty_bin!r}, pathlib.Path(__file__).parent\n"
         "args, cwd = sys.argv[1:], pathlib.Path.cwd()\n"
         "if '--version' in args:\n"
-        "    print('ty 1.1.0')\n"
+        "    print('ty 1.4.0')\n"
         "    sys.exit(1 if (here / 'VERSION_FAILS').exists() else 0)\n"
         "if (cwd / 'RECORD_ENV').exists():\n"
         "    keys = ('TY_CONFIG_FILE', 'XDG_CONFIG_HOME')\n"
@@ -257,7 +257,7 @@ def test_fork_gate_fails_closed(tmp_path, capsys, monkeypatch):
 
     # A ty binary that is not the pinned version.
     other_ty = Path(ty_bin).with_name("other-ty.py")
-    other_ty.write_text(Path(ty_bin).read_text(encoding="utf-8").replace("ty 1.1.0", "ty 1.0.9"), encoding="utf-8")
+    other_ty.write_text(Path(ty_bin).read_text(encoding="utf-8").replace("ty 1.4.0", "ty 1.0.9"), encoding="utf-8")
     other_ty.chmod(0o755)
     capsys.readouterr()
     assert ty_fork_gate.main(["--repo", str(repo), "--ty-bin", str(other_ty), "gate"]) == 2
