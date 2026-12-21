@@ -29,13 +29,13 @@ and the native Hermes config key (or mechanism) that resolves it per profile.
 | Per-group container-config field | Hermes config key / mechanism | Reference |
 |---|---|---|
 | `model` / `provider` | `model.default` / `model.provider` | [Configuring Models](./configuring-models.md) |
-| `effort` | `agent.reasoning_effort` (plus per-model `agent.reasoning_overrides`) | [Reasoning Effort](./configuration.md#reasoning-effort) |
-| `fastMode` | `agent.service_tier` (what `/fast` toggles) | [Configuration](./configuration.md) |
+| `effort` | `agent.reasoning_effort` (plus per-model `agent.reasoning_overrides`) | [Reasoning Effort](./configuration.mdx#reasoning-effort) |
+| `fastMode` | `agent.service_tier` (what `/fast` toggles) | [Configuration](./configuration.mdx) |
 | fallback runner chain | `fallback_providers` — a top-level list of `{provider, model}` entries | [Fallback Providers](./features/fallback-providers.md) |
 | `mcpServers` | `mcp_servers` (per-profile config source) | [MCP](./features/mcp.md) |
-| `additionalMounts` | `terminal.docker_volumes` | [Configuration](./configuration.md) |
-| `imageTag`, `apt` / `npm` package lists | `terminal.docker_image` — a pinned image the fleet builds and versions | [Configuration](./configuration.md) |
-| `timezone` | `timezone` | [Configuration](./configuration.md) |
+| `additionalMounts` | `terminal.docker_volumes` | [Configuration](./configuration.mdx) |
+| `imageTag`, `apt` / `npm` package lists | `terminal.docker_image` — a pinned image the fleet builds and versions | [Configuration](./configuration.mdx) |
+| `timezone` | `timezone` | [Configuration](./configuration.mdx) |
 | `skills` | the profile's own `skills/` directory | [Profile Distributions](./profile-distributions.md) |
 | runner switch | **none** — provider-neutral `state.db` plus `/model` hot-swap | [Session Storage](../developer-guide/session-storage.md) |
 | per-run / per-card override | kanban per-card `model` / `provider` / reasoning-effort override | [Kanban](./features/kanban.md) |

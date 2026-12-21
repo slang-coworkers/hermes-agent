@@ -16,7 +16,7 @@ GitHub ingress is Hermes-native. The gateway already ships a first-class
 **webhook platform** that does per-route HMAC verification, event and payload
 filtering, per-route profile binding onto the multiplex URL prefix, delivery
 de-duplication, prompt templating, and skill injection — see
-[Webhooks](./messaging/webhooks.md) for the platform reference. This runbook does
+[Webhooks](./messaging/webhooks.mdx) for the platform reference. This runbook does
 not add a mechanism; it documents the **canonical GitHub ingress route set** a
 Slang-style fleet authors into the DEFAULT profile, and the invariants that keep
 that ingress correct and isolated.
@@ -310,7 +310,7 @@ that split.
 
 ## See also
 
-- [Webhooks](./messaging/webhooks.md) — the webhook platform reference (route
+- [Webhooks](./messaging/webhooks.mdx) — the webhook platform reference (route
   schema, HMAC, filters, delivery modes, idempotency).
 - [Multi-profile gateways](./multi-profile-gateways.md) — the `/p/<profile>/`
   multiplex model and why the DEFAULT profile owns the single listener.
