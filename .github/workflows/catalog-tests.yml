@@ -29,7 +29,7 @@ jobs:
   catalog-tests:
     name: Catalog tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -49,6 +49,9 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+          # Fork: v1.0.8 reads every manifest's version with the pure-Python YAML parser, so on the
+          # 4-vCPU runner tests/hermes_cli/test_plugin_identity_property.py needs ~520 s (40 s at v1.0.0).
+          HERMES_TEST_FILE_TIMEOUT: "900"
         run: |
           set -euo pipefail
           mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
