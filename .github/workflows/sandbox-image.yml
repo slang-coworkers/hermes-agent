@@ -74,8 +74,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
-          # PR builds only; trusted builds keep the local fallback builder (see docker.yml build).
-          cache-key: ${{ github.event_name == 'pull_request' && format('hermes-sandbox/pr-desktop-{0}', matrix.arch) || '' }}
+          # One disk per arch for every event; only trusted jobs commit it (see docker.yml build).
+          cache-key: hermes-sandbox/image-v1-desktop-${{ matrix.arch }}
 
       - name: Build (${{ matrix.arch }})
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0

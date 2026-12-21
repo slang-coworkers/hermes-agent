@@ -23,7 +23,8 @@ if TYPE_CHECKING:
 
 # Notifier reaction to a terminal event: "notify" = passive adapter.send only
 # (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
-_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
+from hermes_cli.kanban_constants import NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+
 _NOTIFY_RETRY_POLICIES = ("default", "durable")
 # The sole transport whose delivery can confirm persistence (its wake self-post
 # carries the X-Hermes-Turn-Persisted ack), so the only one on which a 'durable'
