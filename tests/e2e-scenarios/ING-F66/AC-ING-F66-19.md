@@ -305,10 +305,10 @@ therefore runs as follows:
 - It asks for exactly ONE `codex_critique` call with stage OUTPUT_REVIEW, in
   that same turn and session, right before that command, with nothing in
   between.
-- The verdict does not condition the command: the gate requires the critique
-  to have run, whatever its verdict (`__init__.py:545-549`). The `gh` command is
-  not a mutation (`predicates.py:120-123`), so it does not re-stale the
-  critique.
+- The verdict conditions the command: the newest OUTPUT_REVIEW critique must
+  approve (LOOP-F37 verdict check, `stores.critique_state`); a `must-fix` keeps
+  the gate shut. The `gh` command is not a mutation (`predicates.py:120-123`),
+  so it does not re-stale the critique.
 - The critique's tool result must read `ok: true`, `stage: OUTPUT_REVIEW`, and
   a `session_id` equal to the drive's session (S or its verified continuation,
   as reported for the PR command's turn). On a mismatch or `ok: false`, the

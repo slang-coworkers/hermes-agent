@@ -59,10 +59,11 @@ FORK_REPO = "slang-coworkers/hermes-agent"
 _OSH_PLUGINS = ("nv-coworker-compose", "nv-fleet-gates", "podman-onecli")
 # OSH-owned managed paths: the veto's role map + the openshell ssh-host anchor.
 _FLEET_GATES = "nv-fleet-gates"
-# The two safety pins compose renders into the managed fragment (compose._SAFETY_PINS_MANAGED;
+# The safety pins compose renders into the managed fragment (compose._SAFETY_PINS_MANAGED;
 # a test keeps the two equal). Stated here because collect_home_state reads the home without
 # importing compose: a fragment without them is not installed, so a re-run writes them.
-_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250}
+_SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250,
+                "dashboard.sessions": "legacy"}
 # The managed-floor marker the install writes into the Hermes root once the fragment is in force
 # (compose.MANAGED_FLOOR_MARKER; a test keeps the names equal). The start check, onboard and the
 # nv-fleet-gates delegation check then expect the fragment, so a deleted or truncated one refuses.

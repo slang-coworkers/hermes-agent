@@ -32,7 +32,8 @@ def _open_gate(gate_db_path=None) -> sqlite3.Connection:
         conn = plugin_db("nv-coworker-compose", "loop-f40-ci-gate.db")
     else:
         conn = sqlite3.connect(str(gate_db_path), timeout=30)
-        from hermes_state import apply_wal_with_fallback
+        # sqlite_support, not the hermes_state stand-in (deprecated, removed in v0.27.0).
+        from sqlite_support import apply_wal_with_fallback
 
         apply_wal_with_fallback(conn, db_label="loop-f40-ci-gate.db")
     conn.isolation_level = None
