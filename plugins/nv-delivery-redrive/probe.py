@@ -25,10 +25,7 @@ def _db(home: str | os.PathLike) -> Path:
 
 
 def _ro(path: Path) -> sqlite3.Connection:
-    try:  # v0.23.x moved it to the public sqlite_support module
-        from sqlite_support import read_only_db_uri
-    except ImportError:
-        from hermes_state_holders import read_only_db_uri
+    from sqlite_support import read_only_db_uri  # the public helper since v0.23
 
     return sqlite3.connect(read_only_db_uri(path), uri=True, timeout=5.0)
 
