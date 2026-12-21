@@ -68,8 +68,8 @@ sandbox, but only that subtree — not the clone root where the wiki (`index.md`
 
 ## The wiki layer
 
-Fleet learnings grow into a large, unstructured pile. The bundled
-[`llm-wiki`](./skills/optional/research/research-llm-wiki) skill synthesises them into a
+Fleet learnings grow into a large, unstructured pile. The optional
+[`llm-wiki`](./skills/optional/research/research-llm-wiki.md) skill synthesises them into a
 navigable wiki (sources → concepts → index). MEM-F43 **activates** that fold on the
 orchestrator — and only the orchestrator — during fleet onboarding (`hermes onboard
 coworker …`). Activation, over the installed profile homes and only when onboarding
