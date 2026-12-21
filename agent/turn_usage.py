@@ -16,8 +16,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
+from agent.stream_diag import api_timing_field
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-from agent.usage_pricing import REPORTED_COST_VERSION, estimate_usage_cost, normalize_usage, with_served_service_tier
+from agent.usage_pricing import REPORTED_COST_VERSION, CostResult, estimate_usage_cost, normalize_usage, with_served_service_tier
 from utils import base_url_origin
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -160,6 +161,15 @@ def _answered_by_own_route(agent: Any, base_url: Any) -> bool:
         for c in clients)
 
 
+def usage_cost_or_unknown(model: str, usage: Any, **route: Any) -> CostResult:
+    """Pricing is optional: a failed lookup books the call at unknown cost, never drops it."""
+    try:
+        return estimate_usage_cost(model, usage, **route)
+    except Exception:
+        logger.warning("Cost estimation failed for %s; recording unknown cost", model, exc_info=True)
+        return CostResult(amount_usd=None, status="unknown", source="none", label="n/a")
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -185,8 +195,9 @@ def record_response_usage(
         if callable(_note_usage_less):
             _note_usage_less()
         logger.info(
-            "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable",
+            "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable%s",
             agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
+            api_timing_field(agent),
         )
         return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
 
@@ -299,10 +310,10 @@ def record_response_usage(
     if isinstance(_upstream, str) and _upstream:
         _ident += f" upstream={_upstream}"
     logger.info(
-        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s",
+        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s%s",
         agent.session_api_calls, agent.model, agent.provider or "unknown",
         prompt_tokens, completion_tokens, total_tokens,
-        api_duration, _cache_pct, _ident,
+        api_duration, _cache_pct, _ident, api_timing_field(agent),
     )
     # nous.anthropic_wire=auto: the session's wire is decided once, from this first response.
     if agent.session_api_calls == 1 and (agent.provider or "") == "nous":
@@ -331,7 +342,7 @@ def record_response_usage(
     # to another origin than the URL priced here, may have been answered by another host, so it never vouches.
     _moa_response = bool(_agg_slot) or (agent.provider or "") == "moa" or (
         _moa_client is not None and hasattr(_moa_client, "consume_reference_usage"))
-    cost_result = estimate_usage_cost(
+    cost_result = usage_cost_or_unknown(
         _agg_cost_model, _with_declared_write_tier(aggregator_usage, _cache_event), provider=_agg_cost_provider,
         base_url=_agg_cost_base_url, api_key=getattr(agent, "api_key", ""),
         trust_reported_cost=not _moa_response and _answered_by_own_route(agent, _agg_cost_base_url),
