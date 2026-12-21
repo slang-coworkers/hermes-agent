@@ -64,7 +64,7 @@ SCHEMA = 2
 BASELINES = ("upstream", "fork_line")
 # The two baseline commits, pinned in the gate itself: the spec must name exactly these.
 BASELINE_SHAS = {
-    "upstream": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",  # v1.0.0
+    "upstream": "a6a705983d77be85fa50121eb5f7768f4f6c321d",  # v1.0.8
     "fork_line": "b4c388bd4645f6faf6326cf17c3e9d1ec00f7f7a",  # release/v0.23.6-e2e-fixed
 }
 MODULE_SCOPE = "<module>"

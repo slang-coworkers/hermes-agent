@@ -380,5 +380,5 @@ def test_lint_runs_the_fork_gate_on_every_pull_request_and_the_spec_pins_upstrea
     assert "inputs.event_name == 'pull_request'" in lint["if"]
     spec = ty_fork_gate.load_spec(REPO, SPEC)
     assert spec["baselines"]["fork_line"]["ref"] == "release/v0.23.6-e2e-fixed"
-    assert spec["baselines"]["upstream"]["ref"] == "v1.0.0"
+    assert spec["baselines"]["upstream"]["ref"] == "v1.0.8"
     assert spec["ty_version"] == lint_baseline.pinned_ty_version(REPO)
