@@ -398,7 +398,8 @@ def _installer():
 def _rendered_fragment() -> dict:
     return {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": CAP},
             "dashboard": {"sessions": "legacy"},
-            "plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": {"builder": "worker"}}}}}}
+            "plugins": {"auto_update_check_hours": 0, "auto_apply": False,
+                        "entries": {"nv-fleet-gates": {"settings": {"profile_roles": {"builder": "worker"}}}}}}
 
 
 @pytest.fixture
@@ -521,6 +522,9 @@ def test_a_reinstall_of_a_box_installed_before_the_pins_writes_them(box):
     (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
     assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is False  # v1.0.0 pin still missing
     old["dashboard"] = {"sessions": "legacy"}
+    (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
+    assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is False  # v1.0.8 pins still missing
+    old["plugins"].update(auto_update_check_hours=0, auto_apply=False)
     (managed / "config.yaml").write_text(yaml.safe_dump(old), encoding="utf-8")
     assert inst.collect_home_state(spec, str(spec_path))["managed_installed"] is True
 
@@ -780,7 +784,7 @@ def _installed_box(box) -> tuple:
     frag = {"approvals": {"mode": "smart"}, "security": {"approval": {"transport": "builtin"},
                                                          "allow_lazy_installs": False},
             "delegation": {"max_iterations": CAP}, "dashboard": {"sessions": "legacy"},
-            "plugins": {"scan_on_install": False,
+            "plugins": {"scan_on_install": False, "auto_update_check_hours": 0, "auto_apply": False,
                         "entries": {"nv-fleet-gates": {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}
     (managed / "config.yaml").write_text(yaml.safe_dump(frag), encoding="utf-8")
     return inst, ctx, home, managed, spec, spec_path

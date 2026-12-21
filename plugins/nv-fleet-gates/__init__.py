@@ -479,7 +479,7 @@ def _managed_expected_ssh_host():
 # marker its fleet installer writes into the Hermes root once that fragment is in force (its MANAGED_FLOOR_MARKER).
 # Stated here because the plugins load apart; a test keeps the copies equal.
 _SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250,
-                "dashboard.sessions": "legacy"}
+                "dashboard.sessions": "legacy", "plugins.auto_update_check_hours": 0, "plugins.auto_apply": False}
 _FLOOR_MARKER = ".nv-fleet-managed-floor"
 
 

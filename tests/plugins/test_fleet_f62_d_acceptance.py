@@ -495,7 +495,7 @@ def _managed_fragment(roles, hosts):
         "delegation": {"max_iterations": 250},
         "dashboard": {"sessions": "legacy"},
         "logging": {"level": "debug"},
-        "plugins": {"scan_on_install": False,
+        "plugins": {"scan_on_install": False, "auto_update_check_hours": 0, "auto_apply": False,
                     "entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}},
     }
 
@@ -524,7 +524,8 @@ def test_ac_fleet_f62_d_7(inst_env):
         (render_managed / "config.yaml").write_text(yaml.safe_dump(
             {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250},
              "dashboard": {"sessions": "legacy"},
-             "plugins": {"entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}),
+             "plugins": {"auto_update_check_hours": 0, "auto_apply": False,
+                         "entries": {GATES_KEY: {"settings": {"profile_roles": roles, "expected_ssh_host": hosts}}}}}),
             encoding="utf-8")
         write = next(s for s in inst.build_plan(state, str(SPEC), SHA) if getattr(s, "tag", None) == "managed_write")
         inst._execute_step(write, ctx)

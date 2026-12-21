@@ -229,7 +229,7 @@ def test_managed_installed_requires_ssh_host_and_approvals():
         return {
             "plugins": {"entries": {"nv-fleet-gates": {"settings": {"profile_roles": dict(roles),
                                                                     "expected_ssh_host": dict(hosts)}}},
-                        "scan_on_install": False},
+                        "scan_on_install": False, "auto_update_check_hours": 0, "auto_apply": False},
             "approvals": {"mode": "smart"},
             "security": {"approval": {"transport": "builtin"}, "allow_lazy_installs": False},
             "delegation": {"max_iterations": 250},
@@ -265,6 +265,7 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     assert _installed(_only("plugins.scan_on_install", True)) is False  # the scan guard switched on
     pre_pin = _full()
     del pre_pin["security"]["allow_lazy_installs"], pre_pin["delegation"], pre_pin["dashboard"]
+    del pre_pin["plugins"]["auto_update_check_hours"], pre_pin["plugins"]["auto_apply"]
     assert _installed(pre_pin) is False                            # no safety pins (a pre-pin fragment)
     assert _installed(_only("security.allow_lazy_installs")) is False  # no lazy-installs pin
     assert _installed(_only("security.allow_lazy_installs", True)) is False  # the lazy-installs pin lifted
@@ -273,6 +274,13 @@ def test_managed_installed_requires_ssh_host_and_approvals():
     assert _installed(_only("delegation.max_iterations", 100000)) is False  # the cap lifted
     assert _installed(_only("dashboard.sessions")) is False        # no dashboard.sessions pin (a pre-v1.0.0 fragment)
     assert _installed(_only("dashboard.sessions", "gateway")) is False  # the pin at the wrong value
+    assert _installed(_only("plugins.auto_update_check_hours")) is False  # no update-check pin (a pre-v1.0.8 fragment)
+    assert _installed(_only("plugins.auto_update_check_hours", 24)) is False  # the daily check back on
+    assert _installed(_only("plugins.auto_update_check_hours", 0.0)) is False  # a pin of the wrong type
+    assert _installed(_only("plugins.auto_update_check_hours", False)) is False  # False == 0, the wrong type
+    assert _installed(_only("plugins.auto_apply")) is False        # no auto-apply pin
+    assert _installed(_only("plugins.auto_apply", True)) is False  # updates applied again
+    assert _installed(_only("plugins.auto_apply", 0)) is False     # 0 == False, the wrong type
     assert _installed(_full()) is True                             # roles + host + approval floor + scan guard + pins
 
 
