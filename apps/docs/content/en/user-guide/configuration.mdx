@@ -3385,7 +3385,7 @@ Related:
 
 - Provisioning tooling — for example a [profile distribution](./profile-distributions.md) — can write the `timezone` key into each profile's `config.yaml`.
 - Sandboxes do not read the active profile's `config.yaml` timezone directly. Hermes's built-in code-execution bridge sets the child `TZ` only from the process-global `HERMES_TIMEZONE` (which must stay unset for per-profile multiplexing), so provisioning must launch each profile's sandbox with `TZ` set from the same timezone value where matching shell timestamps matter.
-- An agent-initiated write to `config.yaml` is a dangerous command requiring human [approval](./cli.md), so a bot cannot silently change its own timezone.
+- An agent-initiated write to `config.yaml` is a dangerous command requiring human [approval](./cli.mdx), so a bot cannot silently change its own timezone.
 
 ## Discord
 

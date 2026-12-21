@@ -63,7 +63,7 @@ are not collapsed). For the groups → sessions → transcripts archive that
 (`hermes_cli/session_export_html.py:761`) emits a multi-session document with a
 sidebar and a `showSession` switcher script
 (`hermes_cli/session_export_html.py:573`). See
-[Sessions › HTML export](./sessions.md) (`website/docs/user-guide/sessions.md:377`,
+[Sessions › HTML export](./sessions.mdx) (`website/docs/user-guide/sessions.md:377`,
 "single self-contained HTML … collapsible tool output").
 
 ## `ncl sessions messages` → the Sessions API, dashboard, and `session_search`

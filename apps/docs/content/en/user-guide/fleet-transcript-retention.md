@@ -146,7 +146,7 @@ configured, not built, by this fleet:
 
 ## See also
 
-- [Sessions](./sessions.md) — session persistence, search, and the
+- [Sessions](./sessions.mdx) — session persistence, search, and the
   `sessions.auto_prune` / `retention_days` cleanup mechanics.
 - [Checkpoints and rollback](./checkpoints-and-rollback.md) — the checkpoint
   store and `checkpoints.auto_prune`.

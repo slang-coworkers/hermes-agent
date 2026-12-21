@@ -10,7 +10,7 @@ Hermes already provides cross-session context. It does **not** do it the way Nan
 
 - **The room** — a shared, ordered transcript every member reads, for live cross-member visibility (see [Bot Mode](./bot-mode.md)).
 - **The board** — a durable [kanban](./features/kanban.md) card that carries hand-off text across sessions and profiles.
-- **Search** — the built-in `session_search` tool, which pulls older context from a *different* session on demand (see [Sessions › Session Search Tool](./sessions.md#session-search-tool)).
+- **Search** — the built-in `session_search` tool, which pulls older context from a *different* session on demand (see [Sessions › Session Search Tool](./sessions.mdx#session-search-tool)).
 
 This page maps NanoClaw's "cross-session context" onto those three surfaces and documents the one place the analogy breaks: Hermes performs **no sibling-session fan-out** (see the warning below).
 
@@ -41,7 +41,7 @@ The board is a core module, `hermes_cli.kanban_db` — a function API over a `sq
 
 ## Search — pull older context
 
-Anything older than the room's recent window is **pulled** with the built-in `session_search` tool (see [Sessions › Session Search Tool](./sessions.md#session-search-tool)). It "performs full-text search across all past conversations using SQLite's FTS5 engine … [and] makes no LLM calls" (`website/docs/user-guide/sessions.md:674`). It is a **core, built-in** tool — unconditionally in `_HERMES_CORE_TOOLS` and in its own `session_search` toolset (`toolsets.py:66`, `:231-234`), subject only to a lightweight requirements check (`check_session_search_requirements`) — with four calling shapes (discovery by `query`; scroll by `session_id` + `around_message_id`; read by `session_id` alone; browse with no arguments), and it resolves `@session:<profile>/<id>` links (`website/docs/user-guide/sessions.md:720`).
+Anything older than the room's recent window is **pulled** with the built-in `session_search` tool (see [Sessions › Session Search Tool](./sessions.mdx#session-search-tool)). It "performs full-text search across all past conversations using SQLite's FTS5 engine … [and] makes no LLM calls" (`website/docs/user-guide/sessions.md:674`). It is a **core, built-in** tool — unconditionally in `_HERMES_CORE_TOOLS` and in its own `session_search` toolset (`toolsets.py:66`, `:231-234`), subject only to a lightweight requirements check (`check_session_search_requirements`) — with four calling shapes (discovery by `query`; scroll by `session_id` + `around_message_id`; read by `session_id` alone; browse with no arguments), and it resolves `@session:<profile>/<id>` links (`website/docs/user-guide/sessions.md:720`).
 
 **Two layers, two scopes** — state this precisely:
 
