@@ -1001,8 +1001,20 @@ def test_a2a_f18_claim_holds_for_an_assignee_stored_as_written(tmp_path, monkeyp
 
 # The two safety pins nv-coworker-compose renders into the managed fragment.
 _PINS = {"security": {"allow_lazy_installs": False}, "delegation": {"max_iterations": 250},
-         "dashboard": {"sessions": "legacy"}}
+         "dashboard": {"sessions": "legacy"}, "plugins": {"auto_update_check_hours": 0, "auto_apply": False}}
 _FLEET = {"plugins": {"entries": {PLUGIN_KEY: {"settings": {"profile_roles": {"worker-a": "worker"}}}}}}
+
+
+def _merged(*parts: dict) -> dict:
+    """A deep merge, later parts winning: _FLEET and _PINS both hold a ``plugins`` mapping."""
+    out: dict = {}
+    for part in parts:
+        for key, value in part.items():
+            if isinstance(value, dict) and isinstance(out.get(key), dict):
+                out[key] = _merged(out[key], value)
+            else:
+                out[key] = value
+    return out
 
 
 def _managed_fragment(tmp_path, monkeypatch, data, *, raw: bytes | None = None) -> Path:
@@ -1031,13 +1043,13 @@ def test_delegate_task_is_refused_under_a_fleet_fragment_without_the_pins(tmp_pa
     """codex r2 #2: the subagent step cap is the managed pin, and core reads the fragment fail-open. Under a fleet
     fragment (it pins the role map) that lifts, retypes or drops the pins, the single veto refuses delegate_task;
     with both pins it does not. No second hook is added."""
-    frag = {**_FLEET, **{k: v for k, v in _PINS.items()}, **hostile} if hostile else dict(_FLEET)
+    frag = _merged(_FLEET, _PINS, hostile) if hostile else dict(_FLEET)
     _managed_fragment(tmp_path, monkeypatch, frag)
     manager, _, _ = _load(tmp_path, monkeypatch)
     _loaded(manager)
     assert len(manager._hooks.get("pre_tool_call", [])) == 1, "the fleet keeps a single pre_tool_call veto"
     assert _delegation_refused(manager)
-    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    _managed_fragment(tmp_path, monkeypatch, _merged(_FLEET, _PINS))
     assert not _delegation_refused(manager)
 
 
@@ -1053,7 +1065,7 @@ def test_delegate_task_is_refused_under_an_unreadable_fragment(tmp_path, monkeyp
 def test_delegate_task_is_refused_when_an_installed_fleet_lost_its_fragment(tmp_path, monkeypatch, state):
     """The fleet installer's marker in the Hermes root says the floor was installed; a deleted or truncated fragment
     (core reads both as no fragment) then refuses delegate_task."""
-    managed = _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    managed = _managed_fragment(tmp_path, monkeypatch, _merged(_FLEET, _PINS))
     manager, home, _ = _load(tmp_path, monkeypatch)
     _loaded(manager)
     assert not _delegation_refused(manager)
@@ -1100,7 +1112,7 @@ def test_a_non_fleet_fragment_the_backend_ignores_does_not_block_delegation(tmp_
     invalidate_managed_cache()
     got = _gate(manager, "delegate_task", {"goal": "g"})
     assert _act(got) != "block", got
-    _managed_fragment(tmp_path, monkeypatch, {**_FLEET, **_PINS})
+    _managed_fragment(tmp_path, monkeypatch, _merged(_FLEET, _PINS))
     invalidate_managed_cache()
     got = _gate(manager, "delegate_task", {"goal": "g"})
     assert _act(got) == "block" and "does not apply the managed fragment" in got.get("message", ""), got

@@ -63,7 +63,7 @@ _FLEET_GATES = "nv-fleet-gates"
 # a test keeps the two equal). Stated here because collect_home_state reads the home without
 # importing compose: a fragment without them is not installed, so a re-run writes them.
 _SAFETY_PINS = {"security.allow_lazy_installs": False, "delegation.max_iterations": 250,
-                "dashboard.sessions": "legacy"}
+                "dashboard.sessions": "legacy", "plugins.auto_update_check_hours": 0, "plugins.auto_apply": False}
 # The managed-floor marker the install writes into the Hermes root once the fragment is in force
 # (compose.MANAGED_FLOOR_MARKER; a test keeps the names equal). The start check, onboard and the
 # nv-fleet-gates delegation check then expect the fragment, so a deleted or truncated one refuses.

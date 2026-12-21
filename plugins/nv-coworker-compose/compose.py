@@ -199,10 +199,17 @@ _GOV_APPROVALS_MANAGED: dict[str, Any] = {
 #    v1.0.0 adds the key (unset = gateway): serve would relay every Desktop socket to
 #    the profile's gateway and start an on-demand `gateway run --sessions-only` when
 #    none answers (hermes_cli/web_server_session_relay.py). No reader before v1.0.0.
+#  - plugins.auto_update_check_hours: 0 and plugins.auto_apply: false. Since v1.0.4
+#    Hermes checks every git-installed plugin for updates once a day (unset = 24) and
+#    applies what it finds (unset = on) (hermes_cli/plugins_cadence.py). The fleet's
+#    plugins are sha-pinned installs: no unattended check, nothing applied. No reader
+#    before v1.0.4.
 _SAFETY_PINS_MANAGED: dict[str, Any] = {
     "security.allow_lazy_installs": False,
     "delegation.max_iterations": 250,
     "dashboard.sessions": "legacy",
+    "plugins.auto_update_check_hours": 0,
+    "plugins.auto_apply": False,
 }
 
 # Reserved sibling directory under out_root for the managed fragment. A coworker
