@@ -417,6 +417,54 @@ def test_ac_gov_f25_6(artifact, monkeypatch, capsys):
     assert _ownership(artifact.root, repo="o/r", pr=7) == [("o/r", 7, card2, "new-owner")]
 
 
+def _v2_dispatch(manager, delivery, raw, route=NOTIFY_ROUTE):
+    """pre_gateway_dispatch for one delivery admitted under the adapter's `webhook:v2:<token>` chat id."""
+    from gateway.platforms.webhook import _WebhookDeliveryIdentity
+
+    event = _webhook_event(delivery)
+    event.source.chat_id = _WebhookDeliveryIdentity.from_parts(OWNER_PROFILE, route, delivery).session_chat_id
+    event.raw_message = raw
+    return manager.invoke_hook("pre_gateway_dispatch", event=event, gateway=None, session_store=None)
+
+
+_SUITE = {"action": "completed", "repository": {"full_name": "o/r"},
+          "check_suite": {"conclusion": "failure", "head_sha": "beefcafe", "pull_requests": [{"number": 7}]}}
+
+
+def _claim_o_r_7(artifact):
+    artifact.manager.invoke_hook("post_tool_call", tool_name="terminal",
+                                 args={"command": "gh pr create --title x --body y"},
+                                 result=_terminal_result("https://github.com/o/r/pull/7"),
+                                 status="ok", task_id="", session_id="S1")
+    return _task_id_for(artifact.root, "o/r", 7)
+
+
+def test_delivery_from_a_v2_chat_id(artifact):
+    """The webhook adapter names a delivery's session `webhook:v2:<token>` (profile, route, delivery id): a claimed
+    PR's event on the notify route is delivered from that spelling too, another route's token is not. A CI result
+    (check_suite) is left to the route by default, as before."""
+    card = _claim_o_r_7(artifact)
+    review = _webhook_event("V1").raw_message
+    assert _v2_dispatch(artifact.manager, "V1", review) == [{"action": "skip"}]
+    assert _v2_dispatch(artifact.manager, "V2", review, route="other") == []
+    assert _v2_dispatch(artifact.manager, "V3", _SUITE) == []
+    assert [p["idempotency_key"] for p in _notification_payloads(card)] == ["o/r#7:V1"]
+
+
+def test_notify_check_suites_makes_a_one_pr_ci_result_that_prs_event(artifact):
+    card = _claim_o_r_7(artifact)
+    cfg_path = artifact.home / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["plugins"]["entries"][PLUGIN_KEY]["settings"]["notify_check_suites"] = True
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    manager = PluginManager()
+    manager.discover_and_load()
+    assert _v2_dispatch(manager, "V3", _SUITE) == [{"action": "skip"}]
+    two = {**_SUITE, "check_suite": {**_SUITE["check_suite"], "pull_requests": [{"number": 7}, {"number": 8}]}}
+    assert _v2_dispatch(manager, "V4", two) == []
+    assert [p["idempotency_key"] for p in _notification_payloads(card)] == ["o/r#7:V3"]
+
+
 def test_ac_obs_f48_1(artifact):
     """kanban terminal + on_session_end append one outcomes row per artifact with cost summed from session_model_usage (actual-else-estimated, aux included), idempotent across repeated on_session_end, reflecting late usage; and a claimed pull_request closed+merged webhook derives terminal_outcome='merged' (retaining cost/profile) — the signal winrate/cost-per-merge depend on."""
     card = _bare_card(OWNER_PROFILE, "gh-pr-o-r-7")
