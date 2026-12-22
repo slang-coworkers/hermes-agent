@@ -88,6 +88,7 @@ _FORGE_READS = frozenset({
     ("mr", "get"), ("mr", "list"), ("mr", "notes"), ("mr", "diffs"), ("mr", "pipelines"),
     ("mr", "discussions"), ("mr", "note-check"),
     ("pipeline", "list"), ("pipeline", "jobs"), ("pipeline", "test-report"), ("job", "log"), ("job", "artifacts"),
+    ("pipeline", "get"), ("job", "revision"), ("repo", "compare"),
     ("group", "members"), ("whoami", ""),
 })
 # The one GitLab write that needs no critique of its own (explain -> critique -> complete).
