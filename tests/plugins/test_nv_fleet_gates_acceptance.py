@@ -1938,3 +1938,304 @@ def test_critique_the_draft_key_is_the_set_of_artifact_names(tmp_path, monkeypat
                                                                           "content": "x"}])   # two names, two keys
     rv = _Reviewer(monkeypatch, _cr_must_fix())
     assert _crd("draft\ud800.md", "x")["round"] == 1 and len(rv.calls) == 1
+
+
+# CRITIQUE RUN LIMIT (owner rule, AD-06): at most 9 must-fix rounds per run (3 drafts x the round cap of 3), over
+# every stage and draft of the session; an approve ends none of them. At the limit the tool runs no further round of
+# any stage or draft (the reviewer is never called), its reply carries the hand-off for the owner's DM (the last
+# draft and the open findings), and the run is stopped: the gate lets only a top-level Slack DM out.
+CR_F1 = [{"location": "top:1", "problem": "the date is wrong", "fix": "replace 12-15 with 12-16"}]
+CR_F2 = [{"location": "reply:2", "problem": "the job name is wrong", "fix": "replace build-linux with test-linux"}]
+CR_F3 = [{"location": "dm:4", "problem": "the pipeline id is wrong", "fix": "replace 4401 with 4402"},
+         {"location": "dm:6", "problem": "the owner is not named", "fix": "insert `owner: the nightly lead` after "
+                                                                          "`Status:`"}]
+# Three drafts with three must-fix rounds each; approves of other drafts come between them (as in a daily triage),
+# so neither the stage count nor a draft's own count stops any of the nine.
+CR_RUN = [("top.md", "top v1", CR_F1), ("top.md", "top v2", CR_F1), ("o1.md", "o1", None),
+          ("top.md", "top v3", CR_F1), ("o2.md", "o2", None),
+          ("reply.md", "reply v1", CR_F2), ("reply.md", "reply v2", CR_F2), ("o3.md", "o3", None),
+          ("reply.md", "reply v3", CR_F2), ("o4.md", "o4", None),
+          ("dm.md", "dm v1", CR_F3), ("dm.md", "dm v2", CR_F3), ("o5.md", "o5", None),
+          ("dm.md", "dm v3: the last draft", CR_F3)]
+CR_STOPPED = "critique run limit"
+
+
+def _cr_run(monkeypatch, steps=CR_RUN, session_id="sess-1"):
+    """Critique ``steps`` in one session; the stubbed reviewer answers each with its findings (None: approve)."""
+    rv = _Reviewer(monkeypatch, *[_cr_must_fix(f) if f else _cr_approve() for _n, _t, f in steps])
+    return rv, [_crd(name, text, session_id=session_id) for name, text, _f in steps]
+
+
+def _cr_many(n, name="draft.md", stage="OUTPUT_REVIEW", session_id="sess-1"):
+    return [_crd(name, f"v{i}", session_id=session_id, stage=stage) for i in range(n)]
+
+
+def _run_probe_calls():
+    """Every kind of call a stopped run must not make (tool, args), and the ones it still may."""
+    refused = [("fleet_slack_post", CR_CHANNEL), ("fleet_slack_post", CR_THREAD),
+               ("fleet_slack_post", {**CR_DM_ID, "thread_ts": "1765400000.000100"}),
+               ("send_message", {"action": "send", "target": "slack:C0123456789", "message": "x"}),
+               CR_DONE, ("kanban_create", {"title": "a new card", "body": "more drafting"}),
+               ("message_agent", {"message": "please draft the reply"}),
+               ("delegate_task", {"goal": "draft another reply"}),
+               ("terminal", {"command": "git push origin HEAD:refs/heads/fix"})]
+    allowed = [("fleet_slack_post", CR_DM), ("fleet_slack_post", CR_DM_ID),
+               ("kanban_block", {"task_id": "t1", "reason": "critique run limit: open findings in the owner's DM"}),
+               ("read_file", {"path": "/tmp/x"})]
+    return refused, allowed
+
+
+def test_critique_run_limit_the_tenth_must_fix_round_never_starts(tmp_path, monkeypatch):
+    _, st = _cr_load(tmp_path, monkeypatch)
+    rv, replies = _cr_run(monkeypatch)
+    must_fix = [r for r in replies if r["verdict"] == "must-fix"]
+    assert len(must_fix) == 9 and len(rv.calls) == 14
+    assert [r["round"] for r in must_fix] == [1, 2, 3] * 3                 # each draft's own count, as before
+    assert not any("run_cap_reached" in r for r in replies[:-1])
+    assert replies[-1]["run_cap_reached"] is True and replies[-1]["run_rounds"] == 9
+    # a 10th round of the same draft, of a fresh draft and of another stage: none reaches the reviewer
+    stage_n, _sf, own_n, _of = st.critique_round_counts("sess-1", "OUTPUT_REVIEW", 3600, "x")
+    assert stage_n < 3 and own_n == 0                                      # the round caps alone would let it run
+    tenth = [_crd("dm.md", "dm v4"), _crd("fresh.md", "fresh v1"), _crd("plan.md", "plan v1", stage="PLAN_REVIEW")]
+    for out in tenth:
+        assert out["ok"] is False and out["reason"] == "critique_run_cap", out
+        assert out["run_cap_reached"] is True and out["run_rounds"] == 9
+    assert len(rv.calls) == 14                                             # the 10th round never started
+    assert st.critique_run_rounds("sess-1", 3600) == 9                     # and recorded nothing
+    assert _crd("other.md", "v1", session_id="sess-2")["verdict"] == "must-fix"   # another run: its own limit
+
+
+def test_critique_run_limit_hands_off_the_last_draft_and_the_open_findings(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _rv, replies = _cr_run(monkeypatch)
+    ninth = replies[-1]
+    assert ninth["verdict"] == "must-fix" and ninth["open_findings"] == CR_F3
+    hand = ninth["handoff_text"]
+    assert "dm v3: the last draft" in hand and "### dm.md" in hand        # the last draft
+    for f in CR_F3:                                                        # every open finding, with its fix
+        assert f"- {f['location']}: {f['problem']} Fix: {f['fix']}" in hand
+    assert "top v" not in hand and "reply v" not in hand                   # only the last draft
+    nxt = ninth["next"]
+    assert "owner's DM" in nxt and "handoff_text" in nxt and "Stop" in nxt and "kanban_block" in nxt
+    for retry in (_crd("dm.md", "dm v4: revised after the limit"),          # a retry gets the same hand-off:
+                  _crd("plan.md", "unreviewed", stage="PLAN_REVIEW"),      # the reviewed last draft, never its
+                  json.loads(registry.dispatch("codex_critique", {"stage": "OUTPUT_REVIEW", "artifacts": []},
+                                               session_id="sess-1"))):     # own unreviewed text (codex r1)
+        assert retry["reason"] == "critique_run_cap" and retry["open_findings"] == CR_F3, retry
+        assert retry["handoff_text"] == hand
+        assert "owner's DM" in retry["error"] and "no further round in this run" in retry["error"]
+    assert "revised after the limit" not in hand and "unreviewed" not in hand
+    for args in (CR_DM, CR_DM_ID):                                         # the owner-DM path stays open
+        sent = _gate(manager, "fleet_slack_post", {**args, "text": hand[:3000]})
+        assert _act(sent) != "block", (args, sent)
+
+
+def test_critique_run_limit_the_hand_off_carries_the_whole_draft(tmp_path, monkeypatch):
+    """Every artifact of the last draft, in full (an open finding may point at its end: codex r1)."""
+    _cr_load(tmp_path, monkeypatch, critique_max_run_rounds=1)
+    _Reviewer(monkeypatch, _cr_must_fix(CR_F1))
+    draft = [{"name": "a.md", "content": "x" * 9000}, {"name": "b\ud800.md", "content": "y" * 5000 + " end"}]
+    out = json.loads(registry.dispatch("codex_critique", {"stage": "OUTPUT_REVIEW", "task": "card",
+                                                          "artifacts": draft}, session_id="sess-1"))
+    hand = out["handoff_text"]
+    assert out["run_cap_reached"] is True and out["run_rounds"] == 1
+    assert "### a.md\n" + "x" * 9000 in hand and "### b\\ud800.md\n" + "y" * 5000 + " end" in hand
+    assert CR_F1[0]["fix"] in hand and hand.encode("utf-8")              # a lone surrogate is shown escaped (r2)
+    assert _crd("c.md", "c")["handoff_text"] == hand                       # the stored draft, the same text
+
+
+def test_critique_run_limit_an_unusable_last_round_says_stop(tmp_path, monkeypatch):
+    """The round that reaches the limit gave no concrete fix twice: its error says hand off and stop, not critique
+    again (codex r2)."""
+    _cr_load(tmp_path, monkeypatch, critique_max_run_rounds=1)
+    _Reviewer(monkeypatch, _cr_must_fix(CR_VAGUE))
+    out = _cr()
+    assert out["reason"] == "critique_unusable_fix" and out["run_cap_reached"] is True, out
+    assert "critique again" not in out["error"] and out["error"].endswith(out["next"])
+    assert "owner's DM" in out["error"] and out["open_findings"] == CR_VAGUE and "clarify" in out["handoff_text"]
+
+
+def test_critique_run_limit_a_round_from_before_the_limit_has_no_draft_text(tmp_path, monkeypatch):
+    """A must-fix round recorded without its draft (before the run limit existed) still counts; the hand-off says
+    the text is unavailable and keeps the findings."""
+    _, st = _cr_load(tmp_path, monkeypatch, critique_max_run_rounds=1)
+    st.record_critique("sess-1", "OUTPUT_REVIEW", "must-fix", ["old"], findings=CR_F1, draft="d")
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    out = _crd("new.md", "new")
+    assert out["reason"] == "critique_run_cap" and not rv.calls, out
+    assert "Last draft text unavailable for this recorded round." in out["handoff_text"]
+    assert CR_F1[0]["fix"] in out["handoff_text"] and out["open_findings"] == CR_F1
+
+
+def test_critique_run_limit_stops_the_run(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    _cr_run(monkeypatch)
+    refused, allowed = _run_probe_calls()
+    for tool, args in refused:
+        out = _gate(manager, tool, args)
+        assert _act(out) == "block" and CR_STOPPED in _msg(out), (tool, args, out)
+    for tool, args in allowed:
+        assert CR_STOPPED not in _msg(_gate(manager, tool, args)), (tool, args)
+    for tool, args in refused:                                             # another run is not stopped
+        assert CR_STOPPED not in _msg(_gate(manager, tool, args, session_id="sess-9")), (tool, args)
+
+
+def test_critique_run_limit_a_stopped_run_schedules_no_job(tmp_path, monkeypatch):
+    """The orchestrator (the one role with the scheduled-job tool): a stopped run creates, changes, resumes or runs no
+    job (it would post later, from another run); it may still list, pause or remove one."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, profile="orch")
+    _cr_run(monkeypatch)
+    for action in ("create", "update", "resume", "run", "run_now", "frobnicate", ""):
+        args = {"action": action, "job_id": "j1", "prompt": "draft it again", "schedule": "1h"}
+        out = _gate(manager, "cronjob_manage", args)
+        assert _act(out) == "block" and CR_STOPPED in _msg(out), (action, out)
+        assert CR_STOPPED not in _msg(_gate(manager, "cronjob_manage", args, session_id="sess-9")), action
+    for action in ("list", "pause", "remove"):
+        assert CR_STOPPED not in _msg(_gate(manager, "cronjob_manage", {"action": action, "job_id": "j1"})), action
+
+
+def test_critique_runs_under_the_limit_are_unchanged(tmp_path, monkeypatch):
+    """Eight must-fix rounds: every round runs, no reply carries a run key, and nothing is refused for the run."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv, replies = _cr_run(monkeypatch, CR_RUN[:-1])
+    assert sum(r["verdict"] == "must-fix" for r in replies) == 8 and len(rv.calls) == 13
+    before = {"ok", "session_id", "stage", "verdict", "findings", "round", "round_cap_reached", "next"}
+    assert all(set(r) <= before for r in replies), replies
+    refused, allowed = _run_probe_calls()
+    for tool, args in refused + allowed:
+        assert CR_STOPPED not in _msg(_gate(manager, tool, args)), (tool, args)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_F3))
+    ninth = _crd("dm.md", "dm v3")                                         # the 9th round still runs
+    assert ninth["verdict"] == "must-fix" and len(rv.calls) == 1 and ninth["run_cap_reached"] is True
+
+
+def test_critique_run_limit_an_approve_ends_none_of_the_rounds(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    rv = _Reviewer(monkeypatch, *([_cr_must_fix()] * 8 + [_cr_approve(), _cr_must_fix()]))
+    _cr_many(8)
+    assert _crd("draft.md", "approved")["verdict"] == "approve"            # ends the draft's rounds, not the run's
+    assert _crd("draft.md", "v9")["run_cap_reached"] is True
+    assert _crd("draft.md", "v10")["reason"] == "critique_run_cap" and len(rv.calls) == 10
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, 10, 100, "nine", "", True, 1.5, "inf", [9]], ids=repr)
+def test_critique_run_limit_a_bad_setting_is_nine(tmp_path, monkeypatch, value):
+    """critique_max_run_rounds fails closed: a missing, malformed or out-of-range value is 9, never more."""
+    _cr_load(tmp_path, monkeypatch, critique_max_rounds=10, critique_max_run_rounds=value)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    rounds = _cr_many(9)
+    assert [r["round"] for r in rounds] == list(range(1, 10)) and rounds[-1]["run_cap_reached"] is True
+    assert _crd("draft.md", "v9")["reason"] == "critique_run_cap" and len(rv.calls) == 9
+
+
+def test_critique_run_limit_is_a_setting(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch, critique_max_run_rounds=4)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    _cr_many(2)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(stage="PLAN_REVIEW"))
+    assert _cr_many(2, stage="PLAN_REVIEW")[-1]["run_cap_reached"] is True   # every stage counts toward the run
+    assert _crd("x.md", "x", stage="CODE_REVIEW")["reason"] == "critique_run_cap" and len(rv.calls) == 2
+    refused = _gate(manager, "fleet_slack_post", CR_CHANNEL)
+    assert _act(refused) == "block" and "the limit is 4" in _msg(refused)
+
+
+def test_critique_run_limit_counts_critiques_still_running(tmp_path, monkeypatch):
+    """Overlapping critiques of different stages cannot pass the run limit together: each running critique may
+    still come back must-fix, so it holds a place under the limit until it is recorded or released."""
+    _, st = _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    _cr_many(7)
+    plan = st.claim_critique_in_run("sess-1", "PLAN_REVIEW", 600, 9, 3600)     # 7 done + 0 running < 9
+    code = st.claim_critique_in_run("sess-1", "CODE_REVIEW", 600, 9, 3600)     # 7 + 1 < 9
+    assert plan and code
+    out = _crd("draft.md", "v7")                                           # 7 + 2 running: no room
+    assert out["reason"] == "critique_in_progress" and len(rv.calls) == 7, out
+    st.release_critique("sess-1", "CODE_REVIEW", code)
+    assert _crd("draft.md", "v7")["round"] == 8                            # 7 + 1 running < 9: runs
+    assert _crd("draft.md", "v8")["reason"] == "critique_in_progress"      # 8 + 1 running: no room
+    st.record_critique("sess-1", "PLAN_REVIEW", "must-fix", ["plan"], findings=CR_F1, claim=plan)   # the 9th
+    st.release_critique("sess-1", "PLAN_REVIEW", plan)
+    out = _crd("draft.md", "v8")
+    assert out["reason"] == "critique_run_cap" and out["open_findings"] == CR_F1 and len(rv.calls) == 8, out
+
+
+def test_critique_run_limit_exactly_one_overlapping_round_hands_off(tmp_path, monkeypatch):
+    """Two critiques of different stages overlap at 7 rounds: the count comes from each round's own write, so only
+    the 9th sees the limit (codex r1); and a recorded round gives its place under the limit back at once."""
+    _, st = _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    _cr_many(7)
+    a = st.claim_critique_in_run("sess-1", "PLAN_REVIEW", 600, 9, 3600)
+    b = st.claim_critique_in_run("sess-1", "CODE_REVIEW", 600, 9, 3600)
+    assert a and b and st.claim_critique_in_run("sess-1", "X_REVIEW", 600, 9, 3600) is None   # 7 + 2 running
+    assert st.record_critique("sess-1", "PLAN_REVIEW", "must-fix", ["p"], findings=CR_F1, claim=a,
+                              artifacts=[{"name": "p", "content": "p"}], run_window_s=3600) == 8
+    assert st.record_critique("sess-1", "CODE_REVIEW", "must-fix", ["c"], findings=CR_F2, claim=b,
+                              artifacts=[{"name": "c", "content": "c"}], run_window_s=3600) == 9
+    assert st.claim_critique("sess-1", "PLAN_REVIEW", 600)                 # the recorded rounds left their claims
+    n, findings, draft = st.critique_run_handoff("sess-1", 3600)
+    assert (n, findings, draft) == (9, CR_F2, [{"name": "c", "content": "c"}])
+    assert st.record_critique("sess-1", "OUTPUT_REVIEW", "approve", ["x"], findings=[], run_window_s=3600) == 9
+
+
+def test_critique_run_limit_stops_a_gh_pr_write_the_open_gate_allowed(tmp_path, monkeypatch):
+    """A run whose OUTPUT_REVIEW approved, then reached the limit in another stage: a `gh pr` write that the
+    critique gate lets through is refused for the run (codex r3)."""
+    manager, _ = _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    _Reviewer(monkeypatch, _cr_approve())
+    assert _cr()["verdict"] == "approve"
+    _Reviewer(monkeypatch, _cr_must_fix(stage="CODE_REVIEW"))
+    assert _cr_many(9, stage="CODE_REVIEW")[-1]["run_cap_reached"] is True
+    create = ("terminal", {"command": "gh pr create --title t --body-file body.md"})
+    out = _gate(manager, *create)
+    assert _act(out) == "block" and CR_STOPPED in _msg(out), out
+    assert CR_STOPPED not in _msg(_gate(manager, *create, session_id="sess-9"))
+
+
+def test_critique_run_limit_a_stalled_claim_keeps_its_place_with_room(tmp_path, monkeypatch):
+    """Under the limit a claim of one stage never drops a stalled claim of another, as before; its holder may still
+    record (codex r3). Only when stale claims alone keep a claim out are they dropped."""
+    _, st = _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    _cr_many(1)
+    import time as _time
+    t0 = _time.time()
+    plan = st.claim_critique_in_run("sess-1", "PLAN_REVIEW", 600, 9, 86400)
+    monkeypatch.setattr(st.time, "time", lambda: t0 + 3000)               # the plan claim is stale now
+    code = st.claim_critique_in_run("sess-1", "CODE_REVIEW", 600, 9, 86400)   # 1 done + 1 running < 9: room
+    assert plan and code
+    st.record_critique("sess-1", "PLAN_REVIEW", "approve", ["p"], findings=[], claim=plan)   # not ClaimLost
+    st.release_critique("sess-1", "CODE_REVIEW", code)
+    _cr_many(6)                                                            # 7 done
+    old = st.claim_critique_in_run("sess-1", "PLAN_REVIEW", 600, 9, 86400)
+    busy = st.claim_critique_in_run("sess-1", "CODE_REVIEW", 600, 9, 86400)
+    assert old and busy                                                    # 7 + 0, then 7 + 1: room
+    monkeypatch.setattr(st.time, "time", lambda: t0 + 6000)               # both stale now
+    assert st.claim_critique_in_run("sess-1", "X_REVIEW", 600, 9, 86400)   # they alone kept it out: dropped
+    with pytest.raises(st.ClaimLost):
+        st.record_critique("sess-1", "PLAN_REVIEW", "must-fix", ["p"], findings=CR_F1, claim=old)
+
+
+def test_critique_run_limit_an_abandoned_claim_holds_no_place(tmp_path, monkeypatch):
+    _, st = _cr_load(tmp_path, monkeypatch, critique_max_rounds=10)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    _cr_many(8)
+    dead = st.claim_critique_in_run("sess-1", "PLAN_REVIEW", 600, 9, 3600)
+    assert dead and _crd("draft.md", "v8")["reason"] == "critique_in_progress"
+    import time as _time
+    later = _time.time() + 3000                                            # past the stale time, inside the window
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _crd("draft.md", "v8")["run_cap_reached"] is True and len(rv.calls) == 9
+    with pytest.raises(st.ClaimLost):                                      # the dead holder cannot add a 10th
+        st.record_critique("sess-1", "PLAN_REVIEW", "must-fix", ["plan"], findings=CR_F1, claim=dead)
+    assert st.critique_run_rounds("sess-1", 3600) == 9
+
+
+def test_critique_run_limit_old_rounds_fall_out_of_the_window(tmp_path, monkeypatch):
+    _, st = _cr_load(tmp_path, monkeypatch)
+    _cr_run(monkeypatch)
+    assert _crd("fresh.md", "v1")["reason"] == "critique_run_cap"
+    import time as _time
+    later = _time.time() + 25 * 3600
+    monkeypatch.setattr(st.time, "time", lambda: later)
+    assert _crd("fresh.md", "v1")["round"] == 1

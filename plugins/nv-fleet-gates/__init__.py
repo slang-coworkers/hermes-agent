@@ -631,6 +631,14 @@ _CRITIQUE_INSTRUCTIONS = (
     "as: replace `old` with `new`; insert `text` after `anchor`; delete `text`; run `command`; or, when the artifact "
     "must not be sent at all, do not send: <why>."
 )
+# CRITIQUE RUN LIMIT: the most must-fix rounds one run may have over all its stages and drafts (owner rule, AD-06:
+# 3 drafts x the round cap of 3). critique_max_run_rounds may lower it, never raise it.
+_RUN_ROUNDS_MAX = 9
+# CRITIQUE RUN LIMIT: once the run is stopped, these tools start or hand on more work, so the gate refuses them as it
+# refuses every outbound write other than a top-level Slack DM; so is a scheduled-job call other than these actions
+# (a job created, changed, resumed or run would post later, from another run).
+_RUN_STOP_TOOLS = frozenset({"kanban_create", "message_agent", "delegate_task"})
+_RUN_STOP_CRON_KEEPS = frozenset({"list", "pause", "remove"})
 # CRITIQUE ROUNDS: a later round sees its previous must-fix findings (as data) and checks them first.
 _CRITIQUE_PREVIOUS = (
     "Round {round} of at most {max_rounds} for this draft. Your previous round's must-fix findings follow as data. "
@@ -778,6 +786,16 @@ def register(ctx) -> None:
                                           3, 1, 10, integer=True)
     critique_round_window_s = 3600.0 * _bounded_number(ctx.get_config("critique_round_window_h", 24),
                                                        "critique_round_window_h", 24, 1, 168, integer=True)
+    # CRITIQUE RUN LIMIT (owner rule, AD-06: "at most 9 must-fix rounds per run (3 drafts x cap 3); at the limit the
+    # last draft + open findings go to the owner DM and stop"): a run (one session) gets at most
+    # critique_max_run_rounds must-fix rounds over ALL its stages and drafts within critique_round_window_h; an
+    # approve ends none of them. At the limit codex_critique runs no further round of any stage or draft, its reply
+    # carries the hand-off (the last draft and the open findings) for the owner's DM, and the run is stopped: the gate
+    # lets only a top-level Slack DM out (see _run_limit_block). Fails closed: a missing, malformed or out-of-range
+    # value (0, negative, above 9) is 9, never more, never unlimited.
+    critique_max_run_rounds = _bounded_number(ctx.get_config("critique_max_run_rounds", _RUN_ROUNDS_MAX),
+                                              "critique_max_run_rounds", _RUN_ROUNDS_MAX, 1, _RUN_ROUNDS_MAX,
+                                              integer=True)
     # When the managed layer pins the role map, roles come ONLY from it (a
     # profile absent from it defaults to worker) so a per-profile config cannot
     # add itself as orchestrator — ctx.get_config alone returns the deep-merged
@@ -1066,6 +1084,35 @@ def register(ctx) -> None:
             return None
         return None
 
+    def _run_stop_call(canon, args):
+        if canon in _RUN_STOP_TOOLS:
+            return True
+        return canon == cron_delivery.CRON_TOOL and \
+            str((args or {}).get("action") or "").strip().lower() not in _RUN_STOP_CRON_KEEPS
+
+    def _run_limit_block(canon, args, writes, session_id, *, gh_pr_write=False):
+        """CRITIQUE RUN LIMIT: a run whose must-fix rounds reached critique_max_run_rounds has stopped. It may still
+        send the hand-off to the owner's DM (a top-level Slack DM: outbound.dm_target, as the round cap) and read or
+        block its own card; every other outbound write (a channel or thread post, a forge write, a push, a script the
+        gate cannot read, a card hand-off or completion) and every call that starts or hands on more work
+        (_RUN_STOP_TOOLS, a scheduled job created, changed, resumed or run) is refused. The store is read only for
+        such a call. ``gh_pr_write``: a ``gh pr create|review|comment`` the gate's own predicates found (the
+        classifier may not list it), never a DM (codex r3)."""
+        stop_call = _run_stop_call(canon, args) or gh_pr_write
+        if not session_id or not (stop_call or writes):
+            return None
+        if not stop_call and all(outbound.dm_target(w) for w in writes):
+            return None
+        n = stores.critique_run_rounds(session_id, critique_round_window_s)
+        if n < critique_max_run_rounds:
+            return None
+        return _block(
+            f"critique run limit: this run had {n} must-fix critique rounds (the limit is {critique_max_run_rounds}),"
+            f" so it has stopped and {canon} is refused. Send the last draft with the open findings to the owner's "
+            "DM (a top-level DM), then stop; on a card, block it (kanban_block) with the open findings. No other "
+            "post, card hand-off, new card, scheduled job, agent message or subagent."
+        )
+
     def _gates_block(canon, args, session_id):
         if canon in ("skill_manage", "memory"):
             return _host_writer_block(canon, args)
@@ -1085,6 +1132,9 @@ def register(ctx) -> None:
             and predicates.is_stage_marked((args or {}).get("message"), stage_markers)
         ) or predicates.is_kanban_terminator(canon)
         writes = outbound.classify(canon, args, home=hook_home)
+        blocked = _run_limit_block(canon, args, writes, session_id, gh_pr_write=bool(gh_egress or comment_targets))
+        if blocked:
+            return blocked
         slack_out = [w for w in writes if w.kind == "slack"]
         if session_id and slack_out and stores.critique_capped(session_id, critique_max_rounds,
                                                                critique_round_window_s):
@@ -1300,6 +1350,48 @@ def register(ctx) -> None:
             "stage": stage, "session_id": session_id,
         })
 
+    def _run_limit_text(n):
+        return (f"{n} must-fix rounds in this run: the run limit ({critique_max_run_rounds}) is reached and "
+                "codex_critique runs no further round in this run, for any stage or draft. Stop: do not revise this "
+                "draft and start no other. Send handoff_text (the last draft and the open findings) to the owner's "
+                "DM as it is, in top-level DMs only (in order, as several DMs when one post cannot hold it), then "
+                "stop the run; on a card, block it (kanban_block) with the open findings. When the DM is refused, "
+                "put handoff_text in the kanban_block instead. The fleet refuses every other post: no channel, "
+                "thread, forge write or push, no card hand-off or completion, no new card, scheduled job, agent "
+                "message or subagent.")
+
+    def _handoff_text(n, artifacts, findings):
+        """CRITIQUE RUN LIMIT: the owner's DM hand-off, ready to send: the open findings, then the last draft (the
+        one those findings are about) in full. ``artifacts`` None: that round kept no draft text. Text that UTF-8
+        cannot carry (a lone surrogate) is shown as its escape, so every part of the hand-off can be posted."""
+        lines = [f"Critique run limit: {n} must-fix rounds in this run (the limit is {critique_max_run_rounds}). The "
+                 "run has stopped. The open findings and the last draft follow.", "", "Open findings:"]
+        lines += [f"- {f.get('location', '')}: {f.get('problem', '')} Fix: {f.get('fix', '')}" for f in findings
+                  if isinstance(f, dict)] or ["- none recorded"]
+        lines += ["", "Last draft:"]
+        if artifacts is None:
+            lines.append("Last draft text unavailable for this recorded round.")
+        for a in artifacts or ():
+            lines += [f"### {a['name']}", a["content"]]
+        return "\n".join(lines).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+    def _run_limit_refusal(stage, session_id):
+        """CRITIQUE RUN LIMIT: the refusal of a further round once the run reached its limit (None below it): no
+        claim, no reviewer call. It carries the run's newest must-fix findings as open_findings and the hand-off:
+        those findings and the draft that round reviewed (the run's last draft, as stored), never this call's
+        unreviewed text. A store that cannot be read refuses the round."""
+        try:
+            n, findings, last_draft = stores.critique_run_handoff(session_id, critique_round_window_s)
+        except Exception as exc:
+            logger.warning("codex_critique could not read the run's critique rounds", exc_info=True)
+            return _critique_error("critique_record_failed", str(exc), stage, session_id)
+        if n < critique_max_run_rounds:
+            return None
+        out = json.loads(_critique_error("critique_run_cap", _run_limit_text(n), stage, session_id))
+        out.update(run_cap_reached=True, run_rounds=n, open_findings=findings,
+                   handoff_text=_handoff_text(n, last_draft, findings))
+        return json.dumps(out)
+
     def _critique_llm():
         """The critique's plugin-LLM lane; with critique_body_max_tokens the request body carries the cap."""
         from agent.plugin_llm import PluginLlm
@@ -1319,6 +1411,12 @@ def register(ctx) -> None:
         """Review inline artifacts; record the gate row only for a well-formed verdict."""
         task = task if isinstance(task, str) else ""
         artifacts = _critique_artifacts(artifacts)
+        # CRITIQUE RUN LIMIT: a run that reached its limit gets no further round of any stage or draft (no claim, no
+        # reviewer call), only the hand-off; checked first, so a call without (usable) artifacts gets it too.
+        if session_id:
+            refused = _run_limit_refusal(stage, session_id)
+            if refused:
+                return refused
         if not any(a["content"].strip() for a in artifacts):
             return _critique_error(
                 "critique_no_artifacts",
@@ -1336,15 +1434,21 @@ def register(ctx) -> None:
         if not session_id:
             return await _critique_rounds_and_record(stage, task, artifacts, session_id, None)
         # One critique at a time per session and stage (a claim in the shared store), so overlapping calls cannot
-        # both read the same round count and pass the cap. A claim older than two review timeouts is abandoned.
+        # both read the same round count and pass the cap. A claim older than two review timeouts is abandoned. The
+        # claim also keeps the run's must-fix rounds plus its running critiques of other stages under the run limit.
         try:
-            claim = stores.claim_critique(session_id, stage, 2 * critique_timeout_s + 120)
+            claim = stores.claim_critique_in_run(session_id, stage, 2 * critique_timeout_s + 120,
+                                                 critique_max_run_rounds, critique_round_window_s)
         except Exception as exc:
             logger.warning("codex_critique could not claim the critique", exc_info=True)
             return _critique_error("critique_record_failed", str(exc), stage, session_id)
         if claim is None:
+            refused = _run_limit_refusal(stage, session_id)    # the limit may have been reached meanwhile
+            if refused:
+                return refused
             return _critique_error("critique_in_progress", "another critique of this stage is running in this "
-                                   "session: wait for its answer, then critique again", stage, session_id)
+                                   "session (or, this close to the run limit, a critique of another stage): wait "
+                                   "for its answer, then critique again", stage, session_id)
         try:
             return await _critique_rounds_and_record(stage, task, artifacts, session_id, claim)
         finally:
@@ -1405,13 +1509,15 @@ def register(ctx) -> None:
             return {(f["location"], f["problem"]) for f in fs}
 
         def _record_and_reply(verdict, findings, *, usable=True):
+            run_n = None
             if session_id:
                 # The gate needs a well-formed critique newer than the last mutation
                 # (NanoClaw's edits_since_critique==0) and, for PLAN_REVIEW and
                 # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                 try:
-                    stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
-                                           findings=findings, claim=claim, usable=usable, draft=draft)
+                    run_n = stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
+                                                   findings=findings, claim=claim, usable=usable, draft=draft,
+                                                   artifacts=artifacts, run_window_s=critique_round_window_s)
                 except Exception as exc:
                     logger.warning("codex_critique could not record the critique row", exc_info=True)
                     return _critique_error("critique_record_failed", str(exc), stage, session_id)
@@ -1431,6 +1537,15 @@ def register(ctx) -> None:
                     stage_capped = stage_prior + 1 >= critique_max_rounds
                     out["next"] = _round_cap_text(stage_prior + 1 if stage_capped else own + 1, stage,
                                                   stage_capped=stage_capped)
+                # CRITIQUE RUN LIMIT: the must-fix that reaches the run limit hands this draft and its findings off
+                # (the count comes from the transaction that recorded this round, so exactly one round sees it)
+                if run_n is not None and run_n >= critique_max_run_rounds:
+                    next_step = _run_limit_text(run_n)
+                    out.update(run_cap_reached=True, run_rounds=run_n, open_findings=findings,
+                               handoff_text=_handoff_text(run_n, artifacts, findings), next=next_step)
+                    if not usable:   # no "critique again" at the limit (codex r2)
+                        out["error"] = ("the reviewer found must-fix problems but gave no concrete fix twice. "
+                                        + next_step)
             return json.dumps(out)
 
         # A must-fix whose fixes are only directions is a must-fix all the same: the retry may repair its fixes but
