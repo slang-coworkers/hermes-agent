@@ -45,7 +45,6 @@ tests/plugins/test_nv_delivery_redrive*.py
 tests/plugins/test_nv_workflow_modes*.py
 tests/plugins/test_podman_onecli*.py
 tests/plugins/test_nv_fleet_gates_acceptance.py
-tests/plugins/test_nv_fleet_gates_critique_rounds.py
 tests/plugins/test_nv_fleet_gates_iso_f10a_acceptance.py
 tests/plugins/test_nv_fleet_gates_learnings.py
 tests/plugins/test_nv_fleet_gates_lifecycle.py
