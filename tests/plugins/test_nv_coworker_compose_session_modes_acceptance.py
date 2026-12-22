@@ -30,7 +30,7 @@ import hermes_yaml as yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_KEY = "nv-coworker-compose"
 PLUGIN_SRC = REPO_ROOT / "plugins" / PLUGIN_KEY
-DOC_PAGE = REPO_ROOT / "website" / "docs" / "user-guide" / "fleet-session-modes.md"
+DOC_PAGE = REPO_ROOT / "apps" / "docs" / "content" / "en" / "user-guide" / "fleet-session-modes.md"
 
 # mode -> the (group_sessions_per_user, thread_sessions_per_user) the render must emit.
 _MODE_FLAGS = {

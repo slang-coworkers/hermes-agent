@@ -187,7 +187,7 @@ def test_ac_loop_f36_a_4():
 # Doc page shipped by this plugin; the ## Equivalence section is absent on base,
 # so the content assertions below fail there and pass once it exists (own-diff
 # negative control). Reading the doc here tests the doc artifact, not core logic.
-_DOC = _REPO / "website" / "docs" / "developer-guide" / "plugins" / "nv-workflow-modes.md"
+_DOC = _REPO / "apps" / "docs" / "content" / "en" / "developer-guide" / "plugins" / "nv-workflow-modes.md"
 _EQUIV_HEADING = "## Equivalence (NanoClaw plan-modes + /implement, mapped)"
 
 

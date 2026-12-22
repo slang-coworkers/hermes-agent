@@ -3919,7 +3919,7 @@ def _render_engage(config: dict[str, Any]) -> None:
     ``engage`` pseudo-key. Deterministic (canonical reset + alias strip), fail-closed
     for unsupported platform/mode combinations, and never emits an unrestricting
     (blanket-forward) gate. Registers no routing hook — engagement stays per-profile
-    adapter config. See website/docs/user-guide/fleet-engage-modes.md."""
+    adapter config. See apps/docs/content/en/user-guide/fleet-engage-modes.md."""
     engage = config.pop("engage", None)
     if engage is None:
         return

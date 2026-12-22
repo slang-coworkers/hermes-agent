@@ -8,7 +8,7 @@ then mints ``/plan-investigate``, ``/plan-review``, ``/plan-research`` and
 ``/implement`` and seeds a turn with each body (the mode is fixed by the slug;
 the user's trailing text becomes the skill ``user_instruction``). Stock ``/plan``
 and ``/review`` are the pre-existing, non-equivalent surface and are untouched.
-See website/docs/developer-guide/plugins/nv-workflow-modes.md.
+See apps/docs/content/en/developer-guide/plugins/nv-workflow-modes.md.
 """
 
 from __future__ import annotations
