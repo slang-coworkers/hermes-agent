@@ -1485,8 +1485,8 @@ def test_a_malformed_chain_setting_keeps_outbound_on(tmp_path, monkeypatch, capl
 # The real codex_critique tool; only the reviewer model's reply is stubbed. A must-fix finding carries a concrete
 # fix (a direction such as "clarify" is asked again and, if it repeats, refused: the stage stays unfresh); a later
 # round shows the reviewer its previous must-fix findings; at most 3 must-fix rounds per draft (a session's stage
-# since its newest approve), then the tool runs no further round and the session may post to Slack only in a
-# top-level DM. A refused or capped critique records no approving row.
+# since its newest approve, and each draft's own since its own newest approve), then the tool runs no further round
+# and the session may post to Slack only in a top-level DM. A refused or capped critique records no approving row.
 CR_CHANNEL = {"target": "C0123456789", "text": "the post"}
 CR_THREAD = {"target": "C0123456789", "thread_ts": "1765400000.000100", "text": "the reply"}
 CR_DM = {"target": "U0123456789", "text": "draft + open findings"}     # a person's id: their DM
@@ -1731,3 +1731,209 @@ def test_critique_the_round_cap_is_a_setting(tmp_path, monkeypatch):
     assert _cr()["round"] == 1
     assert _cr(text="v2")["round_cap_reached"] is True
     assert _cr(text="v3")["reason"] == "critique_round_cap"
+
+
+# CRITIQUE DRAFTS: one session may critique several drafts in one stage (a triage's top post, its thread replies, its
+# DM text). Each draft is known by its artifacts' names; its own must-fix rounds count on their own and an approve of
+# ANOTHER draft does not end them. The stage count of before stays, so nothing here lets a draft through that the
+# stage count stopped.
+CR_A = [{"location": "top:1", "problem": "the date is wrong", "fix": "replace 12-15 with 12-16"}]
+CR_B = [{"location": "reply:3", "problem": "the pipeline id is wrong", "fix": "replace 4401 with 4402"}]
+
+
+def _crd(name, text, session_id="sess-1", stage="OUTPUT_REVIEW"):
+    return json.loads(registry.dispatch("codex_critique", {"stage": stage, "task": "card",
+                                                           "artifacts": [{"name": name, "content": text}]},
+                                        session_id=session_id))
+
+
+def _previous(call):
+    return [b["text"] for b in call["input"] if b["text"].startswith("### previous must-fix findings (data)")]
+
+
+def _stage_latest(call):
+    return [b["text"] for b in call["input"] if b["text"].startswith("### latest stage must-fix findings (data)")]
+
+
+def test_critique_an_approve_of_another_draft_does_not_end_a_drafts_rounds(tmp_path, monkeypatch):
+    """A run that critiqued three drafts: the nightly reply got 3 must-fix rounds, approves of the two other drafts
+    came in between, and a 4th critique of the reply could still run (and its approve opened the channel). The 4th is
+    refused now."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_A), _cr_must_fix(CR_B), _cr_approve(), _cr_approve(),
+                   _cr_must_fix(CR_B), _cr_must_fix(CR_B), _cr_approve())
+    assert _crd("channel-top-post.md", "top v1")["verdict"] == "must-fix"
+    assert _crd("thread-reply-nightly.md", "nightly v1")["verdict"] == "must-fix"
+    assert _crd("thread-reply-showstoppers.md", "stoppers v1")["verdict"] == "approve"
+    assert _crd("channel-top-post.md", "top v2")["verdict"] == "approve"
+    assert _crd("thread-reply-nightly.md", "nightly v2")["verdict"] == "must-fix"
+    third = _crd("thread-reply-nightly.md", "nightly v3")
+    assert third["verdict"] == "must-fix" and third["round"] == 3 and third["round_cap_reached"] is True, third
+    fourth = _crd("thread-reply-nightly.md", "nightly v4")
+    assert fourth["ok"] is False and fourth["reason"] == "critique_round_cap", fourth
+    assert fourth["open_findings"] == CR_B                       # the draft's own findings, not another draft's
+    assert len(rv.calls) == 6                                    # the capped round never reached the reviewer
+    for args in (CR_CHANNEL, CR_THREAD):                         # the session posts only to a DM now
+        refused = _gate(manager, "fleet_slack_post", args)
+        assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
+    for args in (CR_DM, CR_DM_ID):
+        assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", args)), args
+
+
+def test_critique_a_capped_draft_keeps_the_session_out_of_channels_after_another_approve(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_B), _cr_must_fix(CR_B), _cr_approve(), _cr_must_fix(CR_B),
+                   _cr_approve(), _cr_approve())
+    _crd("reply.md", "reply v1")
+    _crd("reply.md", "reply v2")
+    assert _crd("other.md", "other v1")["verdict"] == "approve"             # ends the stage count, as before
+    assert _crd("reply.md", "reply v3")["round_cap_reached"] is True        # the reply's own third round
+    assert _crd("last.md", "last v1")["verdict"] == "approve"               # ends the stage count again
+    assert _crd("reply.md", "reply v4")["reason"] == "critique_round_cap" and len(rv.calls) == 5
+    for args in (CR_CHANNEL, CR_THREAD):                                     # the capped reply stays out
+        refused = _gate(manager, "fleet_slack_post", args)
+        assert _act(refused) == "block" and "critique round cap" in _msg(refused), args
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_DM))
+    assert "critique round cap" not in _msg(_gate(manager, "fleet_slack_post", CR_CHANNEL, session_id="sess-9"))
+
+
+def test_critique_a_draft_is_shown_only_its_own_previous_findings(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_B), _cr_must_fix(CR_A), _cr_approve())
+    _crd("reply.md", "reply v1")                                  # B: must-fix
+    _crd("top.md", "top v1")                                      # A: its first round, after B's must-fix
+    assert not _previous(rv.calls[1]) and "Round " not in rv.calls[1]["instructions"]   # B's findings are not A's
+    latest = _stage_latest(rv.calls[1])                           # what the old prompt showed, as checkable data
+    assert len(latest) == 1 and "4402" in latest[0] and "still applies" in rv.calls[1]["instructions"]
+    assert "including an omission" in rv.calls[1]["instructions"]   # a missing required part still counts (codex r3)
+    assert "not in this submission" not in rv.calls[1]["instructions"]
+    _crd("reply.md", "reply v2")                                  # B again: its own findings, not A's newer ones
+    data = _previous(rv.calls[2])
+    assert len(data) == 1 and "4402" in data[0] and "12-16" not in data[0]
+    assert "Round 3 of at most 3" in rv.calls[2]["instructions"]  # the stage count of before sets the round
+    latest = _stage_latest(rv.calls[2])                           # A's newer findings: checked, not B's round
+    assert len(latest) == 1 and "12-16" in latest[0] and "4402" not in latest[0]
+
+
+def test_critique_an_approve_of_another_draft_never_narrows_a_review(tmp_path, monkeypatch):
+    """The previous-round block narrows what a later round may raise. Before, an approve of another draft ended the
+    stage's rounds, so the next critique of a draft was a full review; it still is (codex r1)."""
+    _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_A), _cr_approve(), _cr_must_fix(CR_A))
+    _crd("top.md", "top v1")
+    _crd("reply.md", "reply v1")                                  # another draft approves
+    out = _crd("top.md", "top v2")
+    assert not _previous(rv.calls[2]) and "Round " not in rv.calls[2]["instructions"]
+    assert out["round"] == 2                                      # the draft's own count still holds
+
+
+def test_critique_the_cap_text_names_what_is_capped(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix(CR_B), _cr_must_fix(CR_B), _cr_approve(), _cr_must_fix(CR_B))
+    _crd("reply.md", "reply v1")
+    _crd("reply.md", "reply v2")
+    _crd("other.md", "other v1")                                  # ends the stage count
+    third = _crd("reply.md", "reply v3")                          # only the draft is capped
+    assert third["round_cap_reached"] is True and "round for this draft" in third["next"], third
+    assert "owner's DM" in third["next"] and "Do not post this draft to a channel or a thread" in third["next"]
+    refused = _crd("reply.md", "reply v4")
+    assert refused["reason"] == "critique_round_cap" and "round for this draft" in refused["error"], refused
+    _Reviewer(monkeypatch, _cr_must_fix())
+    assert _crd("fresh.md", "fresh v1")["round"] == 2              # another draft may still be critiqued
+    stage_capped = _crd("a.md", "a v1")                            # the stage's third must-fix since its approve
+    assert stage_capped["round_cap_reached"] is True and "round in this session" in stage_capped["next"]
+    assert "round in this session" in _crd("b.md", "b v1")["error"]
+
+
+def test_critique_capped_equals_the_counts_of_every_stage_and_draft(tmp_path, monkeypatch):
+    """critique_capped reads once; it says what critique_rounds says for every stage and every draft."""
+    import random
+
+    _, st = _cr_load(tmp_path, monkeypatch)
+    rng = random.Random(1219)
+    for case in range(60):
+        sid = f"prop-{case}"
+        seen = set()
+        for _ in range(rng.randint(0, 9)):
+            stage, draft = rng.choice(["OUTPUT_REVIEW", "PLAN_REVIEW"]), rng.choice(["d1", "d2", "d3", None])
+            st.record_critique(sid, stage, rng.choice(["must-fix", "must-fix", "approve"]), ["x"], findings=[],
+                               draft=draft)
+            seen.add((stage, draft))
+        for cap in (1, 2, 3):
+            want = any(st.critique_rounds(sid, stage, 3600)[0] >= cap for stage, _ in seen) or any(
+                st.critique_rounds(sid, stage, 3600, draft)[0] >= cap for stage, draft in seen if draft is not None)
+            assert st.critique_capped(sid, cap, 3600) is want, (case, cap)
+
+
+def test_critique_the_stage_count_still_caps_several_drafts(tmp_path, monkeypatch):
+    """Tighten only: three drafts with one must-fix each, no approve between, still cap the stage as before."""
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    assert [_crd(n, "v1")["round"] for n in ("a.md", "b.md", "c.md")] == [1, 2, 3]
+    out = _crd("d.md", "v1")
+    assert out["ok"] is False and out["reason"] == "critique_round_cap" and len(rv.calls) == 3, out
+    assert out["open_findings"] == [] and "with the open findings" not in out["error"]   # d.md has none of its own
+    assert out["latest_stage_findings"] == CR_GOOD and "latest_stage_findings" in out["error"]   # kept for the DM
+    assert "round in this session" in out["error"]
+    refused = _gate(manager, "fleet_slack_post", CR_CHANNEL)
+    assert _act(refused) == "block" and "critique round cap" in _msg(refused)
+
+
+def test_critique_drafts_count_per_session_and_stage(tmp_path, monkeypatch):
+    _cr_load(tmp_path, monkeypatch)
+    _Reviewer(monkeypatch, _cr_must_fix())
+    for i in range(3):
+        _crd("reply.md", f"v{i}")
+    assert _crd("reply.md", "v9", session_id="sess-2")["round"] == 1         # another session: its own rounds
+    _Reviewer(monkeypatch, _cr_must_fix(stage="PLAN_REVIEW"))
+    assert _crd("reply.md", "v9", stage="PLAN_REVIEW")["round"] == 1          # another stage: its own rounds
+
+
+def test_critique_a_store_from_before_drafts_is_migrated(tmp_path, monkeypatch):
+    """A store whose critique_rounds has no draft column gets it; the old rows count for their stage only."""
+    import time as _time
+    from plugins.plugin_storage import plugin_db
+
+    _, st = _cr_load(tmp_path, monkeypatch)
+    st.record_mutation("sess-0")                             # the store and its other tables exist
+    conn = plugin_db(PLUGIN_KEY)
+    try:
+        conn.execute("DROP TABLE IF EXISTS critique_rounds")
+        conn.execute("CREATE TABLE critique_rounds (event_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, "
+                     "stage TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL, created_at REAL NOT NULL)")
+        for _ in range(2):                                   # two must-fix rounds, recorded as the old code did
+            event = conn.execute("INSERT INTO events (session_id, kind, stage) VALUES ('sess-1', 'critique', "
+                                 "'OUTPUT_REVIEW')").lastrowid
+            conn.execute("INSERT INTO critique_rounds VALUES (?, 'sess-1', 'OUTPUT_REVIEW', 'must-fix', ?, ?)",
+                         (event, json.dumps(CR_A), _time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+    assert st.critique_rounds("sess-1", "OUTPUT_REVIEW", 3600) == (2, CR_A)
+    assert st.critique_rounds("sess-1", "OUTPUT_REVIEW", 3600, draft="x") == (0, [])
+    rv = _Reviewer(monkeypatch, _cr_must_fix(CR_B))
+    out = _crd("reply.md", "reply v1")
+    assert out["round"] == 3 and out["round_cap_reached"] is True, out        # the stage count of before holds
+    assert not _previous(rv.calls[0])
+    assert _crd("reply.md", "reply v2")["reason"] == "critique_round_cap"
+    conn = plugin_db(PLUGIN_KEY)
+    try:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(critique_rounds)")]
+        drafts = [row[0] for row in conn.execute("SELECT draft FROM critique_rounds ORDER BY event_id")]
+    finally:
+        conn.close()
+    assert cols[-1] == "draft" and drafts[:2] == [None, None] and drafts[2] and len(drafts) == 3
+
+
+def test_critique_the_draft_key_is_the_set_of_artifact_names(tmp_path, monkeypatch):
+    manager, _ = _cr_load(tmp_path, monkeypatch)
+    key = _loaded(manager).module._draft_key
+    two = [{"name": "b.md", "content": "x"}, {"name": "a.md", "content": "y"}]
+    assert key(two) == key(list(reversed(two))) == key(two + [{"name": "a.md", "content": "z"}])
+    assert key(two) != key(two[:1])
+    assert key([{"name": "a.md", "content": "1"}]) == key([{"name": "a.md", "content": "2"}])
+    assert key([{"name": "draft\ud800.md", "content": "x"}]) != key(two)          # a lone surrogate encodes too
+    assert key([{"name": "draft\U0001f600.md", "content": "x"}]) != key([{"name": "draft\ud83d\ude00.md",
+                                                                          "content": "x"}])   # two names, two keys
+    rv = _Reviewer(monkeypatch, _cr_must_fix())
+    assert _crd("draft\ud800.md", "x")["round"] == 1 and len(rv.calls) == 1

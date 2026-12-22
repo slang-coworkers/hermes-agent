@@ -676,6 +676,19 @@ def _critique_artifacts(raw) -> list:
     return out
 
 
+def _draft_key(artifacts) -> str:
+    """CRITIQUE DRAFTS: which draft of a stage a critique is about: a digest of its artifacts' names (sorted, each
+    once). A run that critiques several drafts in one stage (a triage's top post, its thread replies, its DM text)
+    keeps their rounds apart; the rounds of one draft go on under the same names. The digest keeps the store row
+    short whatever the names are."""
+    import hashlib
+
+    names = sorted({str(a.get("name") or "") for a in artifacts if isinstance(a, dict)})
+    # UTF-8 with surrogatepass: any str encodes (a lone surrogate too) and two different names never give the same
+    # bytes (ASCII escapes would give an astral character and its surrogate pair the same bytes)
+    return hashlib.sha256(json.dumps(names, ensure_ascii=False).encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _validate_critique(parsed, stage, *, concrete=True):
     """``(verdict, findings)`` for a well-formed reply to ``stage``, else None. ``concrete``: a must-fix finding whose
     fix is only a direction makes the reply unusable too."""
@@ -760,7 +773,9 @@ def register(ctx) -> None:
     # CRITIQUE ROUNDS (owner 11 Dec: "critique should also provide solution - so we don't have more than 3 rounds"):
     # at most critique_max_rounds must-fix rounds for one draft (a session's stage, since its newest approve, within
     # critique_round_window_h); then codex_critique runs no further round and the session's Slack posts may go only
-    # to a DM (the owner's), never to a channel or a thread.
+    # to a DM (the owner's), never to a channel or a thread. CRITIQUE DRAFTS: a session that critiques several drafts
+    # in one stage (a triage's top post, its thread replies, its DM text) also counts each draft's own rounds (the
+    # draft key: its artifacts' names), and an approve of another draft does not end them; the stage count stays.
     critique_max_rounds = _bounded_number(ctx.get_config("critique_max_rounds", 3), "critique_max_rounds",
                                           3, 1, 10, integer=True)
     critique_round_window_s = 3600.0 * _bounded_number(ctx.get_config("critique_round_window_h", 24),
@@ -1272,11 +1287,14 @@ def register(ctx) -> None:
             logger.warning("nv-fleet-gates conversation origin record failed", exc_info=True)
 
     # --- codex_critique tool + slash alias ----------------------------------
-    def _round_cap_text(n, stage):
-        return (f"{n} must-fix rounds on this draft: the round cap ({critique_max_rounds}) is reached and "
-                f"codex_critique runs no further {stage} round in this session. Stop revising. Do not post this "
-                "draft to a channel or a thread (the fleet refuses it). Send the draft with the open findings to the "
-                "owner's DM, or, when that is refused, block the card (kanban_block) with the open findings.")
+    def _round_cap_text(n, stage, *, stage_capped=True, has_open_findings=True):
+        count_scope, review_scope = (f"for {stage} in this session", "in this session") if stage_capped \
+            else ("on this draft", "for this draft")
+        with_findings = " with the open findings" if has_open_findings else ""
+        return (f"{n} must-fix rounds {count_scope}: the round cap ({critique_max_rounds}) is reached and "
+                f"codex_critique runs no further {stage} round {review_scope}. Stop revising. Do not post this "
+                f"draft to a channel or a thread (the fleet refuses it). Send the draft{with_findings} to the "
+                f"owner's DM, or, when that is refused, block the card (kanban_block){with_findings}.")
 
     def _critique_error(reason, error, stage, session_id):
         return json.dumps({
@@ -1338,24 +1356,50 @@ def register(ctx) -> None:
                 logger.warning("codex_critique could not release its claim", exc_info=True)
 
     async def _critique_rounds_and_record(stage, task, artifacts, session_id, claim):
-        prior, open_findings = 0, []
+        # CRITIQUE DRAFTS: the stage's must-fix rounds since its newest approve (as before) and this draft's own
+        # since ITS newest approve, from one read. The cap and the round number take the larger. The previous-round
+        # block (which narrows what a later round may raise) is shown only where it was shown before (the stage has a
+        # must-fix since its newest approve) AND this draft has its own, and then with this draft's own findings:
+        # another draft's findings are not this draft's round, and an approve of another draft never turns a full
+        # review into a later-round one. The stage's newest must-fix findings, which the reviewer saw before, are
+        # still shown when they are not this draft's own, as separate data to check for what still applies.
+        draft = _draft_key(artifacts)
+        stage_prior, stage_findings, own, own_findings = 0, [], 0, []
         if session_id:
             try:
-                prior, open_findings = stores.critique_rounds(session_id, stage, critique_round_window_s)
+                stage_prior, stage_findings, own, own_findings = stores.critique_round_counts(
+                    session_id, stage, critique_round_window_s, draft)
             except Exception as exc:
                 logger.warning("codex_critique could not read the critique rounds", exc_info=True)
                 return _critique_error("critique_record_failed", str(exc), stage, session_id)
-            if prior >= critique_max_rounds:
-                out = json.loads(_critique_error("critique_round_cap", _round_cap_text(prior, stage), stage,
-                                                 session_id))
-                out["open_findings"] = open_findings
-                return json.dumps(out)
+        prior = max(stage_prior, own)
+        if session_id and prior >= critique_max_rounds:
+            stage_capped = stage_prior >= critique_max_rounds
+            out = json.loads(_critique_error(
+                "critique_round_cap",
+                _round_cap_text(stage_prior if stage_capped else own, stage, stage_capped=stage_capped,
+                                has_open_findings=bool(own_findings)), stage, session_id))
+            out["open_findings"] = own_findings
+            if stage_capped and stage_findings and stage_findings != own_findings:
+                # the owner's hand-off keeps the stage's newest findings (rows from before drafts have no draft)
+                out["latest_stage_findings"] = stage_findings
+                out["error"] += (" Also put the latest stage findings (latest_stage_findings) in the DM or the card "
+                                 "block, labelled as the stage's latest findings.")
+            return json.dumps(out)
         instructions = _CRITIQUE_INSTRUCTIONS.format(stage=stage, max_rounds=critique_max_rounds)
         blocks = [{"type": "text", "text": f"Stage: {stage}\nTask: {task}"}]
-        if prior:
+        if own and stage_prior:
             instructions += " " + _CRITIQUE_PREVIOUS.format(round=prior + 1, max_rounds=critique_max_rounds)
             blocks.append({"type": "text", "text": "### previous must-fix findings (data)\n"
-                                                   + json.dumps(open_findings, ensure_ascii=False)})
+                                                   + json.dumps(own_findings, ensure_ascii=False)})
+        if stage_prior and stage_findings and stage_findings != own_findings:
+            instructions += (" The latest must-fix findings of this stage in this session are given separately as "
+                             "data. Check each against the current task and artifacts before you decide the verdict. "
+                             "Keep every finding that still applies at must-fix weight, including an omission of "
+                             "material that the current task requires. Drop a finding only if the current submission "
+                             "resolves it or the issue is outside the current task's scope.")
+            blocks.append({"type": "text", "text": "### latest stage must-fix findings (data)\n"
+                                                   + json.dumps(stage_findings, ensure_ascii=False)})
         blocks += [{"type": "text", "text": f"### {a['name']}\n{a['content']}"} for a in artifacts]
         llm = _critique_llm()
 
@@ -1369,7 +1413,7 @@ def register(ctx) -> None:
                 # OUTPUT_REVIEW, an approving newest verdict (stores.critique_state).
                 try:
                     stores.record_critique(session_id, stage, verdict, [a["content"] for a in artifacts],
-                                           findings=findings, claim=claim, usable=usable)
+                                           findings=findings, claim=claim, usable=usable, draft=draft)
                 except Exception as exc:
                     logger.warning("codex_critique could not record the critique row", exc_info=True)
                     return _critique_error("critique_record_failed", str(exc), stage, session_id)
@@ -1386,7 +1430,9 @@ def register(ctx) -> None:
                 out["round"] = prior + 1
                 if prior + 1 >= critique_max_rounds:
                     out["round_cap_reached"] = True
-                    out["next"] = _round_cap_text(prior + 1, stage)
+                    stage_capped = stage_prior + 1 >= critique_max_rounds
+                    out["next"] = _round_cap_text(stage_prior + 1 if stage_capped else own + 1, stage,
+                                                  stage_capped=stage_capped)
             return json.dumps(out)
 
         # A must-fix whose fixes are only directions is a must-fix all the same: the retry may repair its fixes but
