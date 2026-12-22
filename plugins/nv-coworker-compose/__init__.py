@@ -617,7 +617,7 @@ def _capture_opt_in_policy(profile_home: str | Path) -> bool:
     try:
         from hermes_cli import managed_scope
         from hermes_cli.config import get_managed_system
-        from hermes_cli.env_loader import parse_dotenv_text
+        from hermes_cli.dotenv_parser import parse_dotenv_text
 
         managed_dir = managed_scope.get_managed_dir()
         # The target home's own .managed marker counts too: onboarding often runs from another home.
