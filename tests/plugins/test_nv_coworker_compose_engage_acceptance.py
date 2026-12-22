@@ -34,7 +34,7 @@ import hermes_yaml as yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_KEY = "nv-coworker-compose"
 PLUGIN_SRC = REPO_ROOT / "plugins" / PLUGIN_KEY
-DOC_PAGE = REPO_ROOT / "website" / "docs" / "user-guide" / "fleet-engage-modes.md"
+DOC_PAGE = REPO_ROOT / "apps" / "docs" / "content" / "en" / "user-guide" / "fleet-engage-modes.md"
 
 _PAT = r"\bhermes\b"
 _CHAN = "C-on"
@@ -432,7 +432,7 @@ def test_ac_rt_f02_4(loaded, tmp_path):
 
 # ── AC-RT-F02-5 ──────────────────────────────────────────────────────────────────
 def test_ac_rt_f02_5(loaded):
-    """AC-RT-F02-5: The doc page `website/docs/user-guide/fleet-engage-modes.md` carries a mapping table with one row per supported `(platform, engage mode)` naming its exact rendered Hermes key set, lists the unsupported combinations, and records: `sender_scope` is channel/chat scope only (per-user admission is RT-F01/RT-F05), that a declared `sender_scope` resets Telegram `guest_mode` and Slack `reaction_trigger_target` while the Slack `reaction_triggers` emoji surface stays out of engage-mode scope, room deliberation is A2A-F18 (not gateway fan-out), the no-router/never-blanket-forward invariant, the Discord env-precedence caveat, and that Slack mention-sticky is the native equivalent (broader than remembered-mentions), not exact NanoClaw parity."""
+    """AC-RT-F02-5: The doc page `apps/docs/content/en/user-guide/fleet-engage-modes.md` carries a mapping table with one row per supported `(platform, engage mode)` naming its exact rendered Hermes key set, lists the unsupported combinations, and records: `sender_scope` is channel/chat scope only (per-user admission is RT-F01/RT-F05), that a declared `sender_scope` resets Telegram `guest_mode` and Slack `reaction_trigger_target` while the Slack `reaction_triggers` emoji surface stays out of engage-mode scope, room deliberation is A2A-F18 (not gateway fan-out), the no-router/never-blanket-forward invariant, the Discord env-precedence caveat, and that Slack mention-sticky is the native equivalent (broader than remembered-mentions), not exact NanoClaw parity."""
     assert DOC_PAGE.is_file(), f"missing doc page {DOC_PAGE}"
     text = DOC_PAGE.read_text(encoding="utf-8")
     import re as _re
@@ -622,7 +622,7 @@ def test_render_engage_alias_strip_prunes_noncanonical_preserves_canonical(loade
             for k, v in expected.items():
                 assert pextra[k] == v, (prof, platform, k)
 
-    mpg = REPO_ROOT / "website" / "docs" / "user-guide" / "multi-profile-gateways.md"
+    mpg = REPO_ROOT / "apps" / "docs" / "content" / "en" / "user-guide" / "multi-profile-gateways.md"
     assert mpg.is_file(), f"missing {mpg}"
     assert "fleet-engage-modes.md" in mpg.read_text(encoding="utf-8"), "inbound doc link absent"
 
@@ -651,7 +651,7 @@ def test_render_engage_noncanonical_alias_with_unrelated_field_raises(loaded, tm
                     _spec_with_engage(_engage_for("slack", "mention"), alias),
                     "noncanon_unrelated")
 
-    mpg = REPO_ROOT / "website" / "docs" / "user-guide" / "multi-profile-gateways.md"
+    mpg = REPO_ROOT / "apps" / "docs" / "content" / "en" / "user-guide" / "multi-profile-gateways.md"
     assert mpg.is_file(), f"missing {mpg}"
     assert "fleet-engage-modes.md" in mpg.read_text(encoding="utf-8"), "inbound doc link absent"
 

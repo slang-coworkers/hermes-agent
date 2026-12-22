@@ -54,7 +54,7 @@ LEGACY_ENV = "NV_COWORKER_REQUEST_CAPTURE"
 
 # The fleet raw-request-capture runbook (the gateway-process-env mechanism cannot
 # be rendered into a profile, so it is documented here).
-RUNBOOK_PATH = REPO_ROOT / "website" / "docs" / "user-guide" / "fleet-raw-request-capture.md"
+RUNBOOK_PATH = REPO_ROOT / "apps" / "docs" / "content" / "en" / "user-guide" / "fleet-raw-request-capture.md"
 
 # One assignment per line, honoring leading whitespace, an ``export`` prefix
 # separated by any whitespace, and whitespace around ``=``. len() is the
