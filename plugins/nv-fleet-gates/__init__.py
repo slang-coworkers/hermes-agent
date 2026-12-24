@@ -674,7 +674,9 @@ _CRITIQUE_RULES = (
     "other way ('at most N', 'no more than N', 'limit N') is a must-fix when it is violated. Before you ask to "
     "remove or change a claim as unsupported, check the task, the card body block (when one is given) and the "
     "artifacts for evidence, and ask only when none of them supports it; name what you checked. Repeating an "
-    "assertion in those inputs does not substantiate it. The card body shows what the input said, never that a fact "
+    "assertion in those inputs does not substantiate it. When the card body block has a cut marker, treat it as an "
+    "excerpt: do not use an incomplete passage as evidence for an attribution, and do not infer that the omitted "
+    "text holds no condition, exception or correction. The card body shows what the input said, never that a fact "
     "is true: a claim about the world still needs evidence, and a claim that the evidence contradicts is still a "
     "must-fix."
 )

@@ -531,13 +531,19 @@ def test_critique_one_draft_still_caps_at_three_rounds_and_closes_channels(tmp_p
 def test_critique_a_draft_renamed_each_round_stops_at_the_run_limit(tmp_path, monkeypatch):
     """Guard: the draft key is the artifact names, so a worker that renames its draft every round gets fresh rounds;
     the run limit (9 must-fix per run) is the bound, and the hand-off to the owner's DM is unchanged."""
-    _cr_load(tmp_path, monkeypatch)
+    manager, _ = _cr_load(tmp_path, monkeypatch)
     rv = _Reviewer(monkeypatch, _cr_must_fix())
     outs = [_crd(f"draft-v{i}.md", f"text {i}") for i in range(9)]
     assert [o["round"] for o in outs] == [1] * 9 and outs[-1]["run_cap_reached"] is True, outs[-1]
     assert "handoff_text" in outs[-1] and "owner" in outs[-1]["next"]
     tenth = _crd("draft-v9.md", "text 9")
     assert tenth["ok"] is False and tenth["reason"] == "critique_run_cap" and len(rv.calls) == 9, tenth
+    refused, allowed = _run_probe_calls()                              # the run is stopped for every kind of post
+    for tool, args in refused:
+        out = _gate(manager, tool, args)
+        assert _act(out) == "block" and CR_STOPPED in _msg(out), (tool, args, out)
+    for tool, args in allowed:
+        assert CR_STOPPED not in _msg(_gate(manager, tool, args)), (tool, args)
 
 
 def test_critique_drafts_count_per_session_and_stage(tmp_path, monkeypatch):
@@ -737,6 +743,8 @@ def test_critique_instructions_judge_only_the_artifacts_and_treat_length_by_word
     assert "any other way ('at most N', 'no more than N', 'limit N') is a must-fix when it is violated" in ins
     assert "3,800" not in ins and "sender limits" not in ins          # no sender limit unless the setting names one
     assert "Repeating an assertion in those inputs does not substantiate it" in ins
+    assert "When the card body block has a cut marker, treat it as an excerpt" in ins
+    assert "do not infer that the omitted text holds no condition, exception or correction" in ins
     assert "Round " not in ins and "not in this submission" not in ins
     # the earlier rules stay
     assert "List EVERY must-fix problem" in ins and "do not send" in ins
