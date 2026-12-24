@@ -170,15 +170,17 @@ def critique_rounds(session_id: str, stage: str, window_s: float,
     rounds newer than ``window_s`` seconds; findings = the newest must-fix's findings ([] when n is 0). With ``draft``
     only that draft's rows count: its must-fix rounds since ITS newest approve (an approve of another draft of the
     stage does not end them)."""
-    stage_n, stage_findings, own_n, own_findings = critique_round_counts(session_id, stage, window_s, draft)
+    stage_n, stage_findings, own_n, own_findings, _legacy_n = critique_round_counts(session_id, stage, window_s, draft)
     return (stage_n, stage_findings) if draft is None else (own_n, own_findings)
 
 
 def critique_round_counts(session_id: str, stage: str, window_s: float,
-                          draft: Optional[str] = None) -> tuple[int, list[dict], int, list[dict]]:
-    """``(stage_n, stage_findings, own_n, own_findings)`` from ONE read with one window cutoff: the stage's must-fix
-    rounds since its newest approve (critique_rounds without a draft) and ``draft``'s own since ITS newest approve
-    (0 and [] when ``draft`` is None)."""
+                          draft: Optional[str] = None) -> tuple[int, list[dict], int, list[dict], int]:
+    """``(stage_n, stage_findings, own_n, own_findings, legacy_n)`` from ONE read with one window cutoff: the stage's
+    must-fix rounds since its newest approve (critique_rounds without a draft), ``draft``'s own since ITS newest
+    approve (0 and [] when ``draft`` is None), and ``legacy_n``: the must-fix rounds since the newest approve among
+    the rows that carry no draft (rows from before drafts were recorded; they age out with the window). The round
+    cap reads ``own_n`` and ``legacy_n``; ``stage_n`` and its findings are context only."""
     conn = _conn()
     try:
         rows = conn.execute(
@@ -190,7 +192,8 @@ def critique_round_counts(session_id: str, stage: str, window_s: float,
         conn.close()
     stage_n, stage_findings = _must_fix_run((v, f) for v, f, _d in rows)
     own_n, own_findings = (0, []) if draft is None else _must_fix_run((v, f) for v, f, d in rows if d == draft)
-    return stage_n, stage_findings, own_n, own_findings
+    legacy_n, _legacy_findings = _must_fix_run((v, f) for v, f, d in rows if d is None)
+    return stage_n, stage_findings, own_n, own_findings, legacy_n
 
 
 _RUN_COUNT = ("SELECT COUNT(*) FROM critique_rounds WHERE session_id = ? AND verdict = 'must-fix' "
@@ -302,8 +305,9 @@ def release_critique(session_id: str, stage: str, claim: str) -> None:
 
 
 def critique_capped(session_id: str, cap: int, window_s: float) -> bool:
-    """True when any stage of this session, or any one draft of a stage, has reached ``cap`` must-fix rounds
-    (critique_rounds) in the window. One read with one cutoff, so every count comes from the same rows."""
+    """True when any one draft of any stage of this session has reached ``cap`` must-fix rounds in the window (its
+    rounds since ITS newest approve), or the rows that carry no draft (from before drafts were recorded) have, per
+    stage. One read with one cutoff, so every count comes from the same rows."""
     conn = _conn()
     try:
         rows = conn.execute(
@@ -316,15 +320,15 @@ def critique_capped(session_id: str, cap: int, window_s: float) -> bool:
     counts: dict = {}
     ended: set = set()
     for stage, draft, verdict in rows:
-        for key in ((stage, None), (stage, draft)) if draft is not None else ((stage, None),):
-            if key in ended:
-                continue
-            if verdict != "must-fix":
-                ended.add(key)
-                continue
-            counts[key] = counts.get(key, 0) + 1
-            if counts[key] >= cap:
-                return True
+        key = (stage, draft)          # draft None: the legacy rows of the stage
+        if key in ended:
+            continue
+        if verdict != "must-fix":
+            ended.add(key)
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] >= cap:
+            return True
     return False
 
 
