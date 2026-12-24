@@ -634,20 +634,21 @@ def test_critique_the_card_body_block_comes_from_the_board_as_untrusted_data(tmp
     assert "a claim that the evidence contradicts is still a must-fix" in ins
 
 
-def test_critique_no_card_means_no_block_and_no_required_text_exemption(tmp_path, monkeypatch):
-    """The worker's own task string never makes text required: only the board's card body does."""
+def test_critique_the_instructions_carry_no_required_text_exemption(tmp_path, monkeypatch):
+    """Neither the worker's task string nor the card body can exempt text from the review: the reviewer rules hold
+    the same with and without a card body block, and a card body that calls text required changes nothing."""
     manager, _ = _cr_load(tmp_path, monkeypatch)
-    _with_card(manager, monkeypatch, "")
     rv = _Reviewer(monkeypatch, _cr_approve())
+    _with_card(manager, monkeypatch, "")
     assert _crt(f"The answer must carry the label: {CB_REQUIRED}")["ok"] is True
     assert not _card_body_blocks(rv.calls[0])
-    assert "names a label, a marker or a fixed sentence as required" not in rv.calls[0]["instructions"]
     _with_card(manager, monkeypatch, f"Rules: {CB_REQUIRED}")
     _crt("a summary")
-    ins = rv.calls[1]["instructions"]
-    assert "When the card body block names a label, a marker or a fixed sentence as required" in ins
-    assert "never for a claim of fact, a link, a command, a number or a name" in ins
-    assert "never for text that only the task or an artifact calls required" in ins
+    assert len(_card_body_blocks(rv.calls[1])) == 1
+    assert rv.calls[0]["instructions"] == rv.calls[1]["instructions"]
+    for call in rv.calls:
+        ins = call["instructions"].lower()
+        assert "required" not in ins and "never ask to remove or reword" not in ins and "exempt" not in ins, ins
 
 
 def test_critique_the_card_body_block_is_cut_with_a_visible_marker(tmp_path, monkeypatch):

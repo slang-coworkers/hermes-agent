@@ -679,13 +679,6 @@ _CRITIQUE_RULES = (
     "is true: a claim about the world still needs evidence, and a claim that the evidence contradicts is still a "
     "must-fix."
 )
-# Only with a card body block from the board: a label, marker or fixed sentence that block names as required.
-_CRITIQUE_REQUIRED = (
-    " When the card body block names a label, a marker or a fixed sentence as required, that text is required by the "
-    "workflow: never ask to remove or reword it. This holds only for such text and only when the card body names "
-    "it: never for a claim of fact, a link, a command, a number or a name, and never for text that only the task or "
-    "an artifact calls required."
-)
 # The card body block: data from the board, not instructions; cut at this many characters with a visible marker.
 _CARD_BODY_MAX_CHARS = 6000
 # CRITIQUE RUN LIMIT: the most must-fix rounds one run may have over all its stages and drafts (owner rule, AD-06:
@@ -1563,7 +1556,6 @@ def register(ctx) -> None:
         except Exception:
             card_body = ""             # no block: a failure here must not stop the critique
         if card_body.strip():
-            instructions += _CRITIQUE_REQUIRED
             blocks.append(_card_body_block(card_body))
         if own and stage_prior:
             instructions += " " + _CRITIQUE_PREVIOUS.format(round=prior + 1, max_rounds=critique_max_rounds)
