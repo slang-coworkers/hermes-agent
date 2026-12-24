@@ -261,7 +261,7 @@ def _owned_card_body(profile: str) -> str:
         task_id, task = _owned_card_row(profile)
         body = getattr(task, "body", "") if task_id and task is not None else ""
         return body if isinstance(body, str) else ""
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a board error means no card body block; the detail stays out of the log
         logger.debug("nv-fleet-gates: the card body could not be read for the critique")
         return ""
 
@@ -1552,8 +1552,8 @@ def register(ctx) -> None:
         blocks = [{"type": "text", "text": f"Stage: {stage}\nTask: {task}"}]
         try:
             card_body = _owned_card_body(_current_profile()) if session_id else ""
-        except Exception:
-            card_body = ""             # no block: a failure here must not stop the critique
+        except Exception:  # health: allow BLE001 -- a profile or board failure means no block; the critique must still run
+            card_body = ""
         if card_body.strip():
             blocks.append(_card_body_block(card_body))
         if own and stage_prior:
