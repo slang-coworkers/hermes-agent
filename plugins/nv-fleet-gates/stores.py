@@ -329,7 +329,9 @@ def critique_capped(session_id: str, cap: int, window_s: float) -> bool:
         counts[key] = counts.get(key, 0) + 1
         if counts[key] >= cap:
             return True
-    return False
+    # the same sum the tool uses to refuse a round: a draft's own rounds plus its stage's legacy rows
+    return any(own + counts.get((stage, None), 0) >= cap
+               for (stage, draft), own in counts.items() if draft is not None)
 
 
 def record_mutation(session_id: str) -> None:
