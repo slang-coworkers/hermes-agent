@@ -31,6 +31,7 @@ import contextlib
 import json
 import logging
 import math
+import threading
 from datetime import datetime, timezone, UTC
 from types import SimpleNamespace
 
@@ -276,7 +277,8 @@ def record_api_request(session_id, model, usage, api_request_id, *, provider=Non
     the same number. ``core_cost`` (core's price for ANY non-MoA main-loop response, its
     served and declared cache-write tier included; 0.0 for an included call) is accrued as-is
     too: the tokens here carry no tier, so re-pricing them can book a 1h write at the 5m rate.
-    Without either, the tokens are priced as before. Unknown pricing is
+    Without either, the tokens are priced as before; a response with no usage at all is unpriced, not
+    a $0 priced row (unless the route is ``included``). Unknown pricing is
     fail-CLOSED: the call is recorded ``unpriced`` (never as free), which the
     middleware / ``pre_tool_call`` treat as a Tier-2 breach for a non-immortal
     session. Returns the running priced fast-path total.
@@ -303,6 +305,15 @@ def record_api_request(session_id, model, usage, api_request_id, *, provider=Non
         try:
             result = estimate_usage_cost(model, canonical, provider=provider, base_url=base_url)
             amount = result.amount_usd
+            # A billed response whose usage carries no billable counter (usage None, empty, or all-zero tokens)
+            # would price at a false $0 on a rated model. Book it unpriced (fail-closed, visible as unknown cost);
+            # only a route the pricing table itself calls ``included`` is a real $0. core_cost / reported_cost
+            # never reach this branch.
+            if result.status != "included" and amount == 0 and not any((
+                canonical.input_tokens, canonical.output_tokens, canonical.cache_read_tokens,
+                canonical.cache_write_tokens, canonical.reasoning_tokens,
+            )):
+                amount = None
         except Exception:
             logger.warning("nv-cost-cap pricing failed for model=%s", model, exc_info=True)
             amount = None
@@ -475,6 +486,8 @@ def _post_api_request(session_id=None, model=None, usage=None, api_request_id=No
     try:
         if not session_id or not api_request_id:
             return None
+        if _take_synthetic(session_id, api_request_id):
+            return None  # the cap's own stop response: no provider call happened, nothing to book
         return record_api_request(
             session_id, model, usage, api_request_id, provider=provider, base_url=base_url
         )
@@ -1001,6 +1014,46 @@ def _synthetic_response(api_mode):
     )
 
 
+# Request ids of the synthetic stop responses this plugin returned instead of a provider call. The response
+# reaches ``post_api_request`` with ``usage=None`` under the same (session, api_request_id); that hook consumes the
+# mark and books nothing, so a call that never reached the provider is never an unpriced row.
+_SYNTHETIC_MAX = 1024
+_synthetic_ids: dict[tuple, None] = {}
+_synthetic_lock = threading.Lock()
+
+
+def _is_cache_warm(kwargs) -> bool:
+    # Only the warmer passes aux_task; a turn never does (its request id may start with anything, e.g. a session
+    # named ``cache-warm-...``), so the id prefix is deliberately not a signal.
+    return kwargs.get("aux_task") == "cache_warm"
+
+
+def _mark_synthetic(session_id, api_request_id) -> None:
+    if not api_request_id:
+        return
+    evicted_sessions = []
+    with _synthetic_lock:
+        _synthetic_ids[(session_id, api_request_id)] = None
+        while len(_synthetic_ids) > _SYNTHETIC_MAX:
+            evicted = next(iter(_synthetic_ids))
+            _synthetic_ids.pop(evicted)
+            evicted_sessions.append(evicted[0])
+    # Logged outside the lock and never allowed to raise: a log handler must not divert an over-cap dispatch.
+    for evicted_session in evicted_sessions:
+        with contextlib.suppress(Exception):
+            logger.warning(
+                "nv-cost-cap evicted a synthetic-stop mark (%d marks held): "
+                "a stop response whose hook runs later may book unpriced; session=%s",
+                _SYNTHETIC_MAX, evicted_session,
+            )
+
+
+def _take_synthetic(session_id, api_request_id) -> bool:
+    """True once for a marked id (the mark is consumed); also used to drop a stale mark."""
+    with _synthetic_lock:
+        return _synthetic_ids.pop((session_id, api_request_id), 0) is None
+
+
 def _llm_execution(request=None, next_call=None, **kwargs):
     """Short-circuit a non-immortal over-cap provider call with a synthetic
     terminal response (never calling ``next_call``, never raising); otherwise
@@ -1014,7 +1067,14 @@ def _llm_execution(request=None, next_call=None, **kwargs):
                 session_id, today=_today(kwargs), platform=kwargs.get("platform")
             )
             if stopped:
+                # The cache warmer (aux_task="cache_warm") is gated here too, but it never
+                # reaches post_api_request, so nothing would consume its mark: never mark it. Residual (accepted): 1024
+                # turn-path stops in one plugin instance before one of their hooks runs evicts the oldest mark (logged).
+                if not _is_cache_warm(kwargs):
+                    _mark_synthetic(session_id, kwargs.get("api_request_id"))
                 return _synthetic_response(api_mode)
+            # A real call under an id that carries a stale mark (its hook never ran) must still be booked.
+            _take_synthetic(session_id, kwargs.get("api_request_id"))
     except Exception:
         # A raise here is swallowed by core (downstream proceeds); prefer to let
         # the provider call run on an unexpected internal error rather than
