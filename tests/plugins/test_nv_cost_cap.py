@@ -784,3 +784,204 @@ def test_a_degraded_reconcile_read_never_hides_a_new_keep_alive_charge(tmp_path,
     assert loaded.module._refresh_effective("s") == 10.0
     monkeypatch.setattr(loaded.module.policy, "reconcile_session", lambda *a, **k: 0.0)
     assert _keep_alive(loaded, "a", 1.0) == 11.0
+
+
+def test_a_response_with_no_usage_is_unpriced_even_on_a_rated_model(tmp_path, monkeypatch):
+    """A billed response whose usage block is missing is booked unpriced (fail-closed), never as a $0 priced row,
+    on a model that has a rate; a subscription-included route stays a real $0."""
+    _, manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    mod = loaded.module
+    for usage in (None, {}):
+        sid = f"s-nousage-{usage!r}"
+        mod.record_api_request(sid, "claude-opus-4-5", usage, "req-1", provider="anthropic", base_url="")
+        assert mod.store.unpriced_count(sid) == 1
+        assert mod.session_spend(sid) == 0.0
+
+    # Tokens present: priced as before.
+    mod.record_api_request("s-tok", "claude-opus-4-5", {"input_tokens": 10, "output_tokens": 5}, "req-1",
+                           provider="anthropic", base_url="")
+    assert mod.store.unpriced_count("s-tok") == 0 and mod.session_spend("s-tok") > 0
+
+    # Core's own $0 for an included call (core_cost) is still a priced $0.
+    mod.record_api_request("s-inc", "claude-opus-4-5", {"core_cost": 0.0}, "req-1", provider="anthropic", base_url="")
+    assert mod.store.unpriced_count("s-inc") == 0
+
+    # Through the hook path as well.
+    manager.invoke_hook("post_api_request", session_id="s-hook", model="claude-opus-4-5", provider="anthropic",
+                        base_url="", api_request_id="req-h", usage=None)
+    assert mod.store.unpriced_count("s-hook") == 1
+
+
+def test_zero_counter_usage_is_unpriced_on_a_rated_route_but_priced_zero_on_trusted_paths(tmp_path, monkeypatch):
+    """A usage block with no billable counter prices a false $0 on a rated model: unpriced. An included route
+    and an explicit core_cost=0.0 stay a real, priced $0."""
+    _, _manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    mod = loaded.module
+    mod.record_api_request("s-z", "claude-opus-4-5", {"output_tokens": 0}, "r1", provider="anthropic", base_url="")
+    mod.record_api_request("s-z2", "claude-opus-4-5", {"input_tokens": 0, "output_tokens": 0}, "r1",
+                           provider="anthropic", base_url="")
+    assert mod.store.unpriced_count("s-z") == 1 and mod.store.unpriced_count("s-z2") == 1
+    mod.record_api_request("s-c", "claude-opus-4-5", {"output_tokens": 0, "core_cost": 0.0}, "r1",
+                           provider="anthropic", base_url="")
+    assert mod.store.unpriced_count("s-c") == 0
+
+
+def test_usage_none_on_an_included_route_books_a_priced_zero(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from unittest.mock import patch
+
+    from agent.usage_pricing import CostResult
+
+    _, _manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    mod = loaded.module
+    included = CostResult(amount_usd=Decimal(0), status="included", source="none", label="included")
+    with patch("agent.usage_pricing.estimate_usage_cost", return_value=included):
+        mod.record_api_request("s-inc2", "m", None, "r1", provider="p", base_url="")
+        mod.record_api_request("s-inc2", "m", {"output_tokens": 0}, "r2", provider="p", base_url="")
+    assert mod.store.unpriced_count("s-inc2") == 0
+
+
+def _stop_and_dispatch(manager, loaded, sid, request_id):
+    """Spend past the cap, then one ``llm_execution`` dispatch. Returns (calls reaching the provider, response)."""
+    calls = {"n": 0}
+
+    def next_call(payload=None):
+        calls["n"] += 1
+        return "real"
+
+    out = _llm_cb(manager)(
+        request={"model": "claude-opus-4-5"}, next_call=next_call, session_id=sid, model="claude-opus-4-5",
+        api_mode="chat_completions", provider="anthropic", base_url="", api_request_id=request_id, turn_id="t",
+    )
+    return calls["n"], out
+
+
+def _fire_nousage(manager, sid, request_id):
+    manager.invoke_hook("post_api_request", session_id=sid, model="claude-opus-4-5", provider="anthropic",
+                        base_url="", api_request_id=request_id, usage=None)
+
+
+def test_the_caps_own_synthetic_stop_response_books_nothing(tmp_path, monkeypatch):
+    """The stop response never reached the provider: its post_api_request (usage=None) must not book an unpriced
+    row, so Continue does not re-stop on it as unknown pricing. A real usage-less call right after is still unpriced,
+    and a mark left by a hook that never ran is dropped by the next real dispatch under the same id."""
+    _, manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 0.05})
+    mod = loaded.module
+    mod.record_api_request("s-syn", "claude-opus-4-5", {"core_cost": 0.075}, "spent", provider="anthropic", base_url="")
+    n, out = _stop_and_dispatch(manager, loaded, "s-syn", "t:api:1")
+    assert n == 0 and out is not None and out != "real"  # synthetic stop, provider not called
+    _fire_nousage(manager, "s-syn", "t:api:1")
+    assert mod.store.unpriced_count("s-syn") == 0
+    _stopped, reason = mod._session_stopped("s-syn", today=mod._today({}), platform=None)
+    assert reason != "unpriced"
+
+    # A real usage-less call right after (a new request id) is still booked unpriced.
+    _fire_nousage(manager, "s-syn", "t:api:2")
+    assert mod.store.unpriced_count("s-syn") == 1
+
+    # A stale mark (its hook never ran) is dropped by the next real dispatch under the same id, so that real
+    # usage-less call is booked unpriced, not skipped.
+    mod._mark_synthetic("s-free", "t:api:9")
+    n2, _ = _stop_and_dispatch(manager, loaded, "s-free", "t:api:9")
+    assert n2 == 1
+    _fire_nousage(manager, "s-free", "t:api:9")
+    assert mod.store.unpriced_count("s-free") == 1
+    assert ("s-free", "t:api:9") not in mod._synthetic_ids
+
+
+def _spent_stopped_session(tmp_path, monkeypatch, sid):
+    _, manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 0.05})
+    loaded.module.record_api_request(sid, "claude-opus-4-5", {"core_cost": 0.075}, "spent",
+                                     provider="anthropic", base_url="")
+    return manager, loaded
+
+
+def _dispatch_with(manager, sid, **extra):
+    return _llm_cb(manager)(
+        request={"model": "claude-opus-4-5"}, next_call=lambda payload=None: "real", session_id=sid,
+        model="claude-opus-4-5", api_mode="chat_completions", provider="anthropic", base_url="", **extra,
+    )
+
+
+def _booked(tmp_path, sid):
+    """(priced rows, unpriced rows) the ledger holds for the session."""
+    db = tmp_path / "hermes-home" / "plugin-data" / "nv-cost-cap" / "data.db"
+    rows = sqlite3.connect(db).execute("select priced from calls where session_id = ?", (sid,)).fetchall()
+    return sum(1 for (p,) in rows if p), sum(1 for (p,) in rows if not p)
+
+
+def _is_synthetic(out):
+    return out != "real" and out.choices[0].finish_reason == "stop" and out.usage is None
+
+
+def test_a_cache_warm_stop_is_never_marked(tmp_path, monkeypatch):
+    """The warmer never reaches post_api_request, so a mark for its stop would never be consumed. Only the
+    aux_task flag counts: the warmer passes it with or without a turn id."""
+    manager, loaded = _spent_stopped_session(tmp_path, monkeypatch, "s-cw")
+    mod = loaded.module
+    for extra in ({"api_request_id": "cache-warm-abc", "aux_task": "cache_warm"},
+                  {"api_request_id": "t:api:1", "aux_task": "cache_warm", "turn_id": "t"}):
+        assert _is_synthetic(_dispatch_with(manager, "s-cw", **extra))
+        assert not mod._synthetic_ids
+
+
+def test_a_turn_whose_request_id_looks_like_a_warmer_id_is_marked_and_books_nothing(tmp_path, monkeypatch):
+    """A relay turn id starts with the session id, so a session named ``cache-warm-...`` makes a turn request id
+    with the warmer prefix; the prefix must not skip the mark (the turn passes no aux_task)."""
+    sid = "cache-warm-example"
+    turn_id = f"{sid}:task:12345678"
+    request_id = f"{turn_id}:api:3"
+    manager, loaded = _spent_stopped_session(tmp_path, monkeypatch, sid)
+    mod = loaded.module
+    before = _booked(tmp_path, sid)
+    assert _is_synthetic(_dispatch_with(manager, sid, api_request_id=request_id, turn_id=turn_id))
+    assert (sid, request_id) in mod._synthetic_ids
+    _fire_nousage(manager, sid, request_id)
+    assert _booked(tmp_path, sid) == before == (1, 0)
+    assert (sid, request_id) not in mod._synthetic_ids
+
+
+def test_a_plain_turn_path_stop_is_marked_and_books_nothing(tmp_path, monkeypatch):
+    manager, loaded = _spent_stopped_session(tmp_path, monkeypatch, "s-tp")
+    mod = loaded.module
+    assert _is_synthetic(_dispatch_with(manager, "s-tp", api_request_id="t:api:3", turn_id="t"))
+    assert ("s-tp", "t:api:3") in mod._synthetic_ids
+    _fire_nousage(manager, "s-tp", "t:api:3")
+    assert _booked(tmp_path, "s-tp") == (1, 0) and not mod._synthetic_ids
+
+
+def test_evicting_a_mark_is_logged(tmp_path, monkeypatch, caplog):
+    _, _manager, loaded = _load(tmp_path, monkeypatch, settings={"profile_ceiling_usd": 100.0})
+    mod = loaded.module
+    mod._synthetic_ids.clear()
+    with caplog.at_level("WARNING"):
+        for i in range(mod._SYNTHETIC_MAX + 1):
+            mod._mark_synthetic(f"s-ev-{i}", f"id-{i}")
+    assert len(mod._synthetic_ids) == mod._SYNTHETIC_MAX
+    assert [
+        (r.levelname, r.args) for r in caplog.records if "evicted a synthetic-stop mark" in r.getMessage()
+    ] == [("WARNING", (mod._SYNTHETIC_MAX, "s-ev-0"))]
+    mod._synthetic_ids.clear()
+
+
+def test_a_raising_log_handler_cannot_divert_an_over_cap_dispatch_to_the_provider(tmp_path, monkeypatch):
+    import logging
+
+    manager, loaded = _spent_stopped_session(tmp_path, monkeypatch, "s-lh")
+    mod = loaded.module
+    mod._synthetic_ids.clear()
+    for i in range(mod._SYNTHETIC_MAX):
+        mod._mark_synthetic("s-other", f"id-{i}")
+
+    class Raising(logging.Handler):
+        def emit(self, record):
+            raise RuntimeError("handler failure")
+
+    handler = Raising(level=logging.WARNING)
+    mod.logger.addHandler(handler)
+    try:
+        out = _dispatch_with(manager, "s-lh", api_request_id="t:api:5", turn_id="t")  # evicts one mark
+    finally:
+        mod.logger.removeHandler(handler)
+        mod._synthetic_ids.clear()
+    assert _is_synthetic(out)  # the provider (next_call) was not reached
